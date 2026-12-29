@@ -66,6 +66,16 @@ pub const TBS5580_USB_ID: &str = "734c:5580";
 pub const TBS_DRIVER_MIN_KERNEL: (u32, u32) = (4, 19);
 pub const TBS_DRIVER_MAX_KERNEL: (u32, u32) = (6, 14);
 pub const TBS5580_FIRMWARE: [&str; 2] = ["dvb-usb-id5580.fw", "dvb-demod-si2183-b60-01.fw"];
+pub const MINIMAL_CONFIG: &str = "CONFIG_MODULES=y\n\
+CONFIG_MEDIA_SUPPORT=m\n\
+CONFIG_MEDIA_DIGITAL_TV_SUPPORT=y\n\
+CONFIG_MEDIA_USB_SUPPORT=y\n\
+CONFIG_MEDIA_SUBDRV_AUTOSELECT=n\n\
+CONFIG_DVB_CORE=m\n\
+CONFIG_DVB_USB=m\n\
+CONFIG_DVB_SI2183=m\n\
+CONFIG_MEDIA_TUNER_AV201X=m\n\
+CONFIG_DVB_USB_TBS5580=m\n";
 pub const FIRMWARE_URL: &str =
     "http://www.tbsdtv.com/download/document/linux/tbs-tuner-firmwares_v1.0.tar.bz2";
 pub const EASY_INSTALL_URL: &str = "https://www.tbsdtv.com/download/document/linux/drv-tbs.sh";
@@ -830,9 +840,11 @@ pub fn driver_script(kernel: Option<(u32, u32)>) -> String {
     out.push_str("  echo 'drv-tbs.sh liess sich nicht laden, weiter mit dem Quellbau.' >&2\n");
     out.push_str("fi\n\n");
 
-    out.push_str("# 2. Quellbau, falls der Installer nicht greift\n");
+    out.push_str("# 2. Quellbau, falls der Installer nicht greift.\n");
+    out.push_str("# Nur DVB und die TBS-Module bauen: ein allyesconfig zieht alle V4L2-Kamera-\n");
+    out.push_str("# Treiber mit, die gegen neue Kernel brechen, und braucht Minuten mehr.\n");
     out.push_str("if [ \"$INSTALLED\" != 1 ]; then\n");
-    out.push_str("  echo '== 2. Treiber aus den TBS-Quellen bauen =='\n");
+    out.push_str("  echo '== 2. Treiber aus den TBS-Quellen bauen (nur DVB) =='\n");
     if kernel.map(kernel_too_new).unwrap_or(false) {
         out.push_str(&format!(
             "  echo 'Hinweis: Kernel {version} liegt ausserhalb des dokumentierten Quellbereichs {}.{} bis {}.{}; der Bau kann an geaenderten Kernel-Schnittstellen scheitern.' >&2\n",
@@ -851,9 +863,11 @@ pub fn driver_script(kernel: Option<(u32, u32)>) -> String {
     out.push_str("  [ -d media ] || git clone --depth=1 https://github.com/tbsdtv/linux_media.git -b latest ./media\n");
     out.push_str("  cd media_build\n");
     out.push_str("  make dir DIR=../media\n");
-    out.push_str("  make allyesconfig\n");
-    out.push_str("  sed -i -r 's/(^CONFIG.*_RC.*=)./\\1n/g' v4l/.config\n");
-    out.push_str("  sed -i -r 's/(^CONFIG.*_IR.*=)./\\1n/g' v4l/.config\n");
+    out.push_str("  cd v4l\n");
+    out.push_str(&format!(
+        "  cat > .config <<'SATVIEWER_CONFIG'\n{}SATVIEWER_CONFIG\n",
+        MINIMAL_CONFIG
+    ));
     out.push_str("  make -j\"$(nproc)\"\n");
     out.push_str("  make install\n");
     out.push_str("fi\n\n");
@@ -931,6 +945,8 @@ mod driver_tests {
         let script = driver_script(Some((6, 8)));
         assert!(script.contains("git clone https://github.com/tbsdtv/media_build.git"));
         assert!(script.contains("make install"));
+        assert!(script.contains("CONFIG_DVB_USB_TBS5580=m"));
+        assert!(!script.contains("make allyesconfig"));
         assert!(script.contains("tbs-tuner-firmwares"));
         assert!(script.contains("modprobe dvb_usb_tbs5580"));
         assert!(script.contains("734c:5580"));
