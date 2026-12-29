@@ -29,12 +29,21 @@ als Ausweichweg für Formate, die der Browser nicht kann.
 
 ## Hardware
 
-- **TBS5580** (PCIe, DVB-S/S2), Linux: TBS-Treiber aus `tbsdtv/linux_media` (nicht im Mainline-Kernel),
-  Windows: TBS-BDA-Treiber.
+- **TBS5580** – eine **USB-Box** (Cypress-FX2-Bridge, Si2183-Demodulator, AV2018-Tuner) für DVB-S/S2/S2X
+  mit CI-Schacht, keine PCIe-Karte. Sie braucht den TBS-Treiber (nicht im Mainline-Kernel) **und** zwei
+  Firmware-Dateien; Windows nutzt den TBS-BDA-Treiber.
 - Unicable/Universal-LNB (Standard: 9,75/10,6 GHz, 22-kHz-Umschaltung bei 11,7 GHz).
-- Für ORF: CI-/CI+-Modul passend zur ORF-Karte im CI-Slot der Karte.
+- Für ORF: CI-/CI+-Modul passend zur ORF-Karte im CI-Schacht der Box.
 
-Details, Treiberinstallation und Prüfbefehle: [docs/HARDWARE.md](docs/HARDWARE.md).
+Erster Befehl bei „kein Bild“ ist immer die Umgebungsprüfung:
+
+```bash
+satviewd doctor     # Kernel, USB-Gerät, Kernelmodul, Firmware, /dev/dvb, Rechte, Secure Boot
+```
+
+Sie sagt im Klartext, was fehlt, und nennt die passenden Befehle. Dasselbe gibt es in der Weboberfläche
+unter *Einstellungen → Umgebung prüfen*. Details und Treiberinstallation:
+[docs/HARDWARE.md](docs/HARDWARE.md).
 
 ## Bauen
 
@@ -46,10 +55,19 @@ cargo test
 ```
 
 Das Ergebnis ist `target/release/satviewd` (Linux/macOS) bzw. `target\release\satviewd.exe` (Windows).
+Dieses Verzeichnis liegt **nicht** im Suchpfad: entweder mit Pfad aufrufen (`./target/release/satviewd
+probe`) oder einmalig installieren:
+
+```bash
+cargo install --path crates/satviewd --release   # danach genügt „satviewd probe“ ohne Pfad
+```
+
+Ohne Installation funktioniert jeder Befehl auch über `cargo run --release -- <befehl>`.
 
 ## Benutzung
 
 ```bash
+satviewd doctor                    # Treiber, Firmware, Geräte und Rechte prüfen
 satviewd probe                     # Adapter, Frontends, CI-Slots
 satviewd scan                      # Sendersuchlauf über alle bekannten Transponder
 satviewd scan --mode=config        # nur die Starttransponder aus der Konfiguration
@@ -74,6 +92,7 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 | --- | --- |
 | `GET /` | Weboberfläche (Player, Senderliste, Programm, Timer, Aufnahmen, Einstellungen) |
 | `GET /api/status` | Adapter, Frontend, Lock/SNR, CAM-Status, Player |
+| `GET /api/doctor` | Umgebungsprüfung als Textbericht (Treiber, Firmware, Geräte, Rechte) |
 | `GET /api/services?all=1` | Senderliste als JSON; ohne `all` ohne ausgeblendete Sender |
 | `POST /api/service?id=<id>&favorite=0\|1&hidden=0\|1` | Favorit/Ausblenden setzen |
 | `GET /api/scan?mode=stored\|config` | Sendersuchlauf auslösen und Ergebnis zurückgeben |

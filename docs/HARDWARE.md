@@ -2,36 +2,82 @@
 
 ## TBS5580 unter Linux
 
-Die TBS5580 (PCIe, DVB-S/S2) wird vom Mainline-Kernel nicht zuverlässig unterstützt. Nötig ist der
-Treiberzweig von TBS:
+Die TBS5580 ist eine **USB-Box**, keine PCIe-Karte: Cypress-FX2-Bridge, Silicon-Labs-Si2183-Demodulator,
+Airoha-AV2018-Tuner, DVB-S/S2/S2X und ein CI-Schacht. Daraus folgen drei Dinge, die man wissen muss:
+
+1. Der Treiber ist **nicht im Mainline-Kernel** (dort fehlt der Gerätetreiber `dvb-usb-tbs5580`; der
+   Si2183-Demodulator ist vorhanden, die Geräteanbindung nicht). Ohne TBS-Treiber erscheint die Box am
+   USB-Bus, aber es entsteht kein `/dev/dvb`.
+2. Sie braucht **zwei Firmware-Dateien**: `dvb-usb-id5580.fw` (FX2-Controller) und
+   `dvb-demod-si2183-b60-01.fw` (Si2183). Fehlt eine, lädt das Modul nicht.
+3. Der TBS-Treiber unterstützt Kernel **4.19 bis 6.14**. Für neuere Kernel (6.8 bis 7.0) gibt TBS einen
+   Installer, der die alten, nicht mehr passenden Module weglässt.
+
+### Erster Schritt: prüfen statt raten
 
 ```bash
-git clone https://github.com/tbsdtv/linux_media.git --depth 1
-cd linux_media
-make
+satviewd doctor
+```
+
+Der Befehl prüft in dieser Reihenfolge und sagt zu jedem Punkt, was zu tun ist: Kernelversion,
+USB-Gerät (Hersteller-Kennung `544d`), geladene DVB-Module, Firmware in `/lib/firmware`, vorhandene
+`/dev/dvb`-Geräte, Lesbarkeit für den angemeldeten Benutzer, Secure Boot und die letzten TBS-Meldungen
+aus `dmesg`. Denselben Bericht gibt die Weboberfläche unter *Einstellungen → Umgebung prüfen*.
+
+### Treiber installieren
+
+Kernel 6.8 und neuer (der bequeme Weg, mit Root-Rechten):
+
+```bash
+curl -sSf https://www.tbsdtv.com/download/document/linux/drv-tbs.sh | sh
+```
+
+Ältere Kernel, oder wenn der Installer nicht passt, aus den Quellen:
+
+```bash
+sudo apt install build-essential linux-headers-$(uname -r)   # Debian/Ubuntu
+mkdir -p ~/tbsdriver && cd ~/tbsdriver
+git clone https://github.com/tbsdtv/media_build.git
+git clone --depth=1 https://github.com/tbsdtv/linux_media.git -b latest ./media
+cd media_build
+make dir DIR=../media
+make -j"$(nproc)"
 sudo make install
-sudo depmod -a
-sudo modprobe -r dvb_usb_v2   # falls geladen
-sudo reboot
 ```
 
-Nach dem Neustart prüfen:
+### Firmware installieren
 
 ```bash
-dmesg | grep -i -E "dvb|tbs|frontend"
-ls -l /dev/dvb/adapter0/
+wget http://www.tbsdtv.com/download/document/linux/tbs-tuner-firmwares_v1.0.tar.bz2
+sudo tar jxvf tbs-tuner-firmwares_v1.0.tar.bz2 -C /lib/firmware/
 ```
 
-Erwartet werden `frontend0..n`, `demux0..n`, `dvr0..n` und – bei gestecktem Modul – `ca0`. Die vom Gerät
-gemeldete Anzahl an Frontends und Demux-Geräten zeigt `satviewd probe`.
+Danach neu starten (oder `sudo depmod -a && sudo modprobe dvb_usb_tbs5580`).
 
-Typische Stolperstellen:
+### Nach dem Neustart
 
-- **Kein `/dev/dvb`:** Treiber nicht geladen (`lsmod | grep -i tbs`), falsche Kernel-Version (TBS-Treiber
-  bauen gegen die laufenden Kernel-Header, `linux-headers-$(uname -r)` installieren), Secure Boot blockiert
-  das Modul.
-- **Frontend vorhanden, kein Lock:** LNB-Versorgung, DiSEqC-Konfiguration und Frequenz prüfen. Test mit
-  `satviewd tune 12692 H 22000` und Blick auf `satviewd status`.
+```bash
+lsusb | grep -i 544d            # Gerät am Bus?
+lsmod | grep -i dvb             # Modul geladen?
+ls -l /dev/dvb/adapter0/        # frontend0, demux0..n, dvr0..n, ca0
+dmesg | grep -i -E "tbs|si2183|firmware"
+satviewd probe                  # was SAT-Viewer sieht
+```
+
+Erwartet werden `frontend0`, mehrere `demuxN`, `dvrN` und – bei gestecktem Modul – `ca0`. Wie viele
+Frontends und Demux-Geräte die Box meldet, zeigt `satviewd probe`.
+
+### Typische Stolperstellen
+
+- **`lsusb` zeigt die Box, aber kein `/dev/dvb`:** Treiber fehlt oder passt nicht zum Kernel. `satviewd
+  doctor` zeigt, ob Module geladen sind; bei Kernel neuer als 6.14 den TBS-Installer benutzen.
+- **Modul lädt nicht, `dmesg` meldet „firmware ... not found“:** Firmware-Schritt oben nachholen.
+- **`/dev/dvb` vorhanden, aber „Permission denied“:** Der Benutzer muss in der Gruppe `video` sein
+  (`sudo usermod -aG video $USER`, danach neu anmelden). `satviewd doctor` prüft das mit.
+- **Secure Boot aktiv:** Selbst gebaute Module werden ohne Signatur nicht geladen (`mokutil --sb-state`).
+  Entweder signieren oder Secure Boot im BIOS abschalten.
+- **Kein Lock trotz Lock-fähigem Frontend:** LNB-Versorgung, DiSEqC-Konfiguration und Frequenz prüfen.
+  Test mit `satviewd tune 12692 H 22000` und Blick auf `satviewd status`.
 - **Wenig Demux-Geräte:** `demux_base` in der Konfiguration so setzen, dass genug Geräte für PAT, PMT, PCR
   und die Elementarströme frei sind.
 - **Nur ein Adapter sichtbar, obwohl mehrere Tuner:** TBS legt je Tuner einen eigenen Adapter an; mit
@@ -56,7 +102,7 @@ Bursts werden vor dem Tuning gesendet, `switch` als DiSEqC-1.0-Befehl.
 
 ORF sendet verschlüsselt (ORF DIGITAL, heute CI/CI+). Zum Empfang nötig:
 
-1. CI-Slot an der TBS5580 (bzw. ein CI-Modul an der Karte),
+1. der CI-Schacht der TBS5580 mit passendem Modul,
 2. passendes CI+-Modul für die ORF-Karte,
 3. eine gültige, freigeschaltete ORF-Karte.
 
@@ -113,6 +159,7 @@ Tuner wird angesprochen.
 ## Empfang prüfen, ohne Hardware zu glauben
 
 ```bash
+satviewd doctor              # Treiber, Firmware, Geräte, Rechte
 satviewd probe               # welche Geräte existieren
 satviewd tune 12692 H 22000  # Lock auf einem bekannten Transponder
 satviewd status              # Lock, Signal, SNR, CAM

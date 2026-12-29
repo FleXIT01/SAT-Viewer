@@ -7,6 +7,9 @@ ist.
 
 ## M1 – Auf echter Hardware verifizieren (nächster Schritt)
 
+- [x] `satviewd doctor` prüft Kernel, USB-Gerät, Kernelmodul, Firmware, `/dev/dvb`, Rechte und Secure Boot
+  und nennt zu jedem fehlenden Punkt den passenden Befehl; derselbe Bericht liegt unter `/api/doctor` und
+  in der Weboberfläche.
 - Sendersuchlauf mit der TBS5580 auf Astra 19,2° Ost, Abgleich der gefundenen Sender mit einem bekannten
   Receiver.
 - Tuning-Parameter der Startliste gegen die NIT-Realität prüfen (FEC/Modulation/Rolloff), DiSEqC-Pfad mit
