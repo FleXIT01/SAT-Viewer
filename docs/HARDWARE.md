@@ -8,10 +8,15 @@ Airoha-AV2018-Tuner, DVB-S/S2/S2X und ein CI-Schacht. Daraus folgen drei Dinge, 
 1. Der Treiber ist **nicht im Mainline-Kernel** (dort fehlt der Gerätetreiber `dvb-usb-tbs5580`; der
    Si2183-Demodulator ist vorhanden, die Geräteanbindung nicht). Ohne TBS-Treiber erscheint die Box am
    USB-Bus, aber es entsteht kein `/dev/dvb`.
+   Die Box meldet sich als **`734c:5580`** (`734c` ist die USB-Hersteller-Kennung von TBS; `544d` ist die
+   Kennung der TBS-PCIe-Karten und hier falsch). Im Bootloader-Zustand, also vor geladener Firmware, kann
+   sie als Cypress-FX2 `04b4:8613` auftauchen.
 2. Sie braucht **zwei Firmware-Dateien**: `dvb-usb-id5580.fw` (FX2-Controller) und
    `dvb-demod-si2183-b60-01.fw` (Si2183). Fehlt eine, lädt das Modul nicht.
-3. Der TBS-Treiber unterstützt Kernel **4.19 bis 6.14**. Für neuere Kernel (6.8 bis 7.0) gibt TBS einen
-   Installer, der die alten, nicht mehr passenden Module weglässt.
+3. Der TBS-Treiber unterstützt Kernel **4.19 bis 6.14**. Neuere Kernel als 6.14 werden von TBS **nicht**
+   bedient: `drv-tbs.sh` endet dort mit „Unable to find a matching file on the page“, und auch das
+   Offline-Paket reicht nur bis 6.12. Wer einen Kernel 7.x fährt, muss für die Box einen Kernel bis 6.14
+   booten (siehe unten) oder mit einem selbst gepatchten `media_build` experimentieren.
 
 ### Erster Schritt: prüfen statt raten
 
@@ -19,14 +24,16 @@ Airoha-AV2018-Tuner, DVB-S/S2/S2X und ein CI-Schacht. Daraus folgen drei Dinge, 
 satviewd doctor
 ```
 
-Der Befehl prüft in dieser Reihenfolge und sagt zu jedem Punkt, was zu tun ist: Kernelversion,
-USB-Gerät (Hersteller-Kennung `544d`), geladene DVB-Module, Firmware in `/lib/firmware`, vorhandene
-`/dev/dvb`-Geräte, Lesbarkeit für den angemeldeten Benutzer, Secure Boot und die letzten TBS-Meldungen
-aus `dmesg`. Denselben Bericht gibt die Weboberfläche unter *Einstellungen → Umgebung prüfen*.
+Der Befehl prüft in dieser Reihenfolge und sagt zu jedem Punkt, was zu tun ist: Kernelversion, USB-Gerät
+(`734c:5580`, dazu Cypress-FX2 `04b4:8613`), geladene DVB-Module, Firmware in `/lib/firmware`, vorhandene
+`/dev/dvb`-Geräte, Lesbarkeit für den angemeldeten Benutzer, Secure Boot und die letzten TBS-Meldungen aus
+`dmesg`. Mit `satviewd doctor --verbose` kommt die vollständige USB-Geräteliste dazu – nützlich, um
+vor und nach dem Einstecken zu vergleichen. Denselben Bericht gibt die Weboberfläche unter
+*Einstellungen → Umgebung prüfen*.
 
 ### Treiber installieren
 
-Kernel 6.8 und neuer (der bequeme Weg, mit Root-Rechten):
+Nur mit einem Kernel bis 6.14 sinnvoll. Kernel 6.8 bis 6.14 (der bequeme Weg, mit Root-Rechten):
 
 ```bash
 curl -sSf https://www.tbsdtv.com/download/document/linux/drv-tbs.sh | sh
@@ -54,10 +61,24 @@ sudo tar jxvf tbs-tuner-firmwares_v1.0.tar.bz2 -C /lib/firmware/
 
 Danach neu starten (oder `sudo depmod -a && sudo modprobe dvb_usb_tbs5580`).
 
+### Wenn der Kernel neuer als 6.14 ist
+
+TBS liefert dafür kein Modul, und `media_build` baut gegen 7.x in der Regel nicht. Praktikabler Weg: einen
+älteren Kernel der Distribution installieren und im GRUB auswählen, zum Beispiel unter Ubuntu
+
+```bash
+sudo apt install linux-image-6.8.0-generic      # oder eine vorhandene 6.11/6.14 aus den Repos
+sudo update-grub
+```
+
+Nach dem Neustart in diesen Kernel meldet `uname -r` eine 6.x-Version, und erst dann lassen sich Treiber
+und Firmware sinnvoll installieren. SAT-Viewer selbst ist davon nicht betroffen: das Binary läuft unter
+jedem Kernel, es braucht nur das TBS-Modul.
+
 ### Nach dem Neustart
 
 ```bash
-lsusb | grep -i 544d            # Gerät am Bus?
+lsusb -d 734c:5580              # Gerät am Bus?
 lsmod | grep -i dvb             # Modul geladen?
 ls -l /dev/dvb/adapter0/        # frontend0, demux0..n, dvr0..n, ca0
 dmesg | grep -i -E "tbs|si2183|firmware"
