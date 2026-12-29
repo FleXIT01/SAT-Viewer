@@ -3,43 +3,100 @@ const state = {
   filter: "tv",
   search: "",
   status: null,
+  current: null,
+  player: null,
+  panel: "epg",
 };
 
-const elements = {
-  list: document.getElementById("service-list"),
-  count: document.getElementById("service-count"),
-  search: document.getElementById("search"),
-  message: document.getElementById("message"),
-  meter: document.getElementById("signal-meter"),
-  platform: document.getElementById("status-platform"),
-  adapter: document.getElementById("status-adapter"),
-  lock: document.getElementById("status-lock"),
-  signal: document.getElementById("status-signal"),
-  cam: document.getElementById("status-cam"),
-  player: document.getElementById("status-player"),
-  tabs: document.getElementById("tabs"),
-  scanStored: document.getElementById("scan-stored"),
-  scanConfig: document.getElementById("scan-config"),
+const el = (id) => document.getElementById(id);
+
+const ui = {
+  list: el("service-list"),
+  count: el("service-count"),
+  search: el("search"),
+  message: el("message"),
+  meter: el("signal-meter"),
+  lock: el("status-lock"),
+  signal: el("status-signal"),
+  cam: el("status-cam"),
+  playerInfo: el("status-player"),
+  tabs: el("tabs"),
+  subtabs: el("subtabs"),
+  video: el("video"),
+  overlay: el("player-overlay"),
+  nowPlaying: el("now-playing"),
+  stop: el("stop"),
+  fullscreen: el("fullscreen"),
+  external: el("external"),
+  epgList: el("epg-list"),
+  epgTitle: el("epg-title"),
+  epgHint: el("epg-hint"),
+  timerList: el("timer-list"),
+  recordingList: el("recording-list"),
+  settingsForm: el("settings-form"),
+  settingsHint: el("settings-hint"),
+  settingsPaths: el("settings-paths"),
+  scanStored: el("scan-stored"),
+  scanConfig: el("scan-config"),
 };
 
-function setMessage(text, kind = "info") {
-  elements.message.textContent = text;
-  elements.message.dataset.kind = kind;
+function message(text, kind = "info") {
+  ui.message.textContent = text;
+  ui.message.dataset.kind = kind;
 }
 
-function formatTransponder(service) {
-  const frequency = (service.frequency_hz / 1000000).toFixed(3).replace(".", ",");
-  return `${frequency} MHz ${service.polarization}`;
+async function getJson(url, options) {
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(text || `HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+function concatBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function base64ToBytes(b64) {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    out[index] = binary.charCodeAt(index);
+  }
+  return out;
+}
+
+function formatTime(unix) {
+  if (!unix) return "–";
+  const date = new Date(unix * 1000);
+  return date.toLocaleString("de-AT", {
+    weekday: "short",
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatDuration(seconds) {
+  if (!seconds) return "";
+  const minutes = Math.round(seconds / 60);
+  return `${minutes} min`;
 }
 
 function visibleServices() {
   const needle = state.search.trim().toLowerCase();
   return state.services.filter((service) => {
-    const matchesFilter =
+    const inFilter =
       state.filter === "all" ||
       (state.filter === "tv" && service.tv) ||
-      (state.filter === "radio" && service.radio);
-    if (!matchesFilter) return false;
+      (state.filter === "radio" && service.radio) ||
+      (state.filter === "favorites" && service.favorite);
+    if (!inFilter) return false;
     if (!needle) return true;
     return (
       service.name.toLowerCase().includes(needle) ||
@@ -48,37 +105,38 @@ function visibleServices() {
   });
 }
 
-function render() {
+function renderServices() {
   const services = visibleServices();
-  elements.count.textContent = String(services.length);
-  elements.list.innerHTML = "";
+  ui.count.textContent = String(services.length);
+  ui.list.innerHTML = "";
   if (services.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = "Keine Sender vorhanden. Starte einen Sendersuchlauf.";
-    elements.list.appendChild(empty);
+    empty.textContent = "Keine Sender. Starte einen Suchlauf.";
+    ui.list.appendChild(empty);
     return;
   }
   for (const service of services) {
     const row = document.createElement("div");
     row.className = "row";
-    row.dataset.id = service.id;
+    if (state.current && state.current.id === service.id) row.classList.add("active");
 
     const lcn = document.createElement("span");
     lcn.className = "lcn";
     lcn.textContent = service.lcn === null || service.lcn === undefined ? "–" : String(service.lcn);
 
+    const star = document.createElement("button");
+    star.className = `star${service.favorite ? " on" : ""}`;
+    star.title = service.favorite ? "Aus Favoriten entfernen" : "Zu Favoriten";
+    star.textContent = service.favorite ? "★" : "☆";
+    star.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      await setFlags(service.id, { favorite: !service.favorite });
+    });
+
     const name = document.createElement("span");
     name.className = "name";
     name.textContent = service.name;
-
-    const provider = document.createElement("span");
-    provider.className = "provider";
-    provider.textContent = service.provider || "";
-
-    const transponder = document.createElement("span");
-    transponder.className = "transponder";
-    transponder.textContent = formatTransponder(service);
 
     const badges = document.createElement("span");
     badges.className = "badges";
@@ -86,9 +144,6 @@ function render() {
       const badge = document.createElement("span");
       badge.className = "badge cam";
       badge.textContent = "CAM";
-      badge.title = `Verschlüsselt (CA-System ${(service.ca_system_ids || [])
-        .map((id) => "0x" + id.toString(16).toUpperCase())
-        .join(", ")})`;
       badges.appendChild(badge);
     }
     if (service.radio) {
@@ -100,90 +155,496 @@ function render() {
 
     const play = document.createElement("button");
     play.className = "button play";
-    play.textContent = "Wiedergabe";
-    play.addEventListener("click", () => playService(service.id));
+    play.textContent = "▶";
+    play.title = "Wiedergabe";
+    play.addEventListener("click", (event) => {
+      event.stopPropagation();
+      startPlayback(service);
+    });
 
-    row.append(lcn, name, provider, transponder, badges, play);
-    elements.list.appendChild(row);
+    row.append(lcn, star, name, badges, play);
+    row.addEventListener("click", () => startPlayback(service));
+    ui.list.appendChild(row);
   }
 }
 
 async function loadServices() {
   try {
-    const response = await fetch("/api/services");
-    const payload = await response.json();
+    const payload = await getJson("/api/services");
     state.services = payload.services || [];
-    render();
+    renderServices();
+    if (state.current) {
+      const refreshed = state.services.find((service) => service.id === state.current.id);
+      if (refreshed) state.current = refreshed;
+    }
   } catch (error) {
-    setMessage(`Senderliste konnte nicht geladen werden: ${error}`, "error");
+    message(`Senderliste nicht ladbar: ${error}`, "error");
+  }
+}
+
+async function setFlags(id, flags) {
+  const params = new URLSearchParams({ id: String(id) });
+  if (flags.favorite !== undefined) params.set("favorite", flags.favorite ? "1" : "0");
+  if (flags.hidden !== undefined) params.set("hidden", flags.hidden ? "1" : "0");
+  try {
+    await getJson(`/api/service?${params.toString()}`, { method: "POST" });
+    await loadServices();
+  } catch (error) {
+    message(`Änderung fehlgeschlagen: ${error}`, "error");
+  }
+}
+
+function attachBuffer(mediaSource, mime) {
+  const sourceBuffer = mediaSource.addSourceBuffer(mime);
+  const queue = [];
+  let busy = false;
+  const pump = () => {
+    if (busy || sourceBuffer.updating || queue.length === 0) return;
+    const chunk = queue.shift();
+    busy = true;
+    try {
+      sourceBuffer.appendBuffer(chunk);
+    } catch (error) {
+      queue.unshift(chunk);
+      busy = false;
+      if (error.name === "QuotaExceededError") {
+        const current = ui.video.currentTime;
+        if (sourceBuffer.buffered.length && current > 25) {
+          sourceBuffer.remove(0, current - 10);
+        }
+      }
+    }
+  };
+  sourceBuffer.addEventListener("updateend", () => {
+    busy = false;
+    pump();
+  });
+  sourceBuffer.addEventListener("error", () => {
+    busy = false;
+  });
+  return { sourceBuffer, queue, pump };
+}
+
+function stopPlayback() {
+  if (state.player) {
+    try {
+      state.player.controller.abort();
+    } catch (error) {
+      /* abgebrochen */
+    }
+    state.player = null;
+  }
+  ui.video.pause();
+  ui.video.removeAttribute("src");
+  ui.video.load();
+  ui.overlay.classList.remove("hidden");
+  ui.stop.disabled = true;
+  ui.fullscreen.disabled = true;
+  ui.external.disabled = !state.current;
+  ui.nowPlaying.textContent = "–";
+}
+
+async function startPlayback(service) {
+  state.current = service;
+  renderServices();
+  ui.external.disabled = false;
+  await loadEpg(service);
+  stopPlayback();
+  state.current = service;
+
+  if (!window.MediaSource) {
+    message(
+      "Dieser Browser unterstützt Media Source Extensions nicht. Nutze „Im externen Player“ (mpv/VLC).",
+      "error",
+    );
+    ui.overlay.classList.remove("hidden");
+    return;
+  }
+
+  message(`Verbinde mit ${service.name} …`);
+  const controller = new AbortController();
+  const player = { controller, mediaSource: null };
+  state.player = player;
+
+  let response;
+  try {
+    response = await fetch(`/mse/${service.id}`, { signal: controller.signal });
+  } catch (error) {
+    if (!controller.signal.aborted) message(`Verbindung fehlgeschlagen: ${error}`, "error");
+    return;
+  }
+  if (!response.ok) {
+    const text = await response.text();
+    message(text, "error");
+    state.player = null;
+    return;
+  }
+  if (!response.body) {
+    message("Der Browser liefert keinen Streaming-Rumpf.", "error");
+    return;
+  }
+
+  const reader = response.body.getReader();
+  let buffer = new Uint8Array(0);
+  let header = null;
+  while (!header) {
+    const { value, done } = await reader.read();
+    if (done) {
+      message("Der Stream endete, bevor der Medienkopf kam.", "error");
+      state.player = null;
+      return;
+    }
+    buffer = concatBytes(buffer, value);
+    const newline = buffer.indexOf(10);
+    if (newline >= 0) {
+      const text = new TextDecoder().decode(buffer.slice(0, newline));
+      try {
+        header = JSON.parse(text);
+      } catch (error) {
+        message("Medienkopf nicht lesbar.", "error");
+        state.player = null;
+        return;
+      }
+      buffer = buffer.slice(newline + 1);
+    }
+  }
+  if (!header.video && !header.audio) {
+    message("Der Sender liefert kein auswertbares Bild/Ton (verschlüsselt ohne CAM?).", "error");
+    state.player = null;
+    return;
+  }
+
+  const mediaSource = new MediaSource();
+  player.mediaSource = mediaSource;
+  ui.video.src = URL.createObjectURL(mediaSource);
+  await new Promise((resolve) => {
+    mediaSource.addEventListener("sourceopen", resolve, { once: true });
+  });
+
+  const buffers = {};
+  if (header.video) {
+    const buffer = attachBuffer(mediaSource, header.video.mime);
+    buffer.queue.push(base64ToBytes(header.video.init));
+    buffers[0] = buffer;
+    buffer.pump();
+  }
+  if (header.audio) {
+    const buffer = attachBuffer(mediaSource, header.audio.mime);
+    buffer.queue.push(base64ToBytes(header.audio.init));
+    buffers[1] = buffer;
+    buffer.pump();
+  }
+
+  ui.overlay.classList.add("hidden");
+  ui.stop.disabled = false;
+  ui.fullscreen.disabled = false;
+  const resolution = header.video ? `${header.video.width}×${header.video.height}` : "Radio";
+  ui.nowPlaying.textContent = `${service.name} · ${resolution}`;
+  message(`Wiedergabe läuft: ${service.name}`, "ok");
+  try {
+    await ui.video.play();
+  } catch (error) {
+    /* Autoplay kann blockiert sein; der Nutzer startet mit Play. */
+  }
+
+  let pending = buffer;
+  try {
+    for (;;) {
+      while (pending.length >= 5) {
+        const tag = pending[0];
+        const length =
+          (pending[1] << 24) | (pending[2] << 16) | (pending[3] << 8) | pending[4];
+        if (pending.length < 5 + length) break;
+        const payload = pending.slice(5, 5 + length);
+        pending = pending.slice(5 + length);
+        const target = buffers[tag];
+        if (target) {
+          target.queue.push(payload);
+          target.pump();
+        }
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      pending = concatBytes(pending, value);
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      message(`Wiedergabe unterbrochen: ${error}`, "error");
+    }
+  }
+  if (state.player === player) {
+    state.player = null;
+    ui.stop.disabled = true;
+  }
+}
+
+async function playExternal() {
+  if (!state.current) return;
+  try {
+    const payload = await getJson(`/api/play?id=${state.current.id}`, { method: "POST" });
+    if (payload.ok) {
+      message(`Externer Player gestartet: ${payload.player}`, "ok");
+    } else {
+      message(payload.error || "Player konnte nicht gestartet werden", "error");
+    }
+  } catch (error) {
+    message(`Player-Start fehlgeschlagen: ${error}`, "error");
+  }
+}
+
+async function recordCurrent() {
+  if (!state.current) return;
+  try {
+    const payload = await getJson(`/api/record?id=${state.current.id}&seconds=600`, {
+      method: "POST",
+    });
+    if (payload.ok) {
+      message(`Aufnahme läuft: ${payload.file}`, "ok");
+      await loadRecordings();
+    } else {
+      message(payload.error || "Aufnahme nicht gestartet", "error");
+    }
+  } catch (error) {
+    message(`Aufnahme fehlgeschlagen: ${error}`, "error");
+  }
+}
+
+async function loadEpg(service) {
+  ui.epgTitle.textContent = `Programm – ${service.name}`;
+  ui.epgHint.textContent = "Lade Programm …";
+  ui.epgList.innerHTML = "";
+  try {
+    const payload = await getJson(`/api/epg?id=${service.id}`);
+    if (!payload.ok) {
+      ui.epgHint.textContent = payload.error || "Kein Programm verfügbar";
+      return;
+    }
+    const events = payload.events || [];
+    if (events.length === 0) {
+      ui.epgHint.textContent = "Keine Programminformation empfangen (EPG wird nicht gesendet oder Tuner belegt).";
+      return;
+    }
+    ui.epgHint.textContent = `${events.length} Sendungen`;
+    for (const event of events) {
+      const row = document.createElement("div");
+      row.className = "row epg-row";
+      const time = document.createElement("span");
+      time.className = "epg-time";
+      time.textContent = formatTime(event.start_unix);
+      const title = document.createElement("span");
+      title.className = "epg-name";
+      title.textContent = event.name || "(ohne Titel)";
+      const duration = document.createElement("span");
+      duration.className = "epg-duration";
+      duration.textContent = formatDuration(event.duration_seconds);
+      const timer = document.createElement("button");
+      timer.className = "button ghost small";
+      timer.textContent = "Timer";
+      timer.addEventListener("click", () => addTimer(service, event));
+      row.append(time, title, duration, timer);
+      if (event.text) row.title = event.text;
+      ui.epgList.appendChild(row);
+    }
+  } catch (error) {
+    ui.epgHint.textContent = `Programm nicht ladbar: ${error}`;
+  }
+}
+
+async function addTimer(service, event) {
+  try {
+    const params = new URLSearchParams({
+      id: String(service.id),
+      start: String(event.start_unix),
+      duration: String(event.duration_seconds || 0),
+    });
+    const payload = await getJson(`/api/timers?${params.toString()}`, { method: "POST" });
+    if (payload.ok) {
+      message(`Timer #${payload.timer_id} für „${event.name}“ gespeichert`, "ok");
+      await loadTimers();
+    } else {
+      message(payload.error || "Timer nicht gespeichert", "error");
+    }
+  } catch (error) {
+    message(`Timer fehlgeschlagen: ${error}`, "error");
+  }
+}
+
+async function loadTimers() {
+  try {
+    const payload = await getJson("/api/timers");
+    const timers = payload.timers || [];
+    ui.timerList.innerHTML = "";
+    if (timers.length === 0) {
+      ui.timerList.innerHTML = '<div class="empty">Keine Timer geplant.</div>';
+      return;
+    }
+    for (const timer of timers) {
+      const row = document.createElement("div");
+      row.className = "row epg-row";
+      const time = document.createElement("span");
+      time.className = "epg-time";
+      time.textContent = formatTime(timer.start_unix);
+      const name = document.createElement("span");
+      name.className = "epg-name";
+      name.textContent = `${timer.name || "Sender"} – ${timer.service || timer.service_id}`;
+      const status = document.createElement("span");
+      status.className = "epg-duration";
+      status.textContent = timer.status;
+      const remove = document.createElement("button");
+      remove.className = "button ghost small";
+      remove.textContent = "Löschen";
+      remove.addEventListener("click", async () => {
+        await getJson(`/api/timers/delete?timer=${timer.id}`, { method: "POST" });
+        await loadTimers();
+      });
+      row.append(time, name, status, remove);
+      ui.timerList.appendChild(row);
+    }
+  } catch (error) {
+    ui.timerList.innerHTML = `<div class="empty">Timer nicht ladbar: ${error}</div>`;
+  }
+}
+
+async function loadRecordings() {
+  try {
+    const payload = await getJson("/api/recordings");
+    const files = payload.recordings || [];
+    ui.recordingList.innerHTML = "";
+    if (files.length === 0) {
+      ui.recordingList.innerHTML = '<div class="empty">Noch keine Aufnahmen.</div>';
+      return;
+    }
+    for (const file of files) {
+      const row = document.createElement("div");
+      row.className = "row epg-row";
+      const name = document.createElement("span");
+      name.className = "epg-name";
+      name.textContent = file.name;
+      const size = document.createElement("span");
+      size.className = "epg-duration";
+      size.textContent = `${(file.size / (1024 * 1024)).toFixed(1)} MB`;
+      row.append(name, size);
+      ui.recordingList.appendChild(row);
+    }
+  } catch (error) {
+    ui.recordingList.innerHTML = `<div class="empty">Aufnahmen nicht ladbar: ${error}</div>`;
+  }
+}
+
+function fillSettings(payload) {
+  const config = payload.config;
+  const form = ui.settingsForm;
+  form.adapter.value = config.adapter;
+  form.frontend.value = config.frontend;
+  form.demux_base.value = config.demux_base;
+  form.dvr.value = config.dvr;
+  form.lnb_low_band_hz.value = config.lnb.low_band_hz;
+  form.lnb_high_band_hz.value = config.lnb.high_band_hz;
+  form.lnb_switch_hz.value = config.lnb.switch_hz;
+  form.player_command.value = config.player.command || "";
+  form.http_port.value = config.http.port;
+  form.http_bind.value = config.http.bind;
+  ui.settingsPaths.innerHTML = [
+    `Konfiguration: ${payload.config_path}`,
+    `Senderdatenbank: ${payload.database_path}`,
+    `Timer: ${payload.timers_path}`,
+    `Aufnahmen: ${payload.recordings_dir}`,
+  ]
+    .map((line) => `<div>${line}</div>`)
+    .join("");
+  state.configPayload = payload;
+}
+
+async function loadSettings() {
+  try {
+    const payload = await getJson("/api/config");
+    fillSettings(payload);
+    ui.settingsHint.textContent = "Änderungen werden sofort gespeichert.";
+  } catch (error) {
+    ui.settingsHint.textContent = `Einstellungen nicht ladbar: ${error}`;
+  }
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+  if (!state.configPayload) return;
+  const config = JSON.parse(JSON.stringify(state.configPayload.config));
+  const form = ui.settingsForm;
+  config.adapter = Number(form.adapter.value);
+  config.frontend = Number(form.frontend.value);
+  config.demux_base = Number(form.demux_base.value);
+  config.dvr = Number(form.dvr.value);
+  config.lnb.low_band_hz = Number(form.lnb_low_band_hz.value);
+  config.lnb.high_band_hz = Number(form.lnb_high_band_hz.value);
+  config.lnb.switch_hz = Number(form.lnb_switch_hz.value);
+  config.player.command = form.player_command.value ? form.player_command.value : null;
+  config.http.port = Number(form.http_port.value);
+  config.http.bind = form.http_bind.value || "127.0.0.1";
+  try {
+    const payload = await getJson("/api/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(config),
+    });
+    if (payload.ok) {
+      ui.settingsHint.textContent = payload.restart_required
+        ? "Gespeichert. Port-Änderungen greifen nach einem Neustart des Daemons."
+        : "Gespeichert.";
+      await loadSettings();
+    } else {
+      ui.settingsHint.textContent = payload.error || "Speichern fehlgeschlagen";
+    }
+  } catch (error) {
+    ui.settingsHint.textContent = `Speichern fehlgeschlagen: ${error}`;
   }
 }
 
 async function loadStatus() {
   try {
-    const response = await fetch("/api/status");
-    const payload = await response.json();
+    const payload = await getJson("/api/status");
     state.status = payload;
-    elements.platform.textContent = payload.platform || "–";
-    const adapter = (payload.adapters || [])[0];
-    elements.adapter.textContent = adapter
-      ? `${adapter.name} (${adapter.frontend_count} Frontend)`
-      : "kein Adapter gefunden";
     if (payload.lock) {
-      elements.lock.textContent = payload.lock.lock ? "vorhanden" : "kein Lock";
+      ui.lock.textContent = payload.lock.lock ? "vorhanden" : "kein Lock";
       const snr = payload.lock.snr;
       const strength = payload.lock.signal_strength;
-      elements.signal.textContent =
+      ui.signal.textContent =
         snr !== null && snr !== undefined
-          ? `${snr.toFixed(1)} dB SNR`
+          ? `${snr.toFixed(1)} dB`
           : strength !== null && strength !== undefined
             ? `${strength.toFixed(0)} %`
             : "–";
-      elements.meter.style.width = `${Math.max(0, Math.min(100, strength || 0))}%`;
+      ui.meter.style.width = `${Math.max(0, Math.min(100, strength || 0))}%`;
     } else {
-      elements.lock.textContent = "–";
-      elements.signal.textContent = "–";
-      elements.meter.style.width = "0%";
+      ui.lock.textContent = "–";
+      ui.signal.textContent = "–";
+      ui.meter.style.width = "0%";
     }
     const cam = (payload.cam || [])[0];
-    elements.cam.textContent = cam
+    ui.cam.textContent = cam
       ? cam.module_ready
         ? "bereit"
         : cam.module_present
           ? "gesteckt, nicht bereit"
           : "kein Modul"
       : "kein CI-Slot";
-    elements.player.textContent = payload.player || "nicht gefunden";
-  } catch (error) {
-    setMessage(`Status konnte nicht geladen werden: ${error}`, "error");
-  }
-}
-
-async function playService(id) {
-  setMessage("Starte Wiedergabe …");
-  try {
-    const response = await fetch(`/api/play?id=${id}`);
-    const payload = await response.json();
-    if (payload.ok) {
-      setMessage(`Wiedergabe läuft in ${payload.player} (${payload.url})`, "ok");
-    } else {
-      setMessage(`${payload.error}${payload.url ? ` – Stream: ${payload.url}` : ""}`, "error");
+    ui.playerInfo.textContent = payload.player || "nicht gefunden";
+    if (payload.recording) {
+      message("Aufnahme läuft", "warn");
     }
   } catch (error) {
-    setMessage(`Wiedergabe fehlgeschlagen: ${error}`, "error");
+    /* Statusabfrage ist unkritisch */
   }
 }
 
 async function scan(mode) {
-  setMessage("Sendersuchlauf läuft, das kann einige Minuten dauern …");
-  elements.scanStored.disabled = true;
-  elements.scanConfig.disabled = true;
+  message("Sendersuchlauf läuft …");
+  ui.scanStored.disabled = true;
+  ui.scanConfig.disabled = true;
   try {
-    const response = await fetch(`/api/scan?mode=${mode}`);
-    const payload = await response.json();
+    const payload = await getJson(`/api/scan?mode=${mode}`);
     const report = payload.report || {};
     const errors = (report.errors || []).length;
-    setMessage(
+    message(
       `Suchlauf: ${report.locked_transponders}/${report.scanned_transponders} Transponder, ` +
         `${report.discovered_services} Sender, neu ${report.merge?.added || 0}` +
         (errors ? `, ${errors} Fehler` : ""),
@@ -192,31 +653,71 @@ async function scan(mode) {
     await loadServices();
     await loadStatus();
   } catch (error) {
-    setMessage(`Suchlauf fehlgeschlagen: ${error}`, "error");
+    message(`Suchlauf fehlgeschlagen: ${error}`, "error");
   } finally {
-    elements.scanStored.disabled = false;
-    elements.scanConfig.disabled = false;
+    ui.scanStored.disabled = false;
+    ui.scanConfig.disabled = false;
   }
 }
 
-elements.tabs.addEventListener("click", (event) => {
+function showPanel(name) {
+  state.panel = name;
+  for (const button of ui.subtabs.querySelectorAll(".subtab")) {
+    button.classList.toggle("active", button.dataset.panel === name);
+  }
+  for (const panel of document.querySelectorAll(".subpanel")) {
+    panel.classList.toggle("hidden", panel.id !== `panel-${name}`);
+  }
+  if (name === "timers") loadTimers();
+  if (name === "recordings") loadRecordings();
+  if (name === "settings") loadSettings();
+}
+
+ui.tabs.addEventListener("click", (event) => {
   const target = event.target.closest(".tab");
   if (!target) return;
   state.filter = target.dataset.filter;
-  for (const tab of elements.tabs.querySelectorAll(".tab")) {
+  for (const tab of ui.tabs.querySelectorAll(".tab")) {
     tab.classList.toggle("active", tab === target);
   }
-  render();
+  renderServices();
 });
 
-elements.search.addEventListener("input", () => {
-  state.search = elements.search.value;
-  render();
+ui.subtabs.addEventListener("click", (event) => {
+  const target = event.target.closest(".subtab");
+  if (!target) return;
+  showPanel(target.dataset.panel);
 });
 
-elements.scanStored.addEventListener("click", () => scan("stored"));
-elements.scanConfig.addEventListener("click", () => scan("config"));
+ui.search.addEventListener("input", () => {
+  state.search = ui.search.value;
+  renderServices();
+});
+
+ui.stop.addEventListener("click", stopPlayback);
+ui.external.addEventListener("click", playExternal);
+ui.fullscreen.addEventListener("click", () => {
+  if (ui.video.requestFullscreen) ui.video.requestFullscreen();
+});
+ui.settingsForm.addEventListener("submit", saveSettings);
+el("settings-reload").addEventListener("click", loadSettings);
+ui.scanStored.addEventListener("click", () => scan("stored"));
+ui.scanConfig.addEventListener("click", () => scan("config"));
+ui.video.addEventListener("error", () => {
+  message("Der Browser konnte den Videodatenstrom nicht übernehmen.", "error");
+});
+
+const recordButton = document.createElement("button");
+recordButton.className = "button ghost";
+recordButton.textContent = "Aufnehmen";
+recordButton.addEventListener("click", recordCurrent);
+document.querySelector(".player-controls").appendChild(recordButton);
+
+if (location.hash.replace("#", "") === "einstellungen") {
+  showPanel("settings");
+}
 
 loadServices();
 loadStatus();
+loadTimers();
 setInterval(loadStatus, 5000);

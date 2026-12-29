@@ -141,6 +141,14 @@ impl Config {
         self.data_dir.join("channels.json")
     }
 
+    pub fn timers_path(&self) -> PathBuf {
+        self.data_dir.join("timers.json")
+    }
+
+    pub fn recordings_dir(&self) -> PathBuf {
+        self.data_dir.join("recordings")
+    }
+
     pub fn satellite_for(&self, orbital_position_tenths: u16) -> Option<&Satellite> {
         self.satellites
             .iter()

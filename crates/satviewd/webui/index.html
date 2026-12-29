@@ -15,21 +15,88 @@
       <nav class="tabs" id="tabs">
         <button class="tab active" data-filter="tv">TV</button>
         <button class="tab" data-filter="radio">Radio</button>
+        <button class="tab" data-filter="favorites">Favoriten</button>
         <button class="tab" data-filter="all">Alle</button>
       </nav>
       <div class="actions">
         <input id="search" type="search" placeholder="Sender suchen" autocomplete="off" />
-        <button id="scan-stored" class="button">Sender suchen (Satellit)</button>
-        <button id="scan-config" class="button ghost">Starttransponder scannen</button>
+        <button id="scan-stored" class="button">Suchlauf</button>
+        <button id="scan-config" class="button ghost">Starttransponder</button>
       </div>
     </header>
 
     <main>
-      <section class="panel" id="status-panel">
-        <div class="panel-title">Empfang</div>
+      <section class="player-column">
+        <div class="player-frame">
+          <video id="video" playsinline controls></video>
+          <div class="player-overlay" id="player-overlay">
+            <div class="player-hint">
+              Sender aus der Liste wählen – das Bild erscheint hier.
+            </div>
+          </div>
+        </div>
+        <div class="player-controls">
+          <button id="stop" class="button ghost" disabled>Stopp</button>
+          <button id="fullscreen" class="button ghost" disabled>Vollbild</button>
+          <button id="external" class="button ghost" disabled>Im externen Player</button>
+          <span class="now-playing" id="now-playing">–</span>
+        </div>
+
+        <div class="panel details">
+          <nav class="subtabs" id="subtabs">
+            <button class="subtab active" data-panel="epg">Programm</button>
+            <button class="subtab" data-panel="timers">Timer</button>
+            <button class="subtab" data-panel="recordings">Aufnahmen</button>
+            <button class="subtab" data-panel="settings">Einstellungen</button>
+          </nav>
+
+          <div class="subpanel" id="panel-epg">
+            <div class="panel-title" id="epg-title">Programm</div>
+            <div class="hint" id="epg-hint">Wähle einen Sender, um das Programm zu laden.</div>
+            <div class="list compact" id="epg-list"></div>
+          </div>
+
+          <div class="subpanel hidden" id="panel-timers">
+            <div class="panel-title">Timer</div>
+            <div class="list compact" id="timer-list"></div>
+            <div class="hint" id="timer-hint">Timer entstehen über die Programmliste („Timer“).</div>
+          </div>
+
+          <div class="subpanel hidden" id="panel-recordings">
+            <div class="panel-title">Aufnahmen</div>
+            <div class="list compact" id="recording-list"></div>
+            <div class="hint" id="recording-hint">Aufnahmen liegen im Aufnahmeverzeichnis des Daemons.</div>
+          </div>
+
+          <div class="subpanel hidden" id="panel-settings">
+            <div class="panel-title">Einstellungen</div>
+            <form class="settings" id="settings-form">
+              <label>Adapter <input name="adapter" type="number" min="0" /></label>
+              <label>Frontend <input name="frontend" type="number" min="0" /></label>
+              <label>Demux ab <input name="demux_base" type="number" min="0" /></label>
+              <label>DVR-Gerät <input name="dvr" type="number" min="0" /></label>
+              <label>LNB unteres Band (Hz) <input name="lnb_low_band_hz" type="number" step="1000000" /></label>
+              <label>LNB oberes Band (Hz) <input name="lnb_high_band_hz" type="number" step="1000000" /></label>
+              <label>22-kHz-Umschaltung (Hz) <input name="lnb_switch_hz" type="number" step="1000000" /></label>
+              <label>Player-Befehl <input name="player_command" type="text" placeholder="z. B. mpv" /></label>
+              <label>HTTP-Port <input name="http_port" type="number" min="1" max="65535" /></label>
+              <label>Bind-Adresse <input name="http_bind" type="text" /></label>
+              <div class="settings-actions">
+                <button type="submit" class="button">Speichern</button>
+                <button type="button" id="settings-reload" class="button ghost">Neu laden</button>
+              </div>
+            </form>
+            <div class="hint" id="settings-hint"></div>
+            <div class="paths" id="settings-paths"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="channel-column panel">
+        <div class="panel-title">
+          Sender <span class="count" id="service-count">0</span>
+        </div>
         <div class="status-grid" id="status-grid">
-          <div><span class="label">Plattform</span><span class="value" id="status-platform">–</span></div>
-          <div><span class="label">Adapter</span><span class="value" id="status-adapter">–</span></div>
           <div><span class="label">Lock</span><span class="value" id="status-lock">–</span></div>
           <div><span class="label">Signal</span><span class="value" id="status-signal">–</span></div>
           <div><span class="label">CI-Modul</span><span class="value" id="status-cam">–</span></div>
@@ -37,19 +104,12 @@
         </div>
         <div class="meter"><div class="meter-fill" id="signal-meter"></div></div>
         <div class="hint" id="message"></div>
-      </section>
-
-      <section class="panel grow">
-        <div class="panel-title">
-          Sender <span class="count" id="service-count">0</span>
-        </div>
         <div class="list" id="service-list"></div>
       </section>
     </main>
 
     <footer class="footer">
-      Wiedergabe startet im externen Player (mpv/VLC). Verschlüsselte Sender benötigen ein CI/CAM-Modul mit
-      gültiger ORF-Karte im CI-Slot der TBS5580.
+      Verschlüsselte Sender benötigen ein CI/CAM-Modul mit gültiger Karte im CI-Slot der TBS5580.
     </footer>
 
     <script src="/app.js"></script>

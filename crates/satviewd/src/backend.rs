@@ -2,7 +2,8 @@ use crate::config::Config;
 use sat_core::channels::{ChannelDatabase, MergeStats};
 use sat_core::error::{Error, Result};
 use sat_core::model::{LockInfo, Service, Transponder};
-use sat_core::scan::{scan_transponder, ScanOptions, ScanOutcome};
+use sat_core::remux::{Output, Remuxer, StreamDescription, TrackKind};
+use sat_core::scan::{scan_transponder, EpgEntry, ScanOptions, ScanOutcome};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +131,79 @@ pub fn scan_sources(config: &Config, database: &ChannelDatabase) -> Vec<Transpon
         }
     }
     transponders
+}
+
+pub fn sanitize(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let first = chunk[0] as u32;
+        let second = chunk.get(1).copied().unwrap_or(0) as u32;
+        let third = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (first << 16) | (second << 8) | third;
+        out.push(ALPHABET[(triple >> 18) as usize & 0x3F] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 0x3F] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 0x3F] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 0x3F] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn media_header(
+    description: &StreamDescription,
+    video_init: Option<&[u8]>,
+    audio_init: Option<&[u8]>,
+) -> String {
+    let video = match (description.video.as_ref(), video_init) {
+        (Some(video), Some(init)) => serde_json::json!({
+            "mime": description.video_mime().unwrap_or_default(),
+            "width": video.width,
+            "height": video.height,
+            "init": base64_encode(init)
+        }),
+        _ => serde_json::Value::Null,
+    };
+    let audio = match (description.audio.as_ref(), audio_init) {
+        (Some(audio), Some(init)) => serde_json::json!({
+            "mime": description.audio_mime().unwrap_or_default(),
+            "sample_rate": audio.sample_rate,
+            "channels": audio.channels,
+            "init": base64_encode(init)
+        }),
+        _ => serde_json::Value::Null,
+    };
+    format!(
+        "{}\n",
+        serde_json::json!({ "video": video, "audio": audio })
+    )
+}
+
+pub fn media_frame(track: TrackKind, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + data.len());
+    out.push(track.tag());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(data);
+    out
 }
 
 #[cfg(target_os = "linux")]
@@ -318,6 +392,184 @@ mod imp {
         })
     }
 
+    pub fn epg_for(config: &Config, service: &Service) -> Result<Vec<EpgEntry>> {
+        use sat_core::psi;
+        use sat_core::tuner::SectionSource;
+        let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
+        let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
+        let lock = tuner.tune(&service.transponder)?;
+        if !lock.lock {
+            return Err(Error::Tuner(format!(
+                "Kein Lock auf {} – EPG nicht abrufbar",
+                service.transponder.describe()
+            )));
+        }
+        let mut source = LinuxSectionSource::open(&layout.demux(config.demux_base))?;
+        source.watch_pid(psi::PID_EIT)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let mut events: Vec<EpgEntry> = Vec::new();
+        while std::time::Instant::now() < deadline {
+            match source.next_section(std::time::Duration::from_millis(300)) {
+                Ok(Some(raw)) => {
+                    let Some(section) = raw.parse() else {
+                        continue;
+                    };
+                    if !(0x4E..=0x6F).contains(&section.table_id) {
+                        continue;
+                    }
+                    let hint = if (0x50..=0x5F).contains(&section.table_id) {
+                        section.table_id_extension
+                    } else {
+                        0
+                    };
+                    for event in psi::parse_eit(hint, section.payload) {
+                        if event.service_id != service.service_id {
+                            continue;
+                        }
+                        let Some(short) = event.short_event() else {
+                            continue;
+                        };
+                        let Some((start, duration)) =
+                            psi::bcd_time_to_unix(event.start_time_bcd, event.duration_bcd)
+                        else {
+                            continue;
+                        };
+                        if events
+                            .iter()
+                            .any(|existing| existing.event_id == event.event_id)
+                        {
+                            continue;
+                        }
+                        events.push(EpgEntry {
+                            service_id: event.service_id,
+                            event_id: event.event_id,
+                            start_unix: start,
+                            duration_seconds: duration,
+                            name: sat_core::charset::decode(short.event_name),
+                            text: sat_core::charset::decode(short.text),
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        events.sort_by_key(|event| event.start_unix);
+        Ok(events)
+    }
+
+    pub fn stream_mse(
+        config: &Config,
+        service: &Service,
+        sink: &mut StreamSink<'_>,
+    ) -> Result<StreamSummary> {
+        let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
+        let video_pid = service.video_pid();
+        let audio_pid = service.audio_pids().first().copied();
+        if video_pid.is_none() && audio_pid.is_none() {
+            return Err(Error::Tuner(
+                "Für diesen Sender sind weder Video- noch Audio-PIDs bekannt; bitte Sendersuchlauf wiederholen."
+                    .to_string(),
+            ));
+        }
+        let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
+        let lock = tuner.tune(&service.transponder)?;
+        if !lock.lock {
+            return Err(Error::Tuner(format!(
+                "Kein Lock auf {} für {}",
+                service.transponder.describe(),
+                service.display_name()
+            )));
+        }
+        let mut pids = Vec::new();
+        if let Some(pid) = video_pid {
+            pids.push(pid);
+        }
+        if let Some(pid) = audio_pid {
+            pids.push(pid);
+        }
+        let mut devices = Vec::new();
+        for (offset, pid) in pids.iter().enumerate() {
+            let demux = Demux::open(&layout.demux(config.demux_base + offset as u32))?;
+            demux.set_buffer_size(512 * 1024)?;
+            demux.set_full_ts_filter(*pid)?;
+            demux.start()?;
+            devices.push(demux);
+        }
+        let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
+        let mut remuxer = Remuxer::new(video_pid, audio_pid);
+        let mut buffer = vec![0u8; 188 * 512];
+        let mut total = 0u64;
+        let mut header_sent = false;
+        let mut video_init: Option<Vec<u8>> = None;
+        let mut audio_init: Option<Vec<u8>> = None;
+        let mut queued: Vec<(TrackKind, Vec<u8>)> = Vec::new();
+        let wait_started = std::time::Instant::now();
+        let need_video = video_pid.is_some();
+        let need_audio = audio_pid.is_some();
+        'stream: loop {
+            let read = {
+                use sat_core::tuner::TransportStream;
+                dvr.read_chunk(&mut buffer)?
+            };
+            if read == 0 {
+                if !header_sent && wait_started.elapsed() > std::time::Duration::from_secs(10) {
+                    return Err(Error::Timeout(format!(
+                        "Kein verwertbarer Datenstrom für {} – verschlüsselt ohne CAM oder kein Empfang?",
+                        service.display_name()
+                    )));
+                }
+                continue;
+            }
+            total += read as u64;
+            let mut outputs = Vec::new();
+            remuxer.push_ts(&buffer[..read], &mut outputs);
+            for output in outputs {
+                match output {
+                    Output::Init { track, data } => match track {
+                        TrackKind::Video => video_init = Some(data),
+                        TrackKind::Audio => audio_init = Some(data),
+                    },
+                    Output::Segment { track, data } => {
+                        if header_sent {
+                            if !sink(&media_frame(track, &data))? {
+                                break 'stream;
+                            }
+                        } else if queued.len() < 64 {
+                            queued.push((track, data));
+                        }
+                    }
+                }
+            }
+            if !header_sent && (video_init.is_some() || audio_init.is_some()) {
+                let ready =
+                    (!need_video || video_init.is_some()) && (!need_audio || audio_init.is_some());
+                if ready || wait_started.elapsed() > std::time::Duration::from_secs(4) {
+                    let header = media_header(
+                        remuxer.description(),
+                        video_init.as_deref(),
+                        audio_init.as_deref(),
+                    );
+                    if !sink(header.as_bytes())? {
+                        break 'stream;
+                    }
+                    header_sent = true;
+                    for (track, data) in queued.drain(..) {
+                        if !sink(&media_frame(track, &data))? {
+                            break 'stream;
+                        }
+                    }
+                }
+            }
+        }
+        drop(devices);
+        Ok(StreamSummary {
+            service_id: service.id,
+            bytes: total,
+            filtered_pids: pids,
+        })
+    }
+
     pub fn record_service(
         config: &Config,
         service: &Service,
@@ -396,6 +648,18 @@ mod imp {
         Err(Error::Unsupported(MESSAGE.to_string()))
     }
 
+    pub fn epg_for(_config: &Config, _service: &Service) -> Result<Vec<EpgEntry>> {
+        Err(Error::Unsupported(MESSAGE.to_string()))
+    }
+
+    pub fn stream_mse(
+        _config: &Config,
+        _service: &Service,
+        _sink: &mut StreamSink<'_>,
+    ) -> Result<StreamSummary> {
+        Err(Error::Unsupported(MESSAGE.to_string()))
+    }
+
     pub fn record_service(
         _config: &Config,
         _service: &Service,
@@ -449,6 +713,8 @@ mod tests {
                 },
             ],
             last_seen_unix: 0,
+            favorite: false,
+            hidden: false,
         }
     }
 
@@ -490,5 +756,82 @@ mod tests {
         let sources = scan_sources(&config, &database);
         assert!(sources.iter().any(|tp| tp.frequency_hz == 11_000_000_000));
         assert!(sources.iter().any(|tp| tp.frequency_hz == 12_692_000_000));
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use sat_core::remux::{AudioDescription, StreamDescription, TrackKind, VideoDescription};
+
+    #[test]
+    fn base64_matches_rfc_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[1, 2, 3]), "AQID");
+    }
+
+    #[test]
+    fn media_frame_prefixes_track_and_length() {
+        let frame = media_frame(TrackKind::Audio, &[4, 5, 6]);
+        assert_eq!(frame[0], 1);
+        assert_eq!(&frame[1..5], &[0, 0, 0, 3]);
+        assert_eq!(&frame[5..], &[4, 5, 6]);
+        assert_eq!(TrackKind::Video.tag(), 0);
+        assert_eq!(TrackKind::Audio.tag(), 1);
+    }
+
+    #[test]
+    fn media_header_carries_codecs_and_init_segments() {
+        let description = StreamDescription {
+            video: Some(VideoDescription {
+                codec: "avc1.4d401f".to_string(),
+                width: 1280,
+                height: 720,
+            }),
+            audio: Some(AudioDescription {
+                codec: "mp4a.40.2".to_string(),
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+        };
+        let header = media_header(&description, Some(&[1, 2, 3]), None);
+        assert!(header.ends_with('\n'));
+        assert!(header.contains("avc1.4d401f"));
+        assert!(header.contains("AQID"));
+        assert!(header.contains("\"audio\":null"));
+        let parsed: serde_json::Value = serde_json::from_str(header.trim_end()).unwrap();
+        assert_eq!(parsed["video"]["width"], 1280);
+        assert!(parsed["video"]["mime"]
+            .as_str()
+            .unwrap()
+            .starts_with("video/mp4"));
+    }
+
+    #[test]
+    fn media_header_reports_radio_streams() {
+        let description = StreamDescription {
+            video: None,
+            audio: Some(AudioDescription {
+                codec: "mp4a.40.2".to_string(),
+                sample_rate: 44_100,
+                channels: 2,
+            }),
+        };
+        let header = media_header(&description, None, Some(&[9, 9]));
+        let parsed: serde_json::Value = serde_json::from_str(header.trim_end()).unwrap();
+        assert_eq!(parsed["video"], serde_json::Value::Null);
+        assert_eq!(parsed["audio"]["sample_rate"], 44_100);
+    }
+
+    #[test]
+    fn sanitize_builds_file_names() {
+        assert_eq!(sanitize("ORF 1 HD"), "ORF-1-HD");
+        assert_eq!(sanitize("ServusTV/AT"), "ServusTV-AT");
     }
 }

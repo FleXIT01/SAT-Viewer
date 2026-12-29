@@ -2,6 +2,7 @@ mod backend;
 mod config;
 mod httpd;
 mod player;
+mod timers;
 
 use config::Config;
 use sat_core::channels::ChannelDatabase;
@@ -105,7 +106,7 @@ fn run() -> Result<()> {
         "scan" => command_scan(&config, &mut database, &options)?,
         "status" => command_status(&config),
         "tune" => command_tune(&config, &options)?,
-        "serve" => command_serve(config, database)?,
+        "serve" => command_serve(config, database, config_path)?,
         "play" => command_play(&config, &database, &options)?,
         "record" => command_record(&config, &database, &options)?,
         "ci" => command_ci(&config),
@@ -384,8 +385,8 @@ fn command_tune(config: &Config, options: &Options) -> Result<()> {
     Ok(())
 }
 
-fn command_serve(config: Config, database: ChannelDatabase) -> Result<()> {
-    let state = Arc::new(httpd::ServerState::new(config, database));
+fn command_serve(config: Config, database: ChannelDatabase, config_path: PathBuf) -> Result<()> {
+    let state = Arc::new(httpd::ServerState::new(config, database, config_path));
     httpd::serve(state)
 }
 
@@ -533,15 +534,7 @@ fn truncate(text: &str, width: usize) -> String {
 }
 
 fn sanitize(text: &str) -> String {
-    text.chars()
-        .map(|character| {
-            if character.is_alphanumeric() || character == '-' || character == '_' {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect()
+    backend::sanitize(text)
 }
 
 fn format_timestamp(unix: u64) -> String {
