@@ -234,36 +234,62 @@ pub fn render(checks: &[Check], steps: &[String]) -> String {
     out
 }
 
+pub const TBS_MODULE: &str = "dvb_usb_tbs5580";
+pub const TBS_COMPANIONS: [&str; 3] = ["av201x", "si2157", "si2183"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleState {
+    Loaded,
+    Built,
+    Missing,
+}
+
+pub fn module_state(loaded: &[String], built: &[String], name: &str) -> ModuleState {
+    let wanted = name.replace('-', "_");
+    if loaded
+        .iter()
+        .any(|module| module.replace('-', "_") == wanted)
+    {
+        return ModuleState::Loaded;
+    }
+    if built.iter().any(|module| {
+        module.replace('-', "_") == format!("dvb-usb-{wanted}")
+            || module.replace('-', "_") == wanted
+    }) {
+        return ModuleState::Built;
+    }
+    ModuleState::Missing
+}
+
 pub fn driver_steps(kernel: Option<(u32, u32)>) -> Vec<String> {
-    let mut steps = Vec::new();
     let version = kernel
         .map(|(major, minor)| format!("{major}.{minor}"))
         .unwrap_or_else(|| "unbekannt".to_string());
+    let mut steps = Vec::new();
+    steps.push(format!(
+        "Im SAT-Viewer-Verzeichnis: sudo ./scripts/tbs-driver.sh – baut nur den Geraetetreiber gegen Kernel {version} und laedt ihn"
+    ));
+    steps.push(format!(
+        "Faellt der Mini-Build aus: sudo ./scripts/tbs-driver.sh --full (media_build mit minimaler DVB-Konfiguration), sonst Kurzweg mit Root-Rechten: curl -sSf {EASY_INSTALL_URL} | sh"
+    ));
+    steps.push(format!(
+        "Firmware nur bei Bedarf nach /lib/firmware: wget {FIRMWARE_URL} && sudo tar jxvf tbs-tuner-firmwares_v1.0.tar.bz2 -C /lib/firmware/"
+    ));
+    steps.push(format!(
+        "Modul von Hand laden und Kernel-Log ansehen: sudo depmod -a && sudo modprobe {TBS_MODULE} && sudo dmesg | tail -30"
+    ));
+    steps.push(format!(
+        "Danach pruefen: lsusb -d {TBS5580_USB_ID}, ls -l /dev/dvb/adapter0/ und satviewd doctor erneut"
+    ));
     if kernel.map(kernel_too_new).unwrap_or(false) {
-        steps.push(format!(
-            "Kernel {version}: TBS nennt drv-tbs.sh selbst für 6.8 bis 7.0 – der Fehler „Unable to find a matching file on the page“ kommt aus dem TBS-Skript, nicht aus dem Kernel. Erst damit versuchen: curl -sSf {EASY_INSTALL_URL} | sh, bei Fehlschlag Diagnose mit sh -x /tmp/drv-tbs.sh, danach der Quellbau (dokumentiert bis {}.{})",
-            TBS_DRIVER_MAX_KERNEL.0,
-            TBS_DRIVER_MAX_KERNEL.1
-        ));
-    } else if kernel.map(kernel_supported).unwrap_or(true) {
-        steps.push(format!(
-            "TBS-Treiber installieren (Kernel {version}) – Kurzweg mit Root-Rechten: curl -sSf {EASY_INSTALL_URL} | sh"
-        ));
+        steps.insert(
+            0,
+            format!(
+                "Kernel {version} ist neuer als der TBS-Quellstand ({}.{}); der Mini-Build uebersetzt nur den Geraetetreiber und die noetigen Bausteine",
+                TBS_DRIVER_MAX_KERNEL.0, TBS_DRIVER_MAX_KERNEL.1
+            ),
+        );
     }
-    steps.push(
-        "Aus den Quellen (auf einem passenden Kernel): git clone https://github.com/tbsdtv/media_build.git && git clone --depth=1 https://github.com/tbsdtv/linux_media.git -b latest ./media && cd media_build && make dir DIR=../media && make -j4 && sudo make install"
-            .to_string(),
-    );
-    steps.push(format!(
-        "Firmware nach /lib/firmware entpacken: wget {FIRMWARE_URL} && sudo tar jxvf tbs-tuner-firmwares_v1.0.tar.bz2 -C /lib/firmware/"
-    ));
-    steps.push(
-        "Modul laden und neu starten: sudo depmod -a && sudo modprobe dvb_usb_tbs5580 && sudo reboot"
-            .to_string(),
-    );
-    steps.push(format!(
-        "Danach prüfen: lsusb -d {TBS5580_USB_ID}, ls -l /dev/dvb/adapter0/ und satviewd doctor erneut"
-    ));
     steps
 }
 
@@ -304,7 +330,7 @@ mod collect {
         devices
     }
 
-    fn firmware_names(directory: &Path) -> Vec<String> {
+    pub fn firmware_names(directory: &Path) -> Vec<String> {
         let mut names = Vec::new();
         let Ok(entries) = fs::read_dir(directory) else {
             return names;
@@ -450,6 +476,51 @@ mod collect {
             checks.push(Check::warn(
                 "Kernelmodul",
                 format!("{} geladen, aber kein TBS-USB-Treiber", modules.join(", ")),
+            ));
+        }
+
+        let all_modules = read_text(Path::new("/proc/modules"))
+            .map(|text| module_names(&text))
+            .unwrap_or_default();
+        let extra_dir = kernel
+            .as_deref()
+            .map(|release| PathBuf::from(format!("/lib/modules/{}/extra", release.trim())));
+        let built: Vec<String> = extra_dir
+            .as_deref()
+            .map(|dir| {
+                firmware_names(dir)
+                    .iter()
+                    .filter_map(|name| name.strip_suffix(".ko").map(|stem| stem.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tbs_state = module_state(&all_modules, &built, TBS_MODULE);
+        checks.push(match tbs_state {
+            ModuleState::Loaded => Check::ok("TBS-Modul", format!("{TBS_MODULE} ist geladen")),
+            ModuleState::Built => Check::warn(
+                "TBS-Modul",
+                format!(
+                    "{TBS_MODULE} ist gebaut, aber nicht geladen: sudo depmod -a && sudo modprobe {TBS_MODULE}, dann dmesg | tail -30"
+                ),
+            ),
+            ModuleState::Missing => Check::fail(
+                "TBS-Modul",
+                format!("{TBS_MODULE} fehlt – sudo ./scripts/tbs-driver.sh baut es"),
+            ),
+        });
+        let absent: Vec<String> = TBS_COMPANIONS
+            .iter()
+            .filter(|name| module_state(&all_modules, &built, name) == ModuleState::Missing)
+            .map(|name| (*name).to_string())
+            .collect();
+        if !absent.is_empty() {
+            checks.push(Check::warn(
+                "Bausteine",
+                format!(
+                    "{} {}; der Geraetetreiber braucht sie beim Start: sudo ./scripts/tbs-driver.sh",
+                    absent.join(", "),
+                    if absent.len() == 1 { "fehlt" } else { "fehlen" }
+                ),
             ));
         }
 
@@ -777,19 +848,10 @@ mod tests {
     }
 
     #[test]
-    fn driver_steps_point_to_the_installer_on_new_kernels() {
-        let steps = driver_steps(Some((7, 0)));
-        assert!(steps[0].contains("drv-tbs.sh"));
-        assert!(steps[0].contains("6.8"));
-        assert!(steps
-            .iter()
-            .any(|step| step.contains("tbs-tuner-firmwares")));
-    }
-
-    #[test]
     fn driver_steps_use_the_script_inside_the_supported_range() {
         let steps = driver_steps(Some((6, 14)));
-        assert!(steps[0].contains("drv-tbs.sh"));
+        assert!(steps[0].contains("./scripts/tbs-driver.sh"));
+        assert!(!steps[0].contains("neuer als der TBS-Quellstand"));
     }
 
     #[test]
