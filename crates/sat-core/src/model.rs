@@ -481,6 +481,10 @@ pub struct Service {
     pub streams: Vec<ElementaryStream>,
     #[serde(default)]
     pub last_seen_unix: u64,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl Service {
@@ -681,6 +685,8 @@ mod tests {
                 kind: StreamKind::Video,
             }],
             last_seen_unix: 0,
+            favorite: false,
+            hidden: false,
         };
         assert!(service.is_tv());
         assert!(service.requires_cam());

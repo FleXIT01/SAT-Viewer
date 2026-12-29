@@ -106,6 +106,10 @@ impl ChannelDatabase {
                     if target.lcn.is_none() {
                         target.lcn = service.lcn;
                     }
+                    if service.favorite {
+                        target.favorite = true;
+                    }
+                    target.hidden = target.hidden && service.hidden;
                     if changed {
                         stats.updated += 1;
                     } else {
@@ -122,6 +126,33 @@ impl ChannelDatabase {
         }
         self.updated_unix = now_unix;
         stats
+    }
+
+    pub fn visible(&self) -> Vec<&Service> {
+        self.sorted()
+            .into_iter()
+            .filter(|service| !service.hidden)
+            .collect()
+    }
+
+    pub fn favorites(&self) -> Vec<&Service> {
+        self.sorted()
+            .into_iter()
+            .filter(|service| service.favorite && !service.hidden)
+            .collect()
+    }
+
+    pub fn set_flags(&mut self, id: u32, favorite: Option<bool>, hidden: Option<bool>) -> bool {
+        let Some(service) = self.services.iter_mut().find(|service| service.id == id) else {
+            return false;
+        };
+        if let Some(favorite) = favorite {
+            service.favorite = favorite;
+        }
+        if let Some(hidden) = hidden {
+            service.hidden = hidden;
+        }
+        true
     }
 
     pub fn sorted(&self) -> Vec<&Service> {
@@ -238,6 +269,8 @@ mod tests {
                 kind: StreamKind::Video,
             }],
             last_seen_unix: 0,
+            favorite: false,
+            hidden: false,
         }
     }
 

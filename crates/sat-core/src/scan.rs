@@ -6,6 +6,7 @@ use crate::model::{
 };
 use crate::psi::{self, RawSection};
 use crate::tuner::{lock_with_retries, SectionSource, Tuner};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -55,7 +56,7 @@ struct SdtInfo {
     free_ca_mode: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpgEntry {
     pub service_id: u16,
     pub event_id: u16,
@@ -323,6 +324,8 @@ impl ScanCollector {
                 transponder: self.transponder.clone(),
                 streams: state.streams.clone(),
                 last_seen_unix: now_unix,
+                favorite: false,
+                hidden: false,
             };
             services.push(service);
         }
