@@ -101,6 +101,11 @@ require_headers() {
 finish() {
     depmod -a
     modprobe -r dvb_usb_tbs5580 2>/dev/null || true
+    for component in av201x si2157 si2183; do
+        if [ -f "/lib/modules/$KREL/extra/$component.ko" ]; then
+            modprobe "$component" 2>/dev/null || echo "$component liess sich nicht laden" >&2
+        fi
+    done
     modprobe dvb_usb_tbs5580 2>/dev/null || echo "modprobe meldet ein Problem, siehe dmesg" >&2
     sleep 2
     echo
@@ -161,6 +166,11 @@ fi
 
 require_headers
 
+if ! command -v patch >/dev/null 2>&1; then
+    echo "Das Programm patch fehlt: apt install patch" >&2
+    exit 1
+fi
+
 if ! have_module dvb_core; then
     echo "Dieser Kernel bringt kein dvb_core mit (CONFIG_DVB_CORE fehlt)." >&2
     echo "Ohne DVB-Kern kann kein Geraetetreiber laden - bitte einen Kernel mit DVB-Unterstuetzung nutzen" >&2
@@ -175,7 +185,8 @@ USB="$WORK/media/drivers/media/usb/dvb-usb"
 FRONT="$WORK/media/drivers/media/dvb-frontends"
 TUNER="$WORK/media/drivers/media/tuners"
 
-for path in "$USB/tbs5580.c" "$FRONT/si2183.h" "$TUNER/av201x.h" "$TUNER/si2157.h"; do
+for path in "$USB/tbs5580.c" "$FRONT/si2183.h" "$TUNER/av201x.h" \
+            "$TUNER/av201x.c" "$TUNER/si2157.h" "$TUNER/si2157.c"; do
     if [ ! -f "$path" ]; then
         echo "Quelldatei fehlt: $path" >&2
         echo "Der Klon in $WORK/media ist unvollstaendig; Verzeichnis loeschen und erneut versuchen." >&2
@@ -198,8 +209,133 @@ cp "$USB/tbs5580.c" "$USB/tbs5580.h" .
 if have_module si2183; then
     echo "si2183: kommt aus dem Kernel"
 else
-    echo "si2183: wird mitgebaut"
+    echo "si2183: wird mitgebaut (mit Anpassung fuer den Kernel-Baum)"
     cp "$FRONT/si2183.c" "$FRONT/si2183.h" .
+    cat > si2183-kernel7.patch <<'SATVIEWER_PATCH'
+--- si2183.c
++++ si2183.c
+@@ -1439,47 +1439,6 @@
+ 	return DVBFE_ALGO_HW;
+ }
+ 
+-static int si2183_set_property(struct dvb_frontend *fe,
+-		u32 cmd, u32 data)
+-{
+-	int ret = 0;
+-
+-	switch (cmd) {
+-	case DTV_DELIVERY_SYSTEM:
+-		switch (data) {
+-		case SYS_DVBS:
+-		case SYS_DVBS2:
+-		case SYS_DSS:
+-			fe->ops.info.frequency_min_hz = 950 * MHz;
+-			fe->ops.info.frequency_max_hz = 2150 * MHz;
+-			fe->ops.info.frequency_stepsize_hz = 0;
+-			break;
+-		case SYS_ISDBT:
+-			fe->ops.info.frequency_min_hz = 42 * MHz;
+-			fe->ops.info.frequency_max_hz = 1002 * MHz;
+-			fe->ops.info.frequency_stepsize_hz = 0;
+-			break;
+-		case SYS_DVBC_ANNEX_A:
+-		case SYS_DVBC_ANNEX_B:
+-			fe->ops.info.frequency_min_hz = 47 * MHz;
+-			fe->ops.info.frequency_max_hz = 862 * MHz;
+-			fe->ops.info.frequency_stepsize_hz = 62500;
+-			break;
+-		case SYS_DVBT:
+-		case SYS_DVBT2:
+-		default:
+-			fe->ops.info.frequency_min_hz = 174 * MHz;
+-			fe->ops.info.frequency_max_hz = 862 * MHz;
+-			fe->ops.info.frequency_stepsize_hz = 250000;
+-			break;
+-		}
+-		break;
+-	default:
+-		break;
+-	}
+-
+-	return ret;
+-}
+ 
+ 
+ static int send_diseqc_cmd(struct dvb_frontend *fe,
+@@ -1584,47 +1543,6 @@
+ 	return ret;
+ }
+ 
+-static void spi_read(struct dvb_frontend *fe, struct ecp3_info *ecp3inf)
+-{
+-	struct i2c_client *client = fe->demodulator_priv;
+-	struct si2183_dev *dev = i2c_get_clientdata(client);
+-
+-
+-	if (dev->read_properties)
+-		dev->read_properties(client->adapter,ecp3inf->reg, &(ecp3inf->data));
+-
+-	return ;
+-}
+-
+-static void spi_write(struct dvb_frontend *fe,struct ecp3_info *ecp3inf)
+-{
+-	struct i2c_client *client = fe->demodulator_priv;
+-	struct si2183_dev *dev = i2c_get_clientdata(client);
+-
+-	if (dev->write_properties)
+-		dev->write_properties(client->adapter,ecp3inf->reg, ecp3inf->data);
+-	return ;
+-}
+-
+-static void eeprom_read(struct dvb_frontend *fe, struct eeprom_info *eepinf)
+-{
+-	struct i2c_client *client = fe->demodulator_priv;
+-	struct si2183_dev *dev = i2c_get_clientdata(client);
+-
+-	if (dev->read_eeprom)
+-		dev->read_eeprom(client->adapter,eepinf->reg, &(eepinf->data));
+-	return ;
+-}
+-
+-static void eeprom_write(struct dvb_frontend *fe,struct eeprom_info *eepinf)
+-{
+-	struct i2c_client *client = fe->demodulator_priv;
+-	struct si2183_dev *dev = i2c_get_clientdata(client);
+-
+-	if (dev->write_eeprom)
+-		dev->write_eeprom(client->adapter,eepinf->reg, eepinf->data);
+-	return ;
+-}
+ 
+ static const struct dvb_frontend_ops si2183_ops = {
+ 	.delsys = {SYS_DVBT, SYS_DVBT2,
+@@ -1672,7 +1590,6 @@
+ 	.get_frontend_algo = si2183_get_algo,
+ 	.tune = si2183_tune,
+ 
+-	.set_property		= si2183_set_property,
+ 
+ 	.set_tone			= si2183_set_tone,
+ 	.diseqc_send_burst	= si2183_diseqc_send_burst,
+@@ -1681,10 +1598,6 @@
+ 	.i2c_gate_ctrl		= i2c_gate_ctrl,
+ #endif
+ 
+-	.spi_read			= spi_read,
+-	.spi_write			= spi_write,
+-	.eeprom_read		= eeprom_read,
+-	.eeprom_write		= eeprom_write,
+ };
+ 
+ 
+SATVIEWER_PATCH
+    if patch -p0 -i si2183-kernel7.patch >/dev/null; then
+        echo "si2183: dvb_frontend_ops auf den Kernel-Stand gebracht"
+    else
+        echo "si2183: Anpassung liess sich nicht anwenden (TBS-Quellen geaendert?)" >&2
+        exit 1
+    fi
     echo "obj-m += si2183.o" >> Makefile
     MODULES="$MODULES si2183"
 fi
@@ -207,10 +343,46 @@ fi
 if have_module av201x; then
     echo "av201x: kommt aus dem Kernel"
 else
-    echo "av201x: wird mitgebaut"
+    echo "av201x: wird mitgebaut (mit Anpassung fuer den Kernel-Baum)"
     cp "$TUNER/av201x.c" "$TUNER/av201x.h" .
+    cat > av201x-kernel7.patch <<'SATVIEWER_PATCH'
+--- av201x.h
++++ av201x.h
+@@ -40,16 +40,7 @@
+ 	u32 xtal_freq;
+ };
+ 
+-#if IS_REACHABLE(CONFIG_MEDIA_TUNER_AV201X)
+ extern struct dvb_frontend *av201x_attach(struct dvb_frontend *fe,
+ 		struct av201x_config *cfg, struct i2c_adapter *i2c);
+-#else
+-static inline struct dvb_frontend *av201x_attach(struct dvb_frontend *fe,
+-		struct av201x_config *cfg, struct i2c_adapter *i2c)
+-{
+-	printk(KERN_WARNING "%s: driver disabled by Kconfig\n", __func__);
+-	return NULL;
+-}
+-#endif
+ 
+ #endif /* AV201X_H */
+SATVIEWER_PATCH
+    if patch -p0 -i av201x-kernel7.patch >/dev/null; then
+        echo "av201x: Platzhalter aus dem Header entfernt"
+    else
+        echo "av201x: Anpassung liess sich nicht anwenden (TBS-Quellen geaendert?)" >&2
+        exit 1
+    fi
     echo "obj-m += av201x.o" >> Makefile
     MODULES="$MODULES av201x"
+fi
+
+if have_module si2157; then
+    echo "si2157: kommt aus dem Kernel"
+else
+    echo "si2157: wird mitgebaut"
+    cp "$TUNER/si2157.c" "$TUNER/si2157.h" .
+    echo "obj-m += si2157.o" >> Makefile
+    MODULES="$MODULES si2157"
 fi
 
 if have_module dvb_usb; then

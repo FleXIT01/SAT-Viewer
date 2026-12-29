@@ -862,6 +862,16 @@ mod driver_tests {
         assert!(script.contains("--tbs-installer"));
     }
 
+    #[test]
+    fn script_carries_the_patches_for_stock_kernels() {
+        let script = driver_script();
+        assert!(script.contains("si2183-kernel7.patch"));
+        assert!(script.contains("av201x-kernel7.patch"));
+        assert!(script.contains(".set_property\t\t= si2183_set_property,"));
+        assert!(script.contains("IS_REACHABLE(CONFIG_MEDIA_TUNER_AV201X)"));
+        assert!(script.contains("si2157"));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn embedded_script_is_valid_shell() {
