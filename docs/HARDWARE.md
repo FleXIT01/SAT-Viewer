@@ -41,10 +41,16 @@ satviewd drivers --script | sudo sh
 ```
 
 Das Skript versucht zuerst den TBS-Installer `drv-tbs.sh` (laut TBS für Kernel 6.8 bis 7.0 gedacht) und
-baut erst danach aus den Quellen: Header prüfen, `media_build` + `linux_media` klonen, RC/IR abschalten,
-bauen, installieren. Zum Schluss legt es die Firmware nur ab, wenn sie fehlt, lädt `dvb_usb_tbs5580` und
-prüft `734c:5580` sowie `/dev/dvb` nach. Scheitert der Installer, steht die Diagnose `sh -x /tmp/drv-tbs.sh`
-direkt in der Ausgabe.
+baut erst danach aus den Quellen: Header prüfen, `media_build` + `linux_media` klonen, **minimale
+DVB-Konfiguration** schreiben, bauen, installieren. Zum Schluss legt es die Firmware nur ab, wenn sie fehlt,
+lädt `dvb_usb_tbs5580` und prüft `734c:5580` sowie `/dev/dvb` nach. Scheitert der Installer, steht die
+Diagnose `sh -x /tmp/drv-tbs.sh` direkt in der Ausgabe.
+
+Warum minimale Konfiguration statt `make allyesconfig`: das TBS-Rezept baut damit das komplette
+Media-Teilbaum mit, also hunderte V4L2-Kamera- und Sensor-Treiber (ccs, adv7xxx, cx25840, max2175 …).
+Unter neuen Kerneln brechen genau diese zuerst (`__set_flex_counter`, unvollständiger
+`__kernel_timespec`, `bin2hex`), obwohl für die Box nur DVB gebraucht wird. Gebaut werden deshalb nur
+`dvb-core`, `dvb-usb`, `si2183`, `av201x` und `dvb-usb-tbs5580`.
 
 Von Hand, Kernel 6.8 bis 6.14 (der bequeme Weg, mit Root-Rechten):
 
@@ -78,10 +84,11 @@ Danach neu starten (oder `sudo depmod -a && sudo modprobe dvb_usb_tbs5580`).
 
 Reihenfolge, die sich in der Praxis bewährt hat:
 
-1. **Installer noch einmal, mit Diagnose:** `sh -x /tmp/drv-tbs.sh` zeigt, welche Datei das Skript auf der
-   TBS-Seite sucht. Häufig ist es ein Website-Problem; ein zweiter Versuch oder ein manueller Download von
-   [tbsdtv.com/download](https://www.tbsdtv.com/download/index.html?path=0_4) (Abschnitt TBS5580, Linux
-   Driver) führt zum Ziel.
+1. **Installer noch einmal, mit Diagnose:** `sh -x /tmp/drv-tbs.sh`. Das Skript sucht auf
+   `tbsiptv.com` nach einer Datei `tbsdvb_v*.tar.bz2`; finden sich auf der Suchseite keine Einträge mehr,
+   endet es mit „Unable to find a matching file on the page“. Das ist ein Fehler auf TBS-Seite; ein
+   manueller Download von [tbsdtv.com/download](https://www.tbsdtv.com/download/index.html?path=0_4)
+   (Abschnitt TBS5580, Linux Driver) führt zum Ziel.
 2. **Offline-Paket:** TBS bietet ein „Open Source Linux Driver Offline Package“ an; es deckt je nach
    Ausgabe 4.19 bis 6.12 ab.
 3. **Kernel bis 6.14 booten:** unter Ubuntu zum Beispiel ein vorhandenes 6.8 aus einer zweiten
