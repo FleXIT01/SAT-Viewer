@@ -93,6 +93,21 @@ Reihenfolge:
    einer zweiten Installation oder ein Mainline-Kernel von `kernel.ubuntu.com/mainline`.
 4. **Userspace-Treiber:** der einzige Weg ganz ohne Kernelmodul; siehe `docs/ROADMAP.md` (M8).
 
+### Wenn `git pull` scheitert
+
+Meldungen wie „Objektdatei .git/objects/… ist leer“ oder „fatal: fetch-pack: ungültige index-pack Ausgabe“
+bedeuten einen beschädigten Klon, meist durch eine volle Platte. Erst Platz prüfen, dann neu holen:
+
+```bash
+df -h .
+rm -rf .git
+git clone https://github.com/FleXIT01/SAT-Viewer.git /tmp/satviewer-fresh
+cp -a /tmp/satviewer-fresh/.git .git && git reset --hard HEAD
+```
+
+Das TBS-Quellverzeichnis `/usr/src/tbsdriver` braucht rund 1,5 GB; bei knapper Platte dort aufräumen
+(`rm -rf /usr/src/tbsdriver`), das Skript klont nur `linux_media` erneut.
+
 ### Nach dem Neustart
 
 ```bash
