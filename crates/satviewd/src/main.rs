@@ -103,7 +103,7 @@ fn run() -> Result<()> {
 
     match command.as_str() {
         "probe" => command_probe(&config, &options)?,
-        "doctor" => println!("{}", doctor::run(&config)),
+        "doctor" => println!("{}", doctor::run(&config, options.has("verbose"))),
         "services" => command_services(&config, &database, &options)?,
         "scan" => command_scan(&config, &mut database, &options)?,
         "status" => command_status(&config),

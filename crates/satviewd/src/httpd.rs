@@ -337,7 +337,7 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             _ => send_text(&mut stream, 405, "Nur GET oder PUT"),
         },
         "/api/doctor" => {
-            let report = doctor::run(&state.config());
+            let report = doctor::run(&state.config(), false);
             send_json(&mut stream, 200, &json!({ "ok": true, "report": report }))
         }
         "/api/timers" => match method {

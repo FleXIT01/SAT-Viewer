@@ -58,7 +58,11 @@ impl Check {
     }
 }
 
-pub const TBS_VENDOR_ID: &str = "544d";
+pub const TBS_USB_VENDOR_ID: &str = "734c";
+pub const TBS_PCI_VENDOR_ID: &str = "544d";
+pub const CYPRESS_FX2_VENDOR_ID: &str = "04b4";
+pub const CYPRESS_FX2_PRODUCT_ID: &str = "8613";
+pub const TBS5580_USB_ID: &str = "734c:5580";
 pub const TBS_DRIVER_MIN_KERNEL: (u32, u32) = (4, 19);
 pub const TBS_DRIVER_MAX_KERNEL: (u32, u32) = (6, 14);
 pub const TBS5580_FIRMWARE: [&str; 2] = ["dvb-usb-id5580.fw", "dvb-demod-si2183-b60-01.fw"];
@@ -74,6 +78,14 @@ pub struct BusDevice {
 }
 
 impl BusDevice {
+    pub fn id(&self) -> String {
+        format!(
+            "{}:{}",
+            self.vendor.trim_start_matches("0x").to_lowercase(),
+            self.product.trim_start_matches("0x").to_lowercase()
+        )
+    }
+
     pub fn label(&self) -> String {
         let name = self.name.trim();
         if name.is_empty() {
@@ -128,9 +140,44 @@ pub fn matching_modules(names: &[String]) -> Vec<String> {
 pub fn tbs_devices(devices: &[BusDevice]) -> Vec<BusDevice> {
     devices
         .iter()
-        .filter(|device| device.vendor.trim_start_matches("0x").to_lowercase() == TBS_VENDOR_ID)
+        .filter(|device| {
+            let vendor = device.vendor.trim_start_matches("0x").to_lowercase();
+            vendor == TBS_USB_VENDOR_ID || vendor == TBS_PCI_VENDOR_ID
+        })
         .cloned()
         .collect()
+}
+
+pub fn tbs5580(devices: &[BusDevice]) -> Option<BusDevice> {
+    devices
+        .iter()
+        .find(|device| device.id() == TBS5580_USB_ID)
+        .cloned()
+}
+
+pub fn cypress_bootloader(devices: &[BusDevice]) -> Option<BusDevice> {
+    let wanted = format!("{CYPRESS_FX2_VENDOR_ID}:{CYPRESS_FX2_PRODUCT_ID}");
+    devices.iter().find(|device| device.id() == wanted).cloned()
+}
+
+pub fn bus_listing(devices: &[BusDevice]) -> String {
+    let mut lines: Vec<String> = devices
+        .iter()
+        .map(|device| {
+            let name = device.name.trim();
+            if name.is_empty() {
+                device.id()
+            } else {
+                format!("{} {}", device.id(), name)
+            }
+        })
+        .collect();
+    lines.sort();
+    lines.dedup();
+    if lines.is_empty() {
+        return "  (keine USB-Geräte gefunden)\n".to_string();
+    }
+    lines.iter().map(|line| format!("  {line}\n")).collect()
 }
 
 pub fn missing_firmware(present: &[String]) -> Vec<&'static str> {
@@ -189,17 +236,24 @@ pub fn render(checks: &[Check], steps: &[String]) -> String {
 
 pub fn driver_steps(kernel: Option<(u32, u32)>) -> Vec<String> {
     let mut steps = Vec::new();
-    let needs_script = kernel.map(kernel_too_new).unwrap_or(false);
-    if needs_script || kernel.map(kernel_supported).unwrap_or(true) {
+    let version = kernel
+        .map(|(major, minor)| format!("{major}.{minor}"))
+        .unwrap_or_else(|| "unbekannt".to_string());
+    if kernel.map(kernel_too_new).unwrap_or(false) {
         steps.push(format!(
-            "TBS-Treiber installieren (Kernel {}) – Kurzweg mit Root-Rechten: curl -sSf {EASY_INSTALL_URL} | sh",
-            kernel
-                .map(|(major, minor)| format!("{major}.{minor}"))
-                .unwrap_or_else(|| "unbekannt".to_string())
+            "Kernel {version} ist neuer als der TBS-Treiber (bis {}.{}): für {version} liefert weder drv-tbs.sh noch das Offline-Paket ein Modul. Starte einen Kernel bis {}.{} (Ubuntu: linux-image-6.8.0-xx-generic bzw. 6.14 nachinstallieren, im GRUB auswählen) und baue den Treiber dort",
+            TBS_DRIVER_MAX_KERNEL.0,
+            TBS_DRIVER_MAX_KERNEL.1,
+            TBS_DRIVER_MAX_KERNEL.0,
+            TBS_DRIVER_MAX_KERNEL.1
+        ));
+    } else if kernel.map(kernel_supported).unwrap_or(true) {
+        steps.push(format!(
+            "TBS-Treiber installieren (Kernel {version}) – Kurzweg mit Root-Rechten: curl -sSf {EASY_INSTALL_URL} | sh"
         ));
     }
     steps.push(
-        "Alternativ aus den Quellen: git clone https://github.com/tbsdtv/media_build.git && git clone --depth=1 https://github.com/tbsdtv/linux_media.git -b latest ./media && cd media_build && make dir DIR=../media && make -j4 && sudo make install"
+        "Aus den Quellen (auf einem passenden Kernel): git clone https://github.com/tbsdtv/media_build.git && git clone --depth=1 https://github.com/tbsdtv/linux_media.git -b latest ./media && cd media_build && make dir DIR=../media && make -j4 && sudo make install"
             .to_string(),
     );
     steps.push(format!(
@@ -209,10 +263,9 @@ pub fn driver_steps(kernel: Option<(u32, u32)>) -> Vec<String> {
         "Modul laden und neu starten: sudo depmod -a && sudo modprobe dvb_usb_tbs5580 && sudo reboot"
             .to_string(),
     );
-    steps.push(
-        "Danach prüfen: lsusb | grep -i 544d, ls -l /dev/dvb/adapter0/ und satviewd doctor erneut"
-            .to_string(),
-    );
+    steps.push(format!(
+        "Danach prüfen: lsusb -d {TBS5580_USB_ID}, ls -l /dev/dvb/adapter0/ und satviewd doctor erneut"
+    ));
     steps
 }
 
@@ -301,7 +354,7 @@ mod collect {
         Some(relevant)
     }
 
-    pub fn checks(config: &Config) -> (Vec<Check>, Vec<String>) {
+    pub fn checks(config: &Config) -> (Vec<Check>, Vec<String>, Vec<BusDevice>) {
         let mut checks = Vec::new();
         let mut steps: Vec<String> = Vec::new();
 
@@ -333,22 +386,39 @@ mod collect {
 
         let usb = bus_devices(Path::new("/sys/bus/usb/devices"));
         let tbs_usb = tbs_devices(&usb);
-        if tbs_usb.is_empty() {
+        let box5580 = tbs5580(&usb);
+        if let Some(device) = &box5580 {
+            checks.push(Check::ok(
+                "USB-Gerät",
+                format!("TBS 5580 erkannt ({})", device.label()),
+            ));
+        } else if let Some(device) = cypress_bootloader(&usb) {
             checks.push(Check::fail(
                 "USB-Gerät",
                 format!(
-                    "kein Gerät mit Hersteller-Kennung {TBS_VENDOR_ID} am USB-Bus ({} USB-Geräte geprüft)",
+                    "nur Cypress-FX2-Bootloader {} – die Box ist da, aber ohne geladene Firmware und ohne Treiber nutzlos",
+                    device.id()
+                ),
+            ));
+        } else if tbs_usb.is_empty() {
+            checks.push(Check::fail(
+                "USB-Gerät",
+                format!(
+                    "kein TBS-Gerät am USB-Bus, weder {TBS5580_USB_ID} noch Cypress {CYPRESS_FX2_VENDOR_ID}:{CYPRESS_FX2_PRODUCT_ID} ({} USB-Geräte geprüft)",
                     usb.len()
                 ),
             ));
         } else {
-            checks.push(Check::ok(
+            checks.push(Check::warn(
                 "USB-Gerät",
-                tbs_usb
-                    .iter()
-                    .map(|device| device.label())
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                format!(
+                    "TBS-Gerät, aber keine 5580: {}",
+                    tbs_usb
+                        .iter()
+                        .map(|device| device.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             ));
         }
 
@@ -499,14 +569,15 @@ mod collect {
         if missing.is_empty() {
             steps.retain(|step| !step.contains("tbs-tuner-firmwares"));
         }
-        if tbs_usb.is_empty() {
+        if box5580.is_none() {
             steps.insert(
                 0,
-                "USB-Anschluss und Kabel prüfen: lsusb | grep -i 544d (die TBS5580 ist eine USB-Box, kein PCIe-Steckplatz)"
-                    .to_string(),
+                format!(
+                    "Box am USB-Bus prüfen: lsusb -d {TBS5580_USB_ID} (die TBS5580 meldet sich als {TBS5580_USB_ID}). Steht nichts an: anderes Kabel und einen Port direkt am Mainboard nehmen, Netzteil der Box anschließen, dann satviewd doctor --verbose"
+                ),
             );
         }
-        (checks, steps)
+        (checks, steps, usb)
     }
 }
 
@@ -514,7 +585,7 @@ mod collect {
 mod collect {
     use super::*;
 
-    pub fn checks(config: &Config) -> (Vec<Check>, Vec<String>) {
+    pub fn checks(config: &Config) -> (Vec<Check>, Vec<String>, Vec<BusDevice>) {
         let checks = vec![
             Check::warn(
                 "Plattform",
@@ -534,13 +605,21 @@ mod collect {
                 .to_string(),
             "Windows-Unterstützung steht in docs/ROADMAP.md (M3)".to_string(),
         ];
-        (checks, steps)
+        (checks, steps, Vec::new())
     }
 }
 
-pub fn run(config: &Config) -> String {
-    let (checks, steps) = collect::checks(config);
-    render(&checks, &steps)
+pub fn run(config: &Config, verbose: bool) -> String {
+    let (checks, steps, devices) = collect::checks(config);
+    let mut text = render(&checks, &steps);
+    if verbose {
+        text.push_str(&format!(
+            "\nUSB-Geräte am Bus ({}):\n{}",
+            devices.len(),
+            bus_listing(&devices)
+        ));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -593,15 +672,53 @@ mod tests {
     }
 
     #[test]
-    fn tbs_devices_match_vendor_id() {
+    fn tbs_devices_match_both_vendor_ids() {
         let devices = vec![
             device("1d6b", "0002", "Linux Foundation"),
-            device("544d", "5580", "TBS 5580"),
+            device("734c", "5580", "TBS 5580"),
             device("0x544D", "6903", "TBS 6903"),
         ];
         let found = tbs_devices(&devices);
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0].label(), "544d:5580 TBS 5580");
+        assert_eq!(found[0].label(), "734c:5580 TBS 5580");
+    }
+
+    #[test]
+    fn tbs5580_is_recognised_by_usb_ids() {
+        let devices = vec![
+            device("1d6b", "0002", "Linux Foundation"),
+            device("734c", "5580", "TBS 5580se"),
+        ];
+        let found = tbs5580(&devices).expect("5580");
+        assert_eq!(found.id(), "734c:5580");
+        assert!(tbs5580(&devices[..1]).is_none());
+    }
+
+    #[test]
+    fn pci_card_is_not_taken_for_the_usb_box() {
+        let devices = vec![device("544d", "5580", "TBS 5580 PCI")];
+        assert!(tbs5580(&devices).is_none());
+        assert_eq!(tbs_devices(&devices).len(), 1);
+    }
+
+    #[test]
+    fn cypress_bootloader_is_detected() {
+        let devices = vec![device("04b4", "8613", "Cypress FX2")];
+        assert_eq!(cypress_bootloader(&devices).unwrap().id(), "04b4:8613");
+        assert!(cypress_bootloader(&devices[..0]).is_none());
+    }
+
+    #[test]
+    fn bus_listing_is_sorted_and_indented() {
+        let devices = vec![
+            device("1d6b", "0002", "Linux Foundation"),
+            device("734c", "5580", ""),
+        ];
+        let listing = bus_listing(&devices);
+        let lines: Vec<&str> = listing.lines().collect();
+        assert_eq!(lines[0].trim(), "1d6b:0002 Linux Foundation");
+        assert_eq!(lines[1].trim(), "734c:5580");
+        assert_eq!(bus_listing(&[]).trim(), "(keine USB-Geräte gefunden)");
     }
 
     #[test]
@@ -662,16 +779,24 @@ mod tests {
     }
 
     #[test]
-    fn driver_steps_use_the_script_for_new_kernels() {
-        let steps = driver_steps(Some((6, 15)));
-        assert!(steps[0].contains("drv-tbs.sh"));
+    fn driver_steps_warn_about_missing_packages_on_new_kernels() {
+        let steps = driver_steps(Some((7, 0)));
+        assert!(steps[0].contains("weder"));
+        assert!(steps[0].contains("6.14"));
+        assert!(steps[0].contains("linux-image"));
         assert!(steps
             .iter()
             .any(|step| step.contains("tbs-tuner-firmwares")));
     }
 
     #[test]
-    fn driver_steps_mention_sources_for_old_kernels() {
+    fn driver_steps_use_the_script_inside_the_supported_range() {
+        let steps = driver_steps(Some((6, 14)));
+        assert!(steps[0].contains("drv-tbs.sh"));
+    }
+
+    #[test]
+    fn driver_steps_mention_sources_too() {
         let steps = driver_steps(Some((5, 10)));
         assert!(steps.iter().any(|step| step.contains("media_build")));
     }
