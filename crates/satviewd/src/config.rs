@@ -1,0 +1,190 @@
+use sat_core::error::{Error, Result};
+use sat_core::model::{Satellite, Transponder};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LnbConfig {
+    pub low_band_hz: u64,
+    pub high_band_hz: u64,
+    pub switch_hz: u64,
+}
+
+impl Default for LnbConfig {
+    fn default() -> Self {
+        LnbConfig {
+            low_band_hz: 9_750_000_000,
+            high_band_hz: 10_600_000_000,
+            switch_hz: 11_700_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpConfig {
+    pub bind: String,
+    pub port: u16,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        HttpConfig {
+            bind: "127.0.0.1".to_string(),
+            port: 8230,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PlayerConfig {
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub adapter: u32,
+    #[serde(default)]
+    pub frontend: u32,
+    #[serde(default)]
+    pub demux_base: u32,
+    #[serde(default)]
+    pub dvr: u32,
+    #[serde(default)]
+    pub ca: u32,
+    #[serde(default)]
+    pub lnb: LnbConfig,
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
+    #[serde(default)]
+    pub http: HttpConfig,
+    #[serde(default)]
+    pub player: PlayerConfig,
+    #[serde(default)]
+    pub satellites: Vec<Satellite>,
+    #[serde(default)]
+    pub transponders: Vec<Transponder>,
+}
+
+fn default_data_dir() -> PathBuf {
+    data_home().join("satviewer")
+}
+
+pub fn config_home() -> PathBuf {
+    if let Some(value) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(value);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".config");
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata);
+    }
+    PathBuf::from(".")
+}
+
+pub fn data_home() -> PathBuf {
+    if let Some(value) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(value);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".local").join("share");
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata);
+    }
+    PathBuf::from(".")
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            adapter: 0,
+            frontend: 0,
+            demux_base: 0,
+            dvr: 0,
+            ca: 0,
+            lnb: LnbConfig::default(),
+            data_dir: default_data_dir(),
+            http: HttpConfig::default(),
+            player: PlayerConfig::default(),
+            satellites: sat_core::presets::satellites(),
+            transponders: sat_core::presets::startup_transponders(),
+        }
+    }
+}
+
+impl Config {
+    pub fn default_path() -> PathBuf {
+        config_home().join("satviewer").join("config.json")
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|err| Error::InvalidConfig(format!("{}: {err}", path.display()))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(err) => Err(Error::Io(err)),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        self.data_dir.join("channels.json")
+    }
+
+    pub fn satellite_for(&self, orbital_position_tenths: u16) -> Option<&Satellite> {
+        self.satellites
+            .iter()
+            .find(|satellite| satellite.orbital_position_tenths == orbital_position_tenths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_self_consistent() {
+        let config = Config::default();
+        assert!(config.http.port > 1024);
+        assert_eq!(config.http.bind, "127.0.0.1");
+        assert!(!config.transponders.is_empty());
+        assert!(config.database_path().ends_with("channels.json"));
+    }
+
+    #[test]
+    fn roundtrip_through_disk() {
+        let directory =
+            std::env::temp_dir().join(format!("satviewer-config-{}", std::process::id()));
+        let path = directory.join("config.json");
+        let config = Config::default();
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.http.port, config.http.port);
+        assert_eq!(loaded.transponders.len(), config.transponders.len());
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn missing_config_falls_back_to_defaults() {
+        let path = std::env::temp_dir().join("satviewer-config-missing.json");
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.adapter, 0);
+    }
+
+    #[test]
+    fn satellite_lookup_by_position() {
+        let config = Config::default();
+        assert!(config.satellite_for(192).is_some());
+        assert!(config.satellite_for(4000).is_none());
+    }
+}

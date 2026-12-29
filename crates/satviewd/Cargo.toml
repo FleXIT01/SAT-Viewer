@@ -1,0 +1,21 @@
+[package]
+name = "satviewd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SAT-Viewer-Daemon: Senderscan, Senderdatenbank, TS-Streaming und Weboberfläche"
+
+[[bin]]
+name = "satviewd"
+path = "src/main.rs"
+
+[dependencies]
+sat-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sat-linuxdvb = { path = "../sat-linuxdvb" }
