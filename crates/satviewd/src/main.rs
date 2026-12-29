@@ -161,7 +161,7 @@ fn command_drivers(options: &Options) -> Result<()> {
         .ok()
         .and_then(|text| doctor::parse_kernel_version(&text));
     if options.has("script") {
-        print!("{}", doctor::driver_script(kernel));
+        print!("{}", doctor::driver_script());
     } else {
         print!("{}", doctor::driver_summary(kernel));
     }

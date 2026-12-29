@@ -66,16 +66,6 @@ pub const TBS5580_USB_ID: &str = "734c:5580";
 pub const TBS_DRIVER_MIN_KERNEL: (u32, u32) = (4, 19);
 pub const TBS_DRIVER_MAX_KERNEL: (u32, u32) = (6, 14);
 pub const TBS5580_FIRMWARE: [&str; 2] = ["dvb-usb-id5580.fw", "dvb-demod-si2183-b60-01.fw"];
-pub const MINIMAL_CONFIG: &str = "CONFIG_MODULES=y\n\
-CONFIG_MEDIA_SUPPORT=m\n\
-CONFIG_MEDIA_DIGITAL_TV_SUPPORT=y\n\
-CONFIG_MEDIA_USB_SUPPORT=y\n\
-CONFIG_MEDIA_SUBDRV_AUTOSELECT=n\n\
-CONFIG_DVB_CORE=m\n\
-CONFIG_DVB_USB=m\n\
-CONFIG_DVB_SI2183=m\n\
-CONFIG_MEDIA_TUNER_AV201X=m\n\
-CONFIG_DVB_USB_TBS5580=m\n";
 pub const FIRMWARE_URL: &str =
     "http://www.tbsdtv.com/download/document/linux/tbs-tuner-firmwares_v1.0.tar.bz2";
 pub const EASY_INSTALL_URL: &str = "https://www.tbsdtv.com/download/document/linux/drv-tbs.sh";
@@ -809,120 +799,43 @@ mod tests {
     }
 }
 
-pub fn driver_script(kernel: Option<(u32, u32)>) -> String {
-    let version = kernel
-        .map(|(major, minor)| format!("{major}.{minor}"))
-        .unwrap_or_else(|| "unbekannt".to_string());
-    let mut out = String::new();
-    out.push_str("#!/bin/sh\n");
-    out.push_str("# SAT-Viewer: TBS5580-Treiber und Firmware installieren\n");
-    out.push_str("# Aufruf: satviewd drivers --script | sudo sh\n");
-    out.push_str("set -eu\n\n");
-    out.push_str("INSTALLED=0\n");
-    out.push_str("echo \"Kernel: ${KERNEL:-$(uname -r)}\"\n");
-    out.push_str(&format!(
-        "echo \"SAT-Viewer: TBS5580 ({TBS5580_USB_ID})\"\n\n"
-    ));
+pub const DRIVER_SCRIPT: &str = include_str!("../../../scripts/tbs-driver.sh");
 
-    out.push_str("# 1. TBS-Installer. TBS deckt damit laut eigener Doku Kernel 6.8 bis 7.0 ab.\n");
-    out.push_str("echo '== 1. TBS-Installer (drv-tbs.sh) =='\n");
-    out.push_str(&format!(
-        "if curl -sSf {EASY_INSTALL_URL} -o /tmp/drv-tbs.sh; then\n"
-    ));
-    out.push_str("  if sh /tmp/drv-tbs.sh; then\n");
-    out.push_str("    INSTALLED=1\n");
-    out.push_str("    echo 'TBS-Installer war erfolgreich.'\n");
-    out.push_str("  else\n");
-    out.push_str("    echo 'TBS-Installer ist gescheitert, weiter mit dem Quellbau.' >&2\n");
-    out.push_str("    echo 'Diagnose des Skripts: sh -x /tmp/drv-tbs.sh' >&2\n");
-    out.push_str("  fi\n");
-    out.push_str("else\n");
-    out.push_str("  echo 'drv-tbs.sh liess sich nicht laden, weiter mit dem Quellbau.' >&2\n");
-    out.push_str("fi\n\n");
-
-    out.push_str("# 2. Quellbau, falls der Installer nicht greift.\n");
-    out.push_str("# Nur DVB und die TBS-Module bauen: ein allyesconfig zieht alle V4L2-Kamera-\n");
-    out.push_str("# Treiber mit, die gegen neue Kernel brechen, und braucht Minuten mehr.\n");
-    out.push_str("if [ \"$INSTALLED\" != 1 ]; then\n");
-    out.push_str("  echo '== 2. Treiber aus den TBS-Quellen bauen (nur DVB) =='\n");
-    if kernel.map(kernel_too_new).unwrap_or(false) {
-        out.push_str(&format!(
-            "  echo 'Hinweis: Kernel {version} liegt ausserhalb des dokumentierten Quellbereichs {}.{} bis {}.{}; der Bau kann an geaenderten Kernel-Schnittstellen scheitern.' >&2\n",
-            TBS_DRIVER_MIN_KERNEL.0,
-            TBS_DRIVER_MIN_KERNEL.1,
-            TBS_DRIVER_MAX_KERNEL.0,
-            TBS_DRIVER_MAX_KERNEL.1
-        ));
-    }
-    out.push_str(
-        "  if [ ! -d \"/lib/modules/$(uname -r)/build\" ]; then\n    echo 'Kernel-Header fehlen: apt install build-essential linux-headers-$(uname -r)' >&2\n    exit 1\n  fi\n",
-    );
-    out.push_str("  WORK=/usr/src/tbsdriver\n");
-    out.push_str("  mkdir -p \"$WORK\" && cd \"$WORK\"\n");
-    out.push_str("  [ -d media_build ] || git clone https://github.com/tbsdtv/media_build.git\n");
-    out.push_str("  [ -d media ] || git clone --depth=1 https://github.com/tbsdtv/linux_media.git -b latest ./media\n");
-    out.push_str("  cd media_build\n");
-    out.push_str("  make dir DIR=../media\n");
-    out.push_str("  cd v4l\n");
-    out.push_str(&format!(
-        "  cat > .config <<'SATVIEWER_CONFIG'\n{}SATVIEWER_CONFIG\n",
-        MINIMAL_CONFIG
-    ));
-    out.push_str("  make -j\"$(nproc)\"\n");
-    out.push_str("  make install\n");
-    out.push_str("fi\n\n");
-
-    out.push_str("# 3. Firmware\n");
-    out.push_str(&format!(
-        "if [ ! -f /lib/firmware/{} ] || [ ! -f /lib/firmware/{} ]; then\n  cd /tmp\n  wget -O tbs-firmwares.tar.bz2 {FIRMWARE_URL}\n  tar jxvf tbs-firmwares.tar.bz2 -C /lib/firmware/\nfi\n\n",
-        TBS5580_FIRMWARE[0], TBS5580_FIRMWARE[1]
-    ));
-
-    out.push_str("# 4. Modul laden\n");
-    out.push_str("depmod -a\n");
-    out.push_str("modprobe dvb_usb_tbs5580 || true\n\n");
-    out.push_str("echo\n");
-    out.push_str(&format!("lsusb -d {TBS5580_USB_ID} || true\n"));
-    out.push_str(
-        "ls -l /dev/dvb/adapter0/ 2>/dev/null || echo 'noch kein /dev/dvb - bitte neu starten'\n",
-    );
-    out.push_str("echo 'Fertig. Danach: satviewd doctor'\n");
-    out
+pub fn driver_script() -> &'static str {
+    DRIVER_SCRIPT
 }
 
 pub fn driver_summary(kernel: Option<(u32, u32)>) -> String {
     let mut out = String::new();
     out.push_str("SAT-Viewer: Treiber fuer die TBS5580\n\n");
     out.push_str(&format!(
-        "Die Box meldet sich als {TBS5580_USB_ID} und braucht den TBS-Treiber (nicht im Mainline-Kernel)\n"
-    ));
-    out.push_str(&format!(
-        "sowie die Firmware {}. Der TBS-Treiber deckt Kernel {}.{} bis {}.{} ab.\n\n",
-        TBS5580_FIRMWARE.join(" und "),
-        TBS_DRIVER_MIN_KERNEL.0,
-        TBS_DRIVER_MIN_KERNEL.1,
-        TBS_DRIVER_MAX_KERNEL.0,
-        TBS_DRIVER_MAX_KERNEL.1
+        "Die Box meldet sich als {TBS5580_USB_ID} und braucht den Geraetetreiber dvb_usb_tbs5580\n\
+         sowie die Firmware {}.\n\n",
+        TBS5580_FIRMWARE.join(" und ")
     ));
     match kernel {
         Some(version) if kernel_too_new(version) => out.push_str(&format!(
-            "Kernel {}.{}: TBS nennt den Installer drv-tbs.sh fuer 6.8 bis 7.0. Scheitert der mit\n\
-             \"Unable to find a matching file on the page\", ist das ein Fehler im TBS-Skript und nicht\n\
-             im Kernel; das Skript unten baut dann aus den Quellen weiter (dokumentiert bis {}.{}).\n\
-             Klappt beides nicht, hilft ein aelterer Kernel (6.14 oder 6.8) oder der Userspace-Weg.\n\n",
+            "Kernel {}.{} ist neuer als der gepflegte TBS-Quellstand ({}.{} bis {}.{}). Der Mini-Build\n\
+             uebersetzt deshalb nur tbs5580.c gegen den laufenden Kernel und laesst dvb-core, V4L2 und\n\
+             media_build weg - genau dort brachen die bisherigen Versuche.\n\n",
             version.0,
             version.1,
+            TBS_DRIVER_MIN_KERNEL.0,
+            TBS_DRIVER_MIN_KERNEL.1,
             TBS_DRIVER_MAX_KERNEL.0,
             TBS_DRIVER_MAX_KERNEL.1
         )),
         Some(version) if kernel_supported(version) => out.push_str(&format!(
-            "Kernel {}.{} liegt im unterstuetzten Bereich, das Skript kann direkt laufen.\n\n",
+            "Kernel {}.{} liegt im unterstuetzten Bereich, der Mini-Build sollte direkt durchlaufen.\n\n",
             version.0, version.1
         )),
-        _ => out.push_str("Kernelversion unbekannt, das Skript prueft die Header selbst.\n\n"),
+        _ => out.push_str("Kernelversion unbekannt, das Skript prueft Header und Module selbst.\n\n"),
     }
-    out.push_str("Skript ausgeben und ausfuehren:\n  satviewd drivers --script | sudo sh\n\n");
-    out.push_str(&driver_script(kernel));
+    out.push_str("Ausfuehren (im SAT-Viewer-Verzeichnis):\n");
+    out.push_str("  sudo ./scripts/tbs-driver.sh              # nur das Geraetetreiber-Modul\n");
+    out.push_str("  sudo ./scripts/tbs-driver.sh --full       # media_build mit minimaler DVB-Konfiguration\n");
+    out.push_str("  sudo ./scripts/tbs-driver.sh --tbs-installer   # nur TBS-Installerskript\n\n");
+    out.push_str("Ohne Klon zur Hand geht auch:\n  satviewd drivers --script | sudo sh\n");
     out
 }
 
@@ -931,53 +844,42 @@ mod driver_tests {
     use super::*;
 
     #[test]
-    fn script_tries_the_tbs_installer_first() {
-        let script = driver_script(Some((7, 0)));
-        let installer = script.find("drv-tbs.sh").expect("installer");
-        let sources = script.find("media_build").expect("sources");
-        assert!(installer < sources);
-        assert!(script.contains("sh -x /tmp/drv-tbs.sh"));
-        assert!(script.contains("6.14"));
+    fn script_is_embedded_and_targets_the_box() {
+        let script = driver_script();
+        assert!(script.contains(TBS5580_USB_ID));
+        assert!(script.contains("tbs5580.c"));
+        assert!(script.contains("si2183"));
+        assert!(script.contains("av201x"));
+        assert!(script.contains("obj-m"));
+        assert!(script.contains("--full"));
     }
 
     #[test]
-    fn script_builds_on_supported_kernels() {
-        let script = driver_script(Some((6, 8)));
-        assert!(script.contains("git clone https://github.com/tbsdtv/media_build.git"));
-        assert!(script.contains("make install"));
-        assert!(script.contains("CONFIG_DVB_USB_TBS5580=m"));
+    fn script_does_not_build_the_whole_media_tree() {
+        let script = driver_script();
+        assert!(script.contains("M=\"$KO\""));
         assert!(!script.contains("make allyesconfig"));
-        assert!(script.contains("tbs-tuner-firmwares"));
-        assert!(script.contains("modprobe dvb_usb_tbs5580"));
-        assert!(script.contains("734c:5580"));
-        assert!(script.contains("INSTALLED"));
+        assert!(script.contains("--tbs-installer"));
     }
 
     #[cfg(target_os = "linux")]
-    fn shell_syntax_ok(script: &str) -> bool {
-        let path = std::env::temp_dir().join("satviewer-driver-script.sh");
-        if std::fs::write(&path, script).is_err() {
-            return false;
-        }
+    #[test]
+    fn embedded_script_is_valid_shell() {
+        let path = std::env::temp_dir().join("satviewer-tbs-driver.sh");
+        assert!(std::fs::write(&path, driver_script()).is_ok());
         let status = std::process::Command::new("sh")
             .arg("-n")
             .arg(&path)
             .status();
         let _ = std::fs::remove_file(&path);
-        status.map(|status| status.success()).unwrap_or(false)
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn generated_scripts_are_valid_shell() {
-        assert!(shell_syntax_ok(&driver_script(Some((6, 8)))));
-        assert!(shell_syntax_ok(&driver_script(Some((7, 0)))));
+        assert!(status.map(|status| status.success()).unwrap_or(false));
     }
 
     #[test]
-    fn summary_mentions_the_kernel_gap() {
+    fn summary_points_to_the_script_and_explains_newer_kernels() {
         let text = driver_summary(Some((7, 0)));
-        assert!(text.contains("Unable to find a matching file"));
+        assert!(text.contains("tbs5580.c"));
+        assert!(text.contains("./scripts/tbs-driver.sh"));
         assert!(text.contains("satviewd drivers --script"));
         let supported = driver_summary(Some((6, 8)));
         assert!(supported.contains("unterstuetzten Bereich"));
