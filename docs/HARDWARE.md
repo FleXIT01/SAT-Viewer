@@ -33,69 +33,52 @@ vor und nach dem Einstecken zu vergleichen. Denselben Bericht gibt die Weboberfl
 
 ### Treiber installieren
 
-Der kürzeste Weg: SAT-Viewer schreibt das Skript selbst, passend zum laufenden Kernel.
+Der kürzeste und robusteste Weg ist der Mini-Build: es wird **nur der Gerätetreiber** übersetzt, alles
+andere kommt aus dem laufenden Kernel.
 
 ```bash
-satviewd drivers             # Erklärung und Skript anzeigen
+sudo ./scripts/tbs-driver.sh
+```
+
+Das Skript legt die Firmware ab (falls nötig), holt `linux_media` nach `/usr/src/tbsdriver`, prüft mit
+`modinfo`, welche Bausteine der Kernel schon hat (`dvb_core`, `dvb_usb`, `si2183`, `av201x`) und übersetzt
+in `/usr/src/tbsdriver/ko` nur das, was fehlt: `tbs5580.c` und gegebenenfalls `si2183.c`, `av201x.c` sowie
+den `dvb_usb`-Kern. Danach liegen die Module in `/lib/modules/$(uname -r)/extra`, `depmod` läuft und
+`modprobe dvb_usb_tbs5580` wird versucht.
+
+Warum nicht `make allyesconfig` wie in der TBS-Anleitung: dabei wird der komplette Media-Teilbaum gebaut,
+also auch hunderte V4L2-Kamera- und Sensor-Treiber. Unter neuen Kerneln brechen genau die zuerst
+(`from_timer` entfernt, `__set_flex_counter`, unvollständiger `__kernel_timespec`, `bin2hex`), und
+`dvb-core` selbst stolpert über entfallene Timer-Helfer. Für die Box braucht es davon nichts.
+
+Weitere Modi:
+
+```bash
+sudo ./scripts/tbs-driver.sh --full              # media_build mit minimaler DVB-Konfiguration
+sudo ./scripts/tbs-driver.sh --tbs-installer     # nur das TBS-Skript drv-tbs.sh
+```
+
+`--full` ist der Rückfall, wenn der Kernel kein `dvb_core` mitbringt; dort baut media_build zusätzlich
+`dvb-core`. `--tbs-installer` ist der offizielle Weg von TBS: das Skript sucht auf `tbsiptv.com` nach
+einer Datei `tbsdvb_v*.tar.bz2` und endet mit „Unable to find a matching file on the page“, solange die
+TBS-Suche diese Datei nicht mehr ausliefert.
+
+Dasselbe Skript gibt der Daemon aus, wenn kein Klon zur Hand ist:
+
+```bash
 satviewd drivers --script | sudo sh
 ```
 
-Das Skript versucht zuerst den TBS-Installer `drv-tbs.sh` (laut TBS für Kernel 6.8 bis 7.0 gedacht) und
-baut erst danach aus den Quellen: Header prüfen, `media_build` + `linux_media` klonen, **minimale
-DVB-Konfiguration** schreiben, bauen, installieren. Zum Schluss legt es die Firmware nur ab, wenn sie fehlt,
-lädt `dvb_usb_tbs5580` und prüft `734c:5580` sowie `/dev/dvb` nach. Scheitert der Installer, steht die
-Diagnose `sh -x /tmp/drv-tbs.sh` direkt in der Ausgabe.
+### Wenn der Mini-Build scheitert
 
-Warum minimale Konfiguration statt `make allyesconfig`: das TBS-Rezept baut damit das komplette
-Media-Teilbaum mit, also hunderte V4L2-Kamera- und Sensor-Treiber (ccs, adv7xxx, cx25840, max2175 …).
-Unter neuen Kerneln brechen genau diese zuerst (`__set_flex_counter`, unvollständiger
-`__kernel_timespec`, `bin2hex`), obwohl für die Box nur DVB gebraucht wird. Gebaut werden deshalb nur
-`dvb-core`, `dvb-usb`, `si2183`, `av201x` und `dvb-usb-tbs5580`.
+Reihenfolge:
 
-Von Hand, Kernel 6.8 bis 6.14 (der bequeme Weg, mit Root-Rechten):
-
-```bash
-curl -sSf https://www.tbsdtv.com/download/document/linux/drv-tbs.sh | sh
-```
-
-Ältere Kernel, oder wenn der Installer nicht passt, aus den Quellen:
-
-```bash
-sudo apt install build-essential linux-headers-$(uname -r)   # Debian/Ubuntu
-mkdir -p ~/tbsdriver && cd ~/tbsdriver
-git clone https://github.com/tbsdtv/media_build.git
-git clone --depth=1 https://github.com/tbsdtv/linux_media.git -b latest ./media
-cd media_build
-make dir DIR=../media
-make -j"$(nproc)"
-sudo make install
-```
-
-### Firmware installieren
-
-```bash
-wget http://www.tbsdtv.com/download/document/linux/tbs-tuner-firmwares_v1.0.tar.bz2
-sudo tar jxvf tbs-tuner-firmwares_v1.0.tar.bz2 -C /lib/firmware/
-```
-
-Danach neu starten (oder `sudo depmod -a && sudo modprobe dvb_usb_tbs5580`).
-
-### Wenn Installer und Quellbau scheitern
-
-Reihenfolge, die sich in der Praxis bewährt hat:
-
-1. **Installer noch einmal, mit Diagnose:** `sh -x /tmp/drv-tbs.sh`. Das Skript sucht auf
-   `tbsiptv.com` nach einer Datei `tbsdvb_v*.tar.bz2`; finden sich auf der Suchseite keine Einträge mehr,
-   endet es mit „Unable to find a matching file on the page“. Das ist ein Fehler auf TBS-Seite; ein
-   manueller Download von [tbsdtv.com/download](https://www.tbsdtv.com/download/index.html?path=0_4)
-   (Abschnitt TBS5580, Linux Driver) führt zum Ziel.
-2. **Offline-Paket:** TBS bietet ein „Open Source Linux Driver Offline Package“ an; es deckt je nach
-   Ausgabe 4.19 bis 6.12 ab.
-3. **Kernel bis 6.14 booten:** unter Ubuntu zum Beispiel ein vorhandenes 6.8 aus einer zweiten
-   Installation oder ein Mainline-Kernel von `kernel.ubuntu.com/mainline`. Danach `satviewd drivers
-   --script | sudo sh`.
-4. **Userspace-Treiber:** der einzige Weg, der ohne Kernelmodul und damit unabhängig von der
-   Kernelversion funktioniert. Siehe `docs/ARCHITEKTUR.md` und `docs/ROADMAP.md` (M8).
+1. **Fehlermeldung ansehen:** der Mini-Build übersetzt wenige Dateien, die Ausgabe ist kurz. Häufig fehlt
+   nur ein Include, oder eine Kernel-Schnittstelle hat sich verschoben.
+2. **`--full`:** baut `dvb-core` mit, falls der Kernel keins mitbringt.
+3. **Kernel bis 6.14 booten:** dort ist der TBS-Quellstand gepflegt; unter Ubuntu zum Beispiel ein 6.8 aus
+   einer zweiten Installation oder ein Mainline-Kernel von `kernel.ubuntu.com/mainline`.
+4. **Userspace-Treiber:** der einzige Weg ganz ohne Kernelmodul; siehe `docs/ROADMAP.md` (M8).
 
 ### Nach dem Neustart
 
