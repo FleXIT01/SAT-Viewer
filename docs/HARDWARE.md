@@ -37,8 +37,13 @@ Der kürzeste und robusteste Weg ist der Mini-Build: es wird **nur der Gerätetr
 andere kommt aus dem laufenden Kernel.
 
 ```bash
-sudo ./scripts/tbs-driver.sh
+sudo ./scripts/tbs-driver.sh            # übersetzen und installieren, nichts laden
+sudo ./scripts/tbs-driver.sh --load     # zusätzlich laden
 ```
+
+Das Skript lädt **von sich aus nichts**. Grund: ein Gerätetreiber, der zum laufenden Kernel nicht
+passt, kann den Rechner aufhängen – dann hilft nur ein Neustart. Laden deshalb bewusst und möglichst von
+einer Textkonsole aus (`Ctrl+Alt+F3`), damit die Grafikoberfläche nicht mitgeht.
 
 Das Skript legt die Firmware ab (falls nötig), holt `linux_media` nach `/usr/src/tbsdriver`, prüft mit
 `modinfo`, welche Bausteine der Kernel schon hat (`dvb_core`, `dvb_usb`, `si2183`, `si2157`, `av201x`) und
@@ -80,6 +85,33 @@ Dasselbe Skript gibt der Daemon aus, wenn kein Klon zur Hand ist:
 
 ```bash
 satviewd drivers --script | sudo sh
+```
+
+### Wenn der Rechner beim Laden hängt
+
+Symptom: nach `--load` oder `sudo modprobe dvb_usb_tbs5580` friert der Rechner ein, nur ein Neustart
+hilft. Der Kernel-Log liegt dann nicht mehr im laufenden System, aber oft in einer der beiden Senken:
+
+```bash
+sudo ls /sys/fs/pstore/                              # crash-dump des letzten Absturzes
+sudo cat /sys/fs/pstore/dmesg-ramoops-0 | tail -60
+sudo journalctl -k -b -1 | tail -60                  # vorherige Sitzung, falls persistent
+```
+
+Danach in dieser Reihenfolge eingrenzen, damit nicht jedes Mal der ganze Rechner neu startet:
+
+```bash
+sudo modprobe si2183        # berührt das Gerät nicht
+sudo modprobe si2157
+sudo modprobe av201x
+sudo modprobe dvb_usb_tbs5580   # dieser Schritt spricht die Box an
+```
+
+Hängt es schon bei `si2183`, liegt es am I2C-/Frontend-Teil. Hängt es erst beim Gerätetreiber, liegt es
+im USB-Teil (Firmware-Upload, Bulk-Transfers, CI-Anbindung). Zum Aufräumen:
+
+```bash
+sudo ./scripts/tbs-driver.sh --remove
 ```
 
 ### Wenn der Mini-Build scheitert
