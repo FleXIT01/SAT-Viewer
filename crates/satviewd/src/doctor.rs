@@ -267,8 +267,12 @@ pub fn driver_steps(kernel: Option<(u32, u32)>) -> Vec<String> {
         .unwrap_or_else(|| "unbekannt".to_string());
     let mut steps = Vec::new();
     steps.push(format!(
-        "Im SAT-Viewer-Verzeichnis: sudo ./scripts/tbs-driver.sh – baut nur den Geraetetreiber gegen Kernel {version} und laedt ihn"
+        "Im SAT-Viewer-Verzeichnis: sudo ./scripts/tbs-driver.sh – baut nur den Geraetetreiber gegen Kernel {version}, ohne zu laden"
     ));
+    steps.push(
+        "Laden nur bewusst: sudo ./scripts/tbs-driver.sh --load (ein fehlerhaftes Modul kann den Kernel aufhaengen; danach pstore/journalctl der letzten Sitzung ansehen)"
+            .to_string(),
+    );
     steps.push(format!(
         "Faellt der Mini-Build aus: sudo ./scripts/tbs-driver.sh --full (media_build mit minimaler DVB-Konfiguration), sonst Kurzweg mit Root-Rechten: curl -sSf {EASY_INSTALL_URL} | sh"
     ));
@@ -894,9 +898,17 @@ pub fn driver_summary(kernel: Option<(u32, u32)>) -> String {
         _ => out.push_str("Kernelversion unbekannt, das Skript prueft Header und Module selbst.\n\n"),
     }
     out.push_str("Ausfuehren (im SAT-Viewer-Verzeichnis):\n");
-    out.push_str("  sudo ./scripts/tbs-driver.sh              # nur das Geraetetreiber-Modul\n");
-    out.push_str("  sudo ./scripts/tbs-driver.sh --full       # media_build mit minimaler DVB-Konfiguration\n");
-    out.push_str("  sudo ./scripts/tbs-driver.sh --tbs-installer   # nur TBS-Installerskript\n\n");
+    out.push_str(
+        "  sudo ./scripts/tbs-driver.sh            # uebersetzen und installieren, ohne Laden\n",
+    );
+    out.push_str("  sudo ./scripts/tbs-driver.sh --load     # zusaetzlich laden (kann den Kernel aufhaengen)\n");
+    out.push_str("  sudo ./scripts/tbs-driver.sh --remove   # eigene Module wieder entfernen\n");
+    out.push_str("  sudo ./scripts/tbs-driver.sh --full     # media_build mit minimaler DVB-Konfiguration\n\n");
+    out.push_str("Nach einem haengenden Laden: neu starten, dann\n");
+    out.push_str(
+        "  sudo cat /sys/fs/pstore/dmesg-ramoops-0 | tail -60   (falls pstore aktiv ist)\n",
+    );
+    out.push_str("  sudo journalctl -k -b -1 | tail -60\n\n");
     out.push_str("Ohne Klon zur Hand geht auch:\n  satviewd drivers --script | sudo sh\n");
     out
 }
@@ -922,6 +934,8 @@ mod driver_tests {
         assert!(script.contains("M=\"$KO\""));
         assert!(!script.contains("make allyesconfig"));
         assert!(script.contains("--tbs-installer"));
+        assert!(script.contains("--load"));
+        assert!(script.contains("--remove"));
     }
 
     #[test]

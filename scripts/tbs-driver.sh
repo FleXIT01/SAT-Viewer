@@ -1,13 +1,15 @@
 #!/bin/sh
 # SAT-Viewer – TBS5580 unter Linux einrichten
 #
-# Standard: Es wird nur das Geraetetreiber-Modul uebersetzt (tbs5580.c), plus
-# die Bausteine, die der laufende Kernel nicht schon mitbringt. dvb-core und
-# die V4L2-Treiber werden gar nicht angefasst; damit entfallen die Bruchstellen
-# von media_build (from_timer, __set_flex_counter, Kamera-Sensoren).
+# Standard: Es wird nur uebersetzt, nichts geladen. Das Laden eines
+# Geraetetreibers kann den Kernel aufhaengen; deshalb nur ausdruecklich mit
+# --load. Uebersetzt wird der Geraetetreiber (tbs5580.c) plus die Bausteine,
+# die der laufende Kernel nicht mitbringt; dvb-core und V4L2 bleiben unberuehrt.
 #
 # Aufruf:
-#   sudo ./scripts/tbs-driver.sh            # Mini-Build, schnellster Weg
+#   sudo ./scripts/tbs-driver.sh            # nur uebersetzen und installieren
+#   sudo ./scripts/tbs-driver.sh --load     # zusaetzlich Module laden (Risiko: Kernel haengt)
+#   sudo ./scripts/tbs-driver.sh --remove   # eigene Module wieder entfernen
 #   sudo ./scripts/tbs-driver.sh --full     # media_build mit minimaler DVB-Konfiguration
 #   sudo ./scripts/tbs-driver.sh --tbs-installer   # nur TBS-Installer drv-tbs.sh
 set -eu
@@ -17,13 +19,16 @@ TBS_INSTALLER_URL="https://www.tbsdtv.com/download/document/linux/drv-tbs.sh"
 USB_ID="734c:5580"
 WORK="/usr/src/tbsdriver"
 MODE="tiny"
+LOAD=0
 
 for argument in "$@"; do
     case "$argument" in
         --full) MODE="full" ;;
         --tbs-installer) MODE="installer" ;;
+        --load) LOAD=1 ;;
+        --remove) MODE="remove" ;;
         -h|--help)
-            sed -n '2,15p' "$0"
+            sed -n '2,16p' "$0"
             exit 0
             ;;
         *)
@@ -100,13 +105,28 @@ require_headers() {
 
 finish() {
     depmod -a
-    modprobe -r dvb_usb_tbs5580 2>/dev/null || true
-    for component in av201x si2157 si2183; do
+    echo "Module installiert: /lib/modules/$KREL/extra"
+    if [ "$LOAD" != 1 ]; then
+        echo
+        echo "Es wurde nichts geladen. Laden erst mit --load, und besser in einer Textkonsole,"
+        echo "weil ein fehlerhaftes Modul den Rechner aufhaengen kann:"
+        echo "  sudo $0 --load"
+        echo "Nach einem haengenden Laden: neu starten und"
+        echo "  sudo ls /sys/fs/pstore/ ; sudo cat /sys/fs/pstore/dmesg-ramoops-0 | tail -60"
+        echo "  sudo journalctl -k -b -1 | tail -60"
+        echo "Module wieder entfernen: sudo $0 --remove"
+        return
+    fi
+    echo
+    echo "== Laden (kann den Kernel aufhaengen) =="
+    for component in si2183 si2157 av201x; do
         if [ -f "/lib/modules/$KREL/extra/$component.ko" ]; then
-            modprobe "$component" 2>/dev/null || echo "$component liess sich nicht laden" >&2
+            echo "lade $component"
+            modprobe "$component" || { echo "$component liess sich nicht laden" >&2; return 1; }
         fi
     done
-    modprobe dvb_usb_tbs5580 2>/dev/null || echo "modprobe meldet ein Problem, siehe dmesg" >&2
+    echo "lade dvb_usb_tbs5580"
+    modprobe dvb_usb_tbs5580 || { echo "dvb_usb_tbs5580 liess sich nicht laden, siehe dmesg" >&2; return 1; }
     sleep 2
     echo
     echo "== Kontrolle =="
@@ -119,6 +139,22 @@ finish() {
         echo "Danach: satviewd doctor"
     fi
 }
+
+remove_modules() {
+    for module in dvb_usb_tbs5580 si2183 si2157 av201x; do
+        modprobe -r "$module" 2>/dev/null || true
+    done
+    for module in dvb-usb-tbs5580 si2183 si2157 av201x; do
+        rm -f "/lib/modules/$KREL/extra/$module.ko"
+    done
+    depmod -a
+    echo "Eigene Module entfernt."
+}
+
+if [ "$MODE" = "remove" ]; then
+    remove_modules
+    exit 0
+fi
 
 if [ "$MODE" = "installer" ]; then
     echo "== TBS-Installer drv-tbs.sh =="
@@ -133,7 +169,9 @@ if [ "$MODE" = "installer" ]; then
         exit 1
     fi
     ensure_firmware
-    finish
+    echo
+    echo "Der TBS-Installer laedt Module selbst. Kontrolle:"
+    echo "  lsmod | grep -E 'tbs|dvb_usb' ; ls /dev/dvb/adapter0/ ; dmesg | tail -20"
     exit 0
 fi
 
