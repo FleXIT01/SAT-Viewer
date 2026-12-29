@@ -41,10 +41,23 @@ sudo ./scripts/tbs-driver.sh
 ```
 
 Das Skript legt die Firmware ab (falls nötig), holt `linux_media` nach `/usr/src/tbsdriver`, prüft mit
-`modinfo`, welche Bausteine der Kernel schon hat (`dvb_core`, `dvb_usb`, `si2183`, `av201x`) und übersetzt
-in `/usr/src/tbsdriver/ko` nur das, was fehlt: `tbs5580.c` und gegebenenfalls `si2183.c`, `av201x.c` sowie
-den `dvb_usb`-Kern. Danach liegen die Module in `/lib/modules/$(uname -r)/extra`, `depmod` läuft und
-`modprobe dvb_usb_tbs5580` wird versucht.
+`modinfo`, welche Bausteine der Kernel schon hat (`dvb_core`, `dvb_usb`, `si2183`, `si2157`, `av201x`) und
+übersetzt in `/usr/src/tbsdriver/ko` nur das, was fehlt: `tbs5580.c` und gegebenenfalls `si2183.c`,
+`si2157.c`, `av201x.c` sowie den `dvb_usb`-Kern. Danach liegen die Module in
+`/lib/modules/$(uname -r)/extra`, `depmod` läuft, die Bausteine werden geladen und zuletzt
+`dvb_usb_tbs5580`.
+
+Zwei kleine Anpassungen bringt das Skript mit, weil TBS eigene Kernel-Schnittstellen voraussetzt:
+
+- **`si2183.c`**: TBS erweitert `struct dvb_frontend_ops` um `set_property`, `spi_read`, `spi_write`,
+  `eeprom_read` und `eeprom_write`. Im Kernel gibt es diese Felder nicht, der Bau bricht dort ab. Der
+  Patch entfernt die fünf Einträge samt der zugehörigen Funktionen – sie bedienen nur EEPROM-/ECP3-Zugriffe
+  der USB-Bridge, nicht das Tuning.
+- **`av201x.h`**: der Header enthält einen `static inline`-Platzhalter für `av201x_attach`, solange
+  `IS_REACHABLE(CONFIG_MEDIA_TUNER_AV201X)` im Kernel falsch ist. Beim Mitbauen kollidiert der Platzhalter
+  mit der echten Definition; der Patch lässt nur die Deklaration stehen.
+
+Beide Patches werden im Skript als Diff mitgeführt; `patch` muss installiert sein (`apt install patch`).
 
 Warum nicht `make allyesconfig` wie in der TBS-Anleitung: dabei wird der komplette Media-Teilbaum gebaut,
 also auch hunderte V4L2-Kamera- und Sensor-Treiber. Unter neuen Kerneln brechen genau die zuerst
