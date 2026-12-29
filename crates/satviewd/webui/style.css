@@ -424,6 +424,18 @@ main {
   gap: 2px;
 }
 
+.doctor {
+  margin: 12px 0 0;
+  padding: 12px;
+  background: var(--panel-2, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
 .footer {
   padding: 10px 20px;
   border-top: 1px solid var(--border);

@@ -1,5 +1,6 @@
 use crate::backend;
 use crate::config::Config;
+use crate::doctor;
 use crate::player;
 use crate::timers::{TimerStatus, TimerStore};
 use sat_core::channels::ChannelDatabase;
@@ -335,6 +336,10 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             }
             _ => send_text(&mut stream, 405, "Nur GET oder PUT"),
         },
+        "/api/doctor" => {
+            let report = doctor::run(&state.config());
+            send_json(&mut stream, 200, &json!({ "ok": true, "report": report }))
+        }
         "/api/timers" => match method {
             "GET" => {
                 let path = state.config().timers_path();

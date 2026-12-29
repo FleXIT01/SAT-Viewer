@@ -36,9 +36,23 @@ const ui = {
   settingsForm: el("settings-form"),
   settingsHint: el("settings-hint"),
   settingsPaths: el("settings-paths"),
+  doctorReport: el("doctor-report"),
   scanStored: el("scan-stored"),
   scanConfig: el("scan-config"),
 };
+
+async function runDoctor() {
+  ui.settingsHint.textContent = "Prüfe Treiber, Firmware und Geräte …";
+  try {
+    const response = await fetch("/api/doctor");
+    const payload = await response.json();
+    ui.doctorReport.textContent = payload.report || "Kein Bericht";
+    ui.doctorReport.classList.remove("hidden");
+    ui.settingsHint.textContent = "Bericht siehe unten. Fehlende Punkte stehen unter „Nächste Schritte“.";
+  } catch (error) {
+    ui.settingsHint.textContent = `Prüfung fehlgeschlagen: ${error}`;
+  }
+}
 
 function message(text, kind = "info") {
   ui.message.textContent = text;
@@ -701,6 +715,7 @@ ui.fullscreen.addEventListener("click", () => {
 });
 ui.settingsForm.addEventListener("submit", saveSettings);
 el("settings-reload").addEventListener("click", loadSettings);
+el("settings-doctor").addEventListener("click", runDoctor);
 ui.scanStored.addEventListener("click", () => scan("stored"));
 ui.scanConfig.addEventListener("click", () => scan("config"));
 ui.video.addEventListener("error", () => {

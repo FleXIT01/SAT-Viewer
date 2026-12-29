@@ -1,5 +1,6 @@
 mod backend;
 mod config;
+mod doctor;
 mod httpd;
 mod player;
 mod timers;
@@ -102,6 +103,7 @@ fn run() -> Result<()> {
 
     match command.as_str() {
         "probe" => command_probe(&config, &options)?,
+        "doctor" => println!("{}", doctor::run(&config)),
         "services" => command_services(&config, &database, &options)?,
         "scan" => command_scan(&config, &mut database, &options)?,
         "status" => command_status(&config),
@@ -127,6 +129,7 @@ fn print_help() {
          Aufruf: satviewd <Befehl> [--schlüssel=wert …]\n\
          \n\
          Befehle:\n\
+           doctor              Treiber, Firmware, Geräte und Rechte prüfen\n\
            probe               Tuner, Frontends und CI-Slots auflisten\n\
            services [--json]   Sender aus der Datenbank anzeigen\n\
            scan                Sendersuchlauf (--mode=stored|config)\n\
@@ -142,7 +145,10 @@ fn print_help() {
          Optionen:\n\
            --config=<pfad>     Konfigurationsdatei (Standard: {})\n\
            --port=<port>       HTTP-Port (Standard: 8230)\n\
-           --bind=<adresse>    Bind-Adresse (Standard: 127.0.0.1)\n",
+           --bind=<adresse>    Bind-Adresse (Standard: 127.0.0.1)\n\
+         \n\
+         Nach „cargo build --release“ liegt das Programm unter ./target/release/satviewd.\n\
+         Alternativ immer: cargo run --release -- <Befehl>\n",
         backend::platform(),
         Config::default_path().display()
     );
