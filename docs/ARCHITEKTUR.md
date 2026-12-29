@@ -52,6 +52,7 @@ getrennt.
   vollständig testbar.
 - `channels`: Senderdatenbank als JSON, Zusammenführung über `(Transponder, service_id)`; LCN bleibt
   erhalten, wenn ein erneuter Scan keine mitbringt.
+- `remux`: MPEG-TS → fragmented MP4 für den Browser (siehe unten).
 - `ci`: EN-50221-Codec (TPDU, Session-Layer, APDU-Tags, CICAM-PMT) als reine Datenstrukturen.
 - `tuner`: Traits `Tuner`, `SectionSource`, `TransportStream`, `AdapterInfo`, `CaSlot`; dazu
   `lock_with_retries`.
@@ -86,6 +87,58 @@ PAT und PMT werden mitgefiltert, damit Player das Programm ohne fremde Tabellen 
 Nachteil ist eine PID pro Demux-Gerät; die TBS5580 stellt genügend Demux-Geräte bereit (im Zweifel
 `demux_base` in der Konfiguration erhöhen).
 
+## Wiedergabe im Browser (Remuxer)
+
+Der Browser kann MPEG-TS nicht direkt abspielen. Statt FFmpeg/GStreamer anzubinden, packt der Daemon den
+Transportstrom selbst in fragmented MP4 um (`sat-core/src/remux`), das der Browser über Media Source
+Extensions (MSE) wiedergibt. Das ist reines Rust ohne externe Bibliotheken und funktioniert damit unter
+Linux und Windows gleich.
+
+Aufbau in Schichten:
+
+- `pes`: TS-Paket → PES. Ein `PidDemuxer` führt pro PID einen eigenen Puffer, prüft den
+  Continuity-Counter (Duplikate werden verworfen) und beachtet `PES_packet_length` als Obergrenze.
+  `PesAssembler` setzt PES-Köpfe zu vollständigen Zugriffseinheiten zusammen und liest PTS/DTS.
+- `avc`: Annex-B-Split in NAL-Units, SPS-Parser (Auflösung inklusive Crop), Bau von `avcC` und des
+  Codec-Strings (`avc1.PPCCLL`). Keyframe ist ausschließlich eine IDR-NAL (Typ 5).
+- `aac`: ADTS-Kopf → Access Unit, `AudioSpecificConfig` aus Profil/Samplerate/Kanälen, `esds`-Box.
+- `boxes`: MP4-Box-Writer (Längen, `full box`-Köpfe, `tfdt` v1).
+- `mod` (Remuxer): hält je Track die Beschreibung, schreibt das Init-Segment und sammelt Samples zu
+  Fragmenten von rund zwei Sekunden.
+
+Bewusste Entscheidungen:
+
+- **Zwei Init-Segmente statt einem.** Jeder Track bekommt ein eigenes `moov` mit genau einem `trak`
+  (Track-ID 1). Ein gemeinsames `moov` mit zwei Spuren wäre pro `SourceBuffer` mehrdeutig, und MSE
+  verlangt pro `SourceBuffer` ein eigenes Init-Segment. Audio kann deshalb auch dann starten, wenn die
+  Video-SPS noch fehlt.
+- **Fragmente erst nach dem Init.** Der Remuxer gibt das Init-Segment einmalig aus (`Output::Init`) und
+  puffert Samples, bis es geschrieben ist – sonst verwirft der Browser das Fragment.
+- **Schnitt an Keyframes.** Geflusht wird an einer IDR-Grenze; der letzte Keyframe bleibt Start des
+  nächsten Fragments, damit kein Fragment mit einem P-Frame beginnt.
+- **Eigenes Transportformat.** Die Antwort auf `/mse/<id>` beginnt mit einer JSON-Kopfzeile (Mime-Typ je
+  Track, Auflösung, Base64-kodiertes Init-Segment), gefolgt von Frames
+  `[u8 Track][u32 Länge][Nutzlast]` (Track 0 = Video, 1 = Audio). Kein Container, kein Multiplexing –
+  der Client schiebt jede Nutzlast in den `SourceBuffer` des passenden Tracks.
+- **HTTP-Status erst bei Daten.** Der Header wird erst gesendet, wenn der erste verwertbare Chunk fließt.
+  Kommt innerhalb von vier Sekunden nichts (kein Lock, kein Empfang, kein Tuner), antwortet der Server mit
+  503 und einer lesbaren Meldung statt mit einer leeren 200-Antwort.
+- **Grenze H.264/AAC.** HEVC, UHD und andere Codecs kann der Remuxer nicht; dort bleibt der externe
+  Player. Die Oberfläche erkennt das und bietet ihn an.
+
+## Oberfläche, EPG, Timer
+
+- Die Weboberfläche (`crates/satviewd/webui`, als `include_str!` im Binary) besteht aus einer Seite mit
+  Player, Senderliste und vier Reitern (Programm, Timer, Aufnahmen, Einstellungen). Kein Build-Schritt,
+  kein Framework.
+- `GET /api/epg?id=` fährt den Sender für rund sechs Sekunden an und liest EIT (Present/Following,
+  Table-IDs 0x4E–0x6F). Weil das den Tuner belegt, läuft es unter demselben `Mutex` wie Wiedergabe und
+  Aufnahme: ist der Tuner belegt, antwortet die Route mit 409.
+- Timer liegen als JSON in `timers.json`; ein Thread prüft alle 15 Sekunden, startet fällige Aufnahmen und
+  schreibt den Status zurück (`geplant`, `läuft`, `fertig`, `fehler`).
+- Favoriten und Ausblenden sind Flags am `Service` in der Senderdatenbank; `channels::visible` und
+  `channels::favorites` filtern, ein erneuter Scan behält die Flags.
+
 ## CI/CAM und ORF
 
 Der CI-Slot wird über `/dev/dvb/adapterN/ca0` angesprochen. Ausgelesen werden Fähigkeiten des Geräts,
@@ -117,8 +170,8 @@ Modulation, LNB-Grenzen, DiSEqC-Port, Tuning-Space-Kennungen) und meldet für al
 
 ## Threading und Zustand
 
-- `satviewd` ist ein Single-Prozess-Daemon: ein Thread pro HTTP-Verbindung, Wiedergaben werden über einen
-  `Mutex` serialisiert (ein Tuner, ein Stream).
+- `satviewd` ist ein Single-Prozess-Daemon: ein Thread pro HTTP-Verbindung. Ein `Mutex` serialisiert
+  Wiedergabe und EPG-Abfrage, ein zweiter die Aufnahme (ein Tuner, ein Vorgang gleichzeitig).
 - Die Senderdatenbank liegt in einem `Mutex<ChannelDatabase>` und wird nach jedem Scan atomar geschrieben
   (temporäre Datei + `rename`).
 - Hardware wird pro Vorgang geöffnet und wieder geschlossen; es gibt keinen dauerhaft gehaltenen

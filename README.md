@@ -5,8 +5,9 @@ TBS5580 als Zielhardware. Verschlüsselte Programme (z. B. ORF) laufen ausschlie
 CI/CAM-Modul mit gültiger Karte; SAT-Viewer selbst entschlüsselt nichts.
 
 **Status: Prototyp 0.1.** Der Linux-Pfad (LinuxDVB) ist implementiert und getestet, der Windows-Pfad (BDA)
-ist als Gerüst vorhanden. Es gibt noch keine Oberfläche mit eingebettetem Videobild – die Wiedergabe wird
-an mpv/VLC übergeben.
+ist als Gerüst vorhanden. Die Weboberfläche zeigt das laufende Programm direkt im Browser (MPEG-TS wird im
+Daemon zu fragmented MP4 umgepackt und über Media Source Extensions abgespielt). Ein externer Player bleibt
+als Ausweichweg für Formate, die der Browser nicht kann.
 
 ## Was funktioniert
 
@@ -16,11 +17,15 @@ an mpv/VLC übergeben.
 | Sendersuchlauf | implementiert: PAT/PMT/SDT/NIT/BAT/EIT-Auswertung, LCN-Sortierung |
 | Senderdatenbank | implementiert: JSON, Zusammenführung, Suche, LCN |
 | Live-Streaming | implementiert: PID-Filter → DVR → HTTP (`/stream/<id>`, MPEG-TS) |
-| Aufnahme | implementiert: `.ts` auf Platte, zeitbegrenzt oder bis Abbruch |
+| Videobild im Browser | implementiert: Remuxer MPEG-TS → fragmented MP4 (`/mse/<id>`), Wiedergabe über MSE |
+| Aufnahme | implementiert: `.ts` auf Platte, zeitbegrenzt oder bis Abbruch, Start/Stopp per Weboberfläche |
+| Timer | implementiert: Anlegen aus der Senderliste oder aus dem EPG, Hintergrundprüfung alle 15 s |
+| EPG | implementiert: EIT-Auswertung (Present/Following) für den gewählten Sender |
+| Favoriten und Ausblenden | implementiert: Stern in der Senderliste, ausgeblendete Sender verschwinden |
+| Einstellungen | implementiert: Weboberfläche und `GET`/`PUT /api/config` |
 | CI/CAM (ORF) | implementiert: CI-Slot- und Modulstatus über `/dev/dvb/adapterN/ca0`, EN-50221-Codec |
-| Weboberfläche + HTTP-API | implementiert: Senderliste, Empfangsstatus, Suchlauf, Wiedergabe-Start |
+| Weboberfläche + HTTP-API | implementiert: Player, Senderliste, EPG, Timer, Aufnahmen, Einstellungen |
 | Tuner-Anbindung Windows (DirectShow/BDA) | **Gerüst**: Tuning-Parameter-Abbildung vorhanden, COM-Anbindung offen |
-| Eingebettete Videowiedergabe | **offen**: Wiedergabe startet im externen Player |
 
 ## Hardware
 
@@ -51,11 +56,14 @@ satviewd scan --mode=config        # nur die Starttransponder aus der Konfigurat
 satviewd services                  # Senderliste (LCN, Name, Satellit, Transponder, Flags)
 satviewd status                    # Lock, SNR, CI-Modul, Player
 satviewd tune 12692 H 22000        # Transponder direkt anfahren (MHz, Polarisation, kSym/s)
-satviewd serve                     # HTTP-API und Weboberfläche auf http://127.0.0.1:8230
+satviewd serve                     # Weboberfläche und HTTP-API auf http://127.0.0.1:8230
 satviewd play <id>                 # Wiedergabe im Player starten (Daemon startet bei Bedarf mit)
 satviewd record <id> --seconds=600 --out=orf1.ts
 satviewd ci                        # CI-Slot-/CAM-Status
 ```
+
+Danach im Browser `http://127.0.0.1:8230` öffnen, links einen Sender anklicken – das Bild erscheint
+im Player. Rechts neben dem Bild liegen die Reiter *Programm*, *Timer*, *Aufnahmen* und *Einstellungen*.
 
 Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 `~/.local/share/satviewer/channels.json` (Windows: `%APPDATA%`). Abweichende Pfade über `--config=<datei>`.
@@ -64,18 +72,43 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 
 | Route | Zweck |
 | --- | --- |
-| `GET /` | Weboberfläche (Senderliste, Empfangsstatus, Suchlauf) |
-| `GET /api/services` | Senderliste als JSON |
+| `GET /` | Weboberfläche (Player, Senderliste, Programm, Timer, Aufnahmen, Einstellungen) |
 | `GET /api/status` | Adapter, Frontend, Lock/SNR, CAM-Status, Player |
+| `GET /api/services?all=1` | Senderliste als JSON; ohne `all` ohne ausgeblendete Sender |
+| `POST /api/service?id=<id>&favorite=0\|1&hidden=0\|1` | Favorit/Ausblenden setzen |
 | `GET /api/scan?mode=stored\|config` | Sendersuchlauf auslösen und Ergebnis zurückgeben |
-| `GET /api/play?id=<id>` | Wiedergabe im externen Player starten |
-| `GET /stream/<id>` | MPEG-TS-Livestream des Senders |
+| `GET /api/epg?id=<id>` | Programminformationen des Senders (Live-Abfrage über EIT, ca. 6 s) |
+| `POST /api/play?id=<id>` | Wiedergabe im externen Player starten |
+| `GET /api/config` | Konfiguration, Pfade |
+| `PUT /api/config` | Konfiguration ersetzen (JSON-Rumpf), speichert auf Platte |
+| `GET /api/timers` | Timerliste |
+| `POST /api/timers?id=<id>&start=<unix>&duration=<sek>` | Timer anlegen |
+| `POST /api/timers/delete?timer=<id>` | Timer löschen |
+| `POST /api/record?id=<id>&seconds=<sek>` | Aufnahme starten (Datei landet im Aufnahmeverzeichnis) |
+| `GET /api/recordings` | Aufnahmen im Verzeichnis mit Größe |
+| `GET /stream/<id>` | MPEG-TS-Livestream (für mpv, VLC, jeden TS-Player) |
+| `GET /mse/<id>` | fragmented MP4 für den Browser-Player (siehe unten) |
 
-Der Stream funktioniert mit jedem Player, der MPEG-TS über HTTP versteht:
+Der TS-Stream funktioniert mit jedem Player, der MPEG-TS über HTTP versteht:
 
 ```bash
 mpv http://127.0.0.1:8230/stream/12345
 ```
+
+### Videobild im Browser
+
+Beim Klick auf einen Sender lädt die Oberfläche `/mse/<id>`. Der Daemon liest den Transportstrom,
+filtert die PIDs des Senders, baut aus PES-Paketen H.264- und AAC-Frames und schreibt daraus
+fragmented MP4. Der Browser hängt die Daten über Media Source Extensions an ein `<video>`-Element.
+
+Übertragen wird ein einfaches eigenes Protokoll: eine Kopfzeile als JSON (Mime-Typ, Auflösung,
+Base64-Init-Segmente je Track), danach Frames im Format `[Track 0=Video, 1=Audio][Länge u32][Daten]`.
+
+- Unterstützt werden **H.264** und **AAC-LC**, also die Regel bei DVB-S/S2 (SD und HD).
+- **HEVC/H.265 und UHD** kann der Remuxer nicht, dort meldet die Oberfläche das und bietet den
+  externen Player an.
+- Kommt innerhalb von vier Sekunden kein verwertbarer Datenstrom (kein Lock, kein Empfang), antwortet
+  der Server mit HTTP 503 und einer lesbaren Meldung statt mit einer leeren 200-Antwort.
 
 ## Architektur in einem Absatz
 
@@ -103,12 +136,14 @@ Vollständige Beschreibung: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md). Nächste
   Ein Sendersuchlauf ohne Karte ist hier naturgemäß nicht reproduzierbar.
 - **Windows ist offen:** `sat-bda` bildet Tuning-Parameter ab und meldet sonst klar „nicht implementiert“.
   Der Daemon läuft unter Windows, die Tuner-Anbindung fehlt.
-- **Kein eingebetteter Player:** Ohne FFmpeg/GStreamer-Anbindung übernimmt mpv/VLC die Dekodierung.
+- **Browser-Player nur für H.264/AAC:** HEVC, UHD und exotische Codecs laufen nicht über den Remuxer;
+  dort bleibt der externe Player (mpv/VLC) der Weg. Der Browser entscheidet selbst, ob er den Codec
+  dekodieren kann – die Oberfläche zeigt es an.
+- **Ein Tuner gleichzeitig:** Wiedergabe, Aufnahme und EPG-Abfrage teilen sich den Tuner; läuft etwas,
+  antworten die anderen Routen mit HTTP 409.
 - **ISO 6937 teilweise:** Die DVB-Zeichentabelle ist für westeuropäische Texte (inkl. Umlauten über
   kombinierende Akzente) umgesetzt; seltene Zeichen außerhalb dieses Bereichs werden ersatzweise
   abgebildet.
-- **Ein Tuner gleichzeitig:** Der Daemon bedient pro Tuner einen Stream; parallele Wiedergaben werden mit
-  HTTP 503 abgewiesen.
 
 ## Lizenz
 

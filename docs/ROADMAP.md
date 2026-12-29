@@ -1,7 +1,9 @@
 # Roadmap
 
-Der Prototyp 0.1 deckt Suche, Verwaltung, Streaming und Aufnahme auf Linux ab. Die Reihenfolge unten ist
-nach Nutzen für den praktischen Betrieb sortiert, nicht nach technischem Reiz.
+Der Prototyp 0.1 deckt Suche, Verwaltung, Streaming, Wiedergabe im Browser, Aufnahme, EPG, Timer und
+Einstellungen auf Linux ab. Die Reihenfolge unten ist nach Nutzen für den praktischen Betrieb sortiert,
+nicht nach technischem Reiz. Erledigte Punkte bleiben als abgehakt stehen, damit der Stand nachvollziehbar
+ist.
 
 ## M1 – Auf echter Hardware verifizieren (nächster Schritt)
 
@@ -13,13 +15,16 @@ nach Nutzen für den praktischen Betrieb sortiert, nicht nach technischem Reiz.
   verschlüsselten Sender dokumentieren.
 - Ergebnis: `docs/HARDWARE.md` mit echten Messwerten statt Richtwerten.
 
-## M2 – Eingebettete Wiedergabe
+## M2 – Eingebettete Wiedergabe (teilweise erledigt)
 
-- Video/Audio-Dekodierung im Client statt im externen Player: GStreamer (Linux, `playbin` mit
-  `tsdemux`/`dvbbasebin`) bzw. Media Foundation (Windows).
-- Player-Fenster mit Vollbild, Umschalten der Audiospur, Teletext und Untertitel.
-- Daemon bleibt Zulieferer des Transportstroms; der Client wird ein eigenes Frontend (Qt, Slint oder
-  natives Fenster) statt der Weboberfläche.
+- [x] Videobild ohne externen Player: der Daemon packt MPEG-TS in fragmented MP4 um, der Browser spielt es
+  über Media Source Extensions. Funktioniert auf Linux und Windows gleich, ohne FFmpeg/GStreamer.
+- [x] Vollbild und Ton in der Weboberfläche; Aufnahme starten/stoppen aus dem Player.
+- [ ] **HEVC/H.265 und UHD** – der Remuxer kann nur H.264 und AAC. Nötig für UHD-Sender; braucht einen
+  `hvcC`-Pfad und einen Browser, der HEVC in MSE unterstützt (heute nur teilweise der Fall).
+- [ ] Umschalten der Audiospur, Teletext, Untertitel.
+- [ ] Eigenes Frontend (Qt, Slint oder natives Fenster) statt der Weboberfläche, falls das im Alltag
+  gewünscht ist. Die Weboberfläche bleibt der einfachste Weg und ist keiner Pflicht vorgeschaltet.
 
 ## M3 – Windows-Tuneranbindung (BDA)
 
@@ -28,11 +33,16 @@ nach Nutzen für den praktischen Betrieb sortiert, nicht nach technischem Reiz.
   einspeisen, sodass `/stream/<id>` unter Windows genauso funktioniert.
 - DiSEqC über das BDA-DiSEqC-Interface; Grenzfälle (Unicable, Multischalter) dokumentieren.
 
-## M4 – EPG und Komfort
+## M4 – EPG und Komfort (teilweise erledigt)
 
-- EIT-Parser ist vorhanden, aber nicht an API und Oberfläche angeschlossen: EPG-Ansicht, Suche, Timer.
-- Aufnahme-Timer (einmalig, wiederkehrend), Aufnahmeverzeichnis, Namensschema.
-- Favoritenlisten, Sortierung nach LCN/Bouquet, Sender umbenennen und ausblenden.
+- [x] EPG aus EIT (Present/Following) über `GET /api/epg` und im Reiter *Programm*; von dort Timer anlegen.
+- [x] Einmalige Aufnahme-Timer mit Aufnahmeverzeichnis und Namensschema (`Sender-Zeitstempel.ts`), Status
+  in `timers.json`, Prüfung alle 15 Sekunden.
+- [x] Favoriten und Ausblenden von Sendern (Flags in der Senderdatenbank, bleiben beim erneuten Scan).
+- [ ] Wiederkehrende Timer (täglich/wöchentlich) und Serienaufnahmen.
+- [ ] Vollständiger EPG über mehrere Tage (EIT schedule, Table-IDs 0x50–0x5F) statt nur Present/Following;
+  braucht eine eigene Sammel- und Speicherstrategie, weil das den Tuner länger belegt.
+- [ ] Sortierung nach Bouquet, Sender umbenennen, eigene Reihenfolge.
 
 ## M5 – Mehr Tuner, mehrere Clients
 
@@ -49,7 +59,8 @@ nach Nutzen für den praktischen Betrieb sortiert, nicht nach technischem Reiz.
 
 ## M7 – Politur vor 1.0
 
-- Installationspakete (`.deb`, MSI), Autostart des Daemons, Konfigurationsoberfläche.
+- Installationspakete (`.deb`, MSI), Autostart des Daemons.
+- [x] Konfigurationsoberfläche: Reiter *Einstellungen* und `GET`/`PUT /api/config`.
 - Fehlertoleranz: automatische Neuinitialisierung nach Lock-Verlust, Wiederholversuche, Logging.
 - Lasttests des HTTP-Streamings, Speicherverbrauch bei langen Aufnahmen.
 - Lizenz final festlegen, Beitragsrichtlinien, Release-Automatisierung.
