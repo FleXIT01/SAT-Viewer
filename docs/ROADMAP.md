@@ -60,6 +60,26 @@ ist.
 - Verhalten bei Kartenentnahme, Modultausch und Mehrfach-PMT dokumentieren und testen.
 - Unverändert gilt: keine Software-Entschlüsselung, kein Cardsharing.
 
+## M8 – Userspace-Treiber für die TBS5580 (kernelunabhängig)
+
+Der Kernelmodul-Weg bindet SAT-Viewer an Kernelversionen, die TBS baut (heute 4.19 bis 6.14, mit dem
+TBS-Installer bis 7.0). Die Box hängt aber nur an USB: Cypress-FX2-Bridge, Si2183-Demodulator,
+AV2018-Tuner. Diese Bausteine lassen sich vollständig aus dem Userspace über `usbfs` ansprechen – der
+macOS-Port `tbs5580-macos` macht genau das und ist der Beleg, dass es ohne Kernelmodul geht.
+
+geplanter Zuschnitt:
+
+- [ ] `sat-usb`: Zugriff über `/dev/bus/usb/BBB/DDD` (`USBDEVFS_CLAIMINTERFACE`, Control- und
+  Bulk-Transfers), Deskriptor-Parsing aus `/sys/bus/usb/devices/*/descriptors`.
+- [ ] Transportschicht mit `UsbTransport`-Trait, damit Protokolltests ohne Hardware laufen.
+- [ ] Firmware-Upload über die FX2-Bridge (`dvb-usb-id5580.fw`).
+- [ ] I2C-über-USB für Si2183 und AV2018: Tuning, Lock-Status, Signalwerte.
+- [ ] TS-Streaming und CI/EN-50221 (die Vendor-Requests 0xa2/0xa4/0xa5/0xa6/0xa8 stehen im TBS-Treiber).
+- [ ] Rückfallreihenfolge im Daemon: `/dev/dvb` wenn vorhanden, sonst Userspace-Treiber.
+
+Solange dieser Weg nicht fertig ist, bleibt der Kernelmodul-Pfad der einzige mit Bild – der Userspace-Teil
+wird deshalb schrittweise und ohne den bestehenden Pfad zu beschädigen ergänzt.
+
 ## M7 – Politur vor 1.0
 
 - Installationspakete (`.deb`, MSI), Autostart des Daemons.

@@ -13,10 +13,10 @@ Airoha-AV2018-Tuner, DVB-S/S2/S2X und ein CI-Schacht. Daraus folgen drei Dinge, 
    sie als Cypress-FX2 `04b4:8613` auftauchen.
 2. Sie braucht **zwei Firmware-Dateien**: `dvb-usb-id5580.fw` (FX2-Controller) und
    `dvb-demod-si2183-b60-01.fw` (Si2183). Fehlt eine, lädt das Modul nicht.
-3. Der TBS-Treiber unterstützt Kernel **4.19 bis 6.14**. Neuere Kernel als 6.14 werden von TBS **nicht**
-   bedient: `drv-tbs.sh` endet dort mit „Unable to find a matching file on the page“, und auch das
-   Offline-Paket reicht nur bis 6.12. Wer einen Kernel 7.x fährt, muss für die Box einen Kernel bis 6.14
-   booten (siehe unten) oder mit einem selbst gepatchten `media_build` experimentieren.
+3. Der Quellbaum deckt Kernel **4.19 bis 6.14** ab. Für Kernel **6.8 bis 7.0** nennt TBS zusätzlich den
+   Installer `drv-tbs.sh`. Meldet der „Unable to find a matching file on the page“, kommt der Fehler aus
+   dem TBS-Skript beziehungsweise von der TBS-Downloadseite – nicht aus dem Kernel. Dann hilft die
+   Diagnose `sh -x drv-tbs.sh`, das Offline-Paket der Downloadseite oder der Quellbau.
 
 ### Erster Schritt: prüfen statt raten
 
@@ -40,9 +40,11 @@ satviewd drivers             # Erklärung und Skript anzeigen
 satviewd drivers --script | sudo sh
 ```
 
-Das Skript prüft die Kernel-Header, baut `media_build` + `linux_media`, installiert die Module, legt die
-Firmware ab und lädt `dvb_usb_tbs5580`. Bei einem Kernel neuer als 6.14 bricht es mit einer klaren Meldung
-ab, statt minutenlang zu kompilieren.
+Das Skript versucht zuerst den TBS-Installer `drv-tbs.sh` (laut TBS für Kernel 6.8 bis 7.0 gedacht) und
+baut erst danach aus den Quellen: Header prüfen, `media_build` + `linux_media` klonen, RC/IR abschalten,
+bauen, installieren. Zum Schluss legt es die Firmware nur ab, wenn sie fehlt, lädt `dvb_usb_tbs5580` und
+prüft `734c:5580` sowie `/dev/dvb` nach. Scheitert der Installer, steht die Diagnose `sh -x /tmp/drv-tbs.sh`
+direkt in der Ausgabe.
 
 Von Hand, Kernel 6.8 bis 6.14 (der bequeme Weg, mit Root-Rechten):
 
@@ -72,19 +74,21 @@ sudo tar jxvf tbs-tuner-firmwares_v1.0.tar.bz2 -C /lib/firmware/
 
 Danach neu starten (oder `sudo depmod -a && sudo modprobe dvb_usb_tbs5580`).
 
-### Wenn der Kernel neuer als 6.14 ist
+### Wenn Installer und Quellbau scheitern
 
-TBS liefert dafür kein Modul, und `media_build` baut gegen 7.x in der Regel nicht. Praktikabler Weg: einen
-älteren Kernel der Distribution installieren und im GRUB auswählen, zum Beispiel unter Ubuntu
+Reihenfolge, die sich in der Praxis bewährt hat:
 
-```bash
-sudo apt install linux-image-6.8.0-generic      # oder eine vorhandene 6.11/6.14 aus den Repos
-sudo update-grub
-```
-
-Nach dem Neustart in diesen Kernel meldet `uname -r` eine 6.x-Version, und erst dann lassen sich Treiber
-und Firmware sinnvoll installieren. SAT-Viewer selbst ist davon nicht betroffen: das Binary läuft unter
-jedem Kernel, es braucht nur das TBS-Modul.
+1. **Installer noch einmal, mit Diagnose:** `sh -x /tmp/drv-tbs.sh` zeigt, welche Datei das Skript auf der
+   TBS-Seite sucht. Häufig ist es ein Website-Problem; ein zweiter Versuch oder ein manueller Download von
+   [tbsdtv.com/download](https://www.tbsdtv.com/download/index.html?path=0_4) (Abschnitt TBS5580, Linux
+   Driver) führt zum Ziel.
+2. **Offline-Paket:** TBS bietet ein „Open Source Linux Driver Offline Package“ an; es deckt je nach
+   Ausgabe 4.19 bis 6.12 ab.
+3. **Kernel bis 6.14 booten:** unter Ubuntu zum Beispiel ein vorhandenes 6.8 aus einer zweiten
+   Installation oder ein Mainline-Kernel von `kernel.ubuntu.com/mainline`. Danach `satviewd drivers
+   --script | sudo sh`.
+4. **Userspace-Treiber:** der einzige Weg, der ohne Kernelmodul und damit unabhängig von der
+   Kernelversion funktioniert. Siehe `docs/ARCHITEKTUR.md` und `docs/ROADMAP.md` (M8).
 
 ### Nach dem Neustart
 
