@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sat-core",
+    "crates/sat-linuxdvb",
+    "crates/sat-bda",
+    "crates/satviewd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+license = "MIT"
+repository = "https://github.com/FleXIT01/SAT-Viewer"
+authors = ["SAT-Viewer contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+sat-core = { path = "crates/sat-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

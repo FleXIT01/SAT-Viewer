@@ -1,0 +1,13 @@
+[package]
+name = "sat-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Plattformunabhängiger Kern von SAT-Viewer: DVB-S2-Modelle, DVB-SI-Parser, Scan-Logik, Senderdatenbank, CAM/EN-50221-Codec"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

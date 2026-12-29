@@ -1,0 +1,12 @@
+[package]
+name = "sat-bda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Windows-Backend von SAT-Viewer (DirectShow/BDA-Tuner)"
+
+[dependencies]
+sat-core.workspace = true
