@@ -42,7 +42,11 @@ satviewd doctor     # Kernel, USB-Gerät, Kernelmodul, Firmware, /dev/dvb, Recht
 ```
 
 Sie sagt im Klartext, was fehlt, und nennt die passenden Befehle. Dasselbe gibt es in der Weboberfläche
-unter *Einstellungen → Umgebung prüfen*. Details und Treiberinstallation:
+unter *Einstellungen → Umgebung prüfen*. Fehlt nur noch der Treiber, erledigt das ein Aufruf:
+
+```bash
+satviewd drivers --script | sudo sh   # TBS-Treiber bauen, Firmware ablegen, Modul laden
+``` Details und Treiberinstallation:
 [docs/HARDWARE.md](docs/HARDWARE.md).
 
 ## Bauen
@@ -68,6 +72,7 @@ Ohne Installation funktioniert jeder Befehl auch über `cargo run --release -- <
 
 ```bash
 satviewd doctor                    # Treiber, Firmware, Geräte und Rechte prüfen
+satviewd drivers                   # Treiber-/Firmware-Skript für die TBS5580 (--script: nur das Skript)
 satviewd probe                     # Adapter, Frontends, CI-Slots
 satviewd scan                      # Sendersuchlauf über alle bekannten Transponder
 satviewd scan --mode=config        # nur die Starttransponder aus der Konfiguration

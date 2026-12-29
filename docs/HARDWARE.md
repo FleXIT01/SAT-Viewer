@@ -33,7 +33,18 @@ vor und nach dem Einstecken zu vergleichen. Denselben Bericht gibt die Weboberfl
 
 ### Treiber installieren
 
-Nur mit einem Kernel bis 6.14 sinnvoll. Kernel 6.8 bis 6.14 (der bequeme Weg, mit Root-Rechten):
+Der kürzeste Weg: SAT-Viewer schreibt das Skript selbst, passend zum laufenden Kernel.
+
+```bash
+satviewd drivers             # Erklärung und Skript anzeigen
+satviewd drivers --script | sudo sh
+```
+
+Das Skript prüft die Kernel-Header, baut `media_build` + `linux_media`, installiert die Module, legt die
+Firmware ab und lädt `dvb_usb_tbs5580`. Bei einem Kernel neuer als 6.14 bricht es mit einer klaren Meldung
+ab, statt minutenlang zu kompilieren.
+
+Von Hand, Kernel 6.8 bis 6.14 (der bequeme Weg, mit Root-Rechten):
 
 ```bash
 curl -sSf https://www.tbsdtv.com/download/document/linux/drv-tbs.sh | sh
