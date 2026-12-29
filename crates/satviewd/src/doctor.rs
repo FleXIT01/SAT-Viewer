@@ -801,3 +801,145 @@ mod tests {
         assert!(steps.iter().any(|step| step.contains("media_build")));
     }
 }
+
+pub fn driver_script(kernel: Option<(u32, u32)>) -> String {
+    let version = kernel
+        .map(|(major, minor)| format!("{major}.{minor}"))
+        .unwrap_or_else(|| "unbekannt".to_string());
+    let mut out = String::new();
+    out.push_str("#!/bin/sh\n");
+    out.push_str("# SAT-Viewer: TBS5580-Treiber und Firmware installieren\n");
+    out.push_str("# Aufruf: satviewd drivers --script | sudo sh\n");
+    out.push_str("set -eu\n\n");
+    if kernel.map(kernel_too_new).unwrap_or(false) {
+        out.push_str(&format!(
+            "echo \"Kernel {version} ist neuer als der TBS-Treiber ({}.{} bis {}.{}).\" >&2\n",
+            TBS_DRIVER_MIN_KERNEL.0,
+            TBS_DRIVER_MIN_KERNEL.1,
+            TBS_DRIVER_MAX_KERNEL.0,
+            TBS_DRIVER_MAX_KERNEL.1
+        ));
+        out.push_str(
+            "echo \"Bitte zuerst einen Kernel bis 6.14 starten und dort erneut ausfuehren.\" >&2\n",
+        );
+        out.push_str("echo \"Danach: satviewd doctor\" >&2\n");
+        out.push_str("exit 1\n");
+        return out;
+    }
+    out.push_str(
+        "if [ ! -d /lib/modules/$(uname -r)/build ]; then\n  echo \"Kernel-Header fehlen: apt install build-essential linux-headers-$(uname -r)\" >&2\n  exit 1\nfi\n\n",
+    );
+    out.push_str("# Treiber aus den TBS-Quellen bauen\n");
+    out.push_str("WORK=/usr/src/tbsdriver\n");
+    out.push_str("mkdir -p \"$WORK\" && cd \"$WORK\"\n");
+    out.push_str("[ -d media_build ] || git clone https://github.com/tbsdtv/media_build.git\n");
+    out.push_str("[ -d media ] || git clone --depth=1 https://github.com/tbsdtv/linux_media.git -b latest ./media\n");
+    out.push_str("cd media_build\n");
+    out.push_str("make dir DIR=../media\n");
+    out.push_str("make allyesconfig\n");
+    out.push_str("sed -i -r 's/(^CONFIG.*_RC.*=)./\\1n/g' v4l/.config\n");
+    out.push_str("sed -i -r 's/(^CONFIG.*_IR.*=)./\\1n/g' v4l/.config\n");
+    out.push_str("make -j\"$(nproc)\"\n");
+    out.push_str("make install\n\n");
+    out.push_str("# Firmware\n");
+    out.push_str(&format!(
+        "if [ ! -f /lib/firmware/dvb-usb-id5580.fw ] || [ ! -f /lib/firmware/dvb-demod-si2183-b60-01.fw ]; then\n  cd /tmp\n  wget -O tbs-firmwares.tar.bz2 {FIRMWARE_URL}\n  tar jxvf tbs-firmwares.tar.bz2 -C /lib/firmware/\nfi\n\n"
+    ));
+    out.push_str("# Modul laden\n");
+    out.push_str("depmod -a\n");
+    out.push_str("modprobe dvb_usb_tbs5580 || true\n\n");
+    out.push_str("echo\n");
+    out.push_str(&format!("lsusb -d {TBS5580_USB_ID} || true\n"));
+    out.push_str(
+        "ls -l /dev/dvb/adapter0/ 2>/dev/null || echo 'noch kein /dev/dvb - bitte neu starten'\n",
+    );
+    out.push_str("echo \"Fertig. Danach: satviewd doctor\"\n");
+    out
+}
+
+pub fn driver_summary(kernel: Option<(u32, u32)>) -> String {
+    let mut out = String::new();
+    out.push_str("SAT-Viewer: Treiber fuer die TBS5580\n\n");
+    out.push_str(&format!(
+        "Die Box meldet sich als {TBS5580_USB_ID} und braucht den TBS-Treiber (nicht im Mainline-Kernel)\n"
+    ));
+    out.push_str(&format!(
+        "sowie die Firmware {}. Der TBS-Treiber deckt Kernel {}.{} bis {}.{} ab.\n\n",
+        TBS5580_FIRMWARE.join(" und "),
+        TBS_DRIVER_MIN_KERNEL.0,
+        TBS_DRIVER_MIN_KERNEL.1,
+        TBS_DRIVER_MAX_KERNEL.0,
+        TBS_DRIVER_MAX_KERNEL.1
+    ));
+    match kernel {
+        Some(version) if kernel_too_new(version) => out.push_str(&format!(
+            "Dieser Kernel ({}.{}) ist zu neu: es gibt weder ein fertiges Paket noch einen\nsinnvollen Build. Zuerst einen Kernel bis {}.{} starten.\n\n",
+            version.0,
+            version.1,
+            TBS_DRIVER_MAX_KERNEL.0,
+            TBS_DRIVER_MAX_KERNEL.1
+        )),
+        Some(version) if kernel_supported(version) => out.push_str(&format!(
+            "Kernel {}.{} liegt im unterstuetzten Bereich, das Skript kann direkt laufen.\n\n",
+            version.0, version.1
+        )),
+        _ => out.push_str("Kernelversion unbekannt, das Skript prueft die Header selbst.\n\n"),
+    }
+    out.push_str("Skript ausgeben:\n  satviewd drivers --script | sudo sh\n\n");
+    out.push_str(&driver_script(kernel));
+    out
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+
+    #[test]
+    fn script_refuses_newer_kernels() {
+        let script = driver_script(Some((7, 0)));
+        assert!(script.contains("exit 1"));
+        assert!(script.contains("6.14"));
+        assert!(!script.contains("media_build"));
+    }
+
+    #[test]
+    fn script_builds_on_supported_kernels() {
+        let script = driver_script(Some((6, 8)));
+        assert!(script.contains("git clone https://github.com/tbsdtv/media_build.git"));
+        assert!(script.contains("make install"));
+        assert!(script.contains("tbs-tuner-firmwares"));
+        assert!(script.contains("modprobe dvb_usb_tbs5580"));
+        assert!(script.contains("734c:5580"));
+        assert!(!script.contains("ist neuer als der TBS-Treiber"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shell_syntax_ok(script: &str) -> bool {
+        let path = std::env::temp_dir().join("satviewer-driver-script.sh");
+        if std::fs::write(&path, script).is_err() {
+            return false;
+        }
+        let status = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&path)
+            .status();
+        let _ = std::fs::remove_file(&path);
+        status.map(|status| status.success()).unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generated_scripts_are_valid_shell() {
+        assert!(shell_syntax_ok(&driver_script(Some((6, 8)))));
+        assert!(shell_syntax_ok(&driver_script(Some((7, 0)))));
+    }
+
+    #[test]
+    fn summary_mentions_the_kernel_gap() {
+        let text = driver_summary(Some((7, 0)));
+        assert!(text.contains("zu neu"));
+        assert!(text.contains("satviewd drivers --script"));
+        let supported = driver_summary(Some((6, 8)));
+        assert!(supported.contains("unterstuetzten Bereich"));
+    }
+}

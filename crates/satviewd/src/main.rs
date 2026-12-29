@@ -104,6 +104,7 @@ fn run() -> Result<()> {
     match command.as_str() {
         "probe" => command_probe(&config, &options)?,
         "doctor" => println!("{}", doctor::run(&config, options.has("verbose"))),
+        "drivers" => command_drivers(&options)?,
         "services" => command_services(&config, &database, &options)?,
         "scan" => command_scan(&config, &mut database, &options)?,
         "status" => command_status(&config),
@@ -130,6 +131,7 @@ fn print_help() {
          \n\
          Befehle:\n\
            doctor              Treiber, Firmware, Geräte und Rechte prüfen\n\
+           drivers [--script]  Treiber- und Firmware-Skript für die TBS5580\n\
            probe               Tuner, Frontends und CI-Slots auflisten\n\
            services [--json]   Sender aus der Datenbank anzeigen\n\
            scan                Sendersuchlauf (--mode=stored|config)\n\
@@ -152,6 +154,18 @@ fn print_help() {
         backend::platform(),
         Config::default_path().display()
     );
+}
+
+fn command_drivers(options: &Options) -> Result<()> {
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .and_then(|text| doctor::parse_kernel_version(&text));
+    if options.has("script") {
+        print!("{}", doctor::driver_script(kernel));
+    } else {
+        print!("{}", doctor::driver_summary(kernel));
+    }
+    Ok(())
 }
 
 fn command_probe(config: &Config, options: &Options) -> Result<()> {
