@@ -160,6 +160,15 @@ Was das Skript macht:
 - Mit `--usb` wird die Box per USB-Passthrough durchgereicht (`usb-host,vendorid=0x734c,productid=0x5580`).
   Ohne `--usb` lässt sich immerhin prüfen, ob die Module laden, ohne dass ein Gerät angesprochen wird.
 
+Bleibt die VM im initramfs stehen („Job dev-disk-by… start running … / no limit"), wartet es auf das
+Wurzelgerät: das Skript übergibt deshalb `root=UUID=<UUID der Root-Partition>` und schaltet in der VM
+LVM/LUKS/MD ab, weil das Overlay die Dateisysteme direkt zeigt. Reicht das nicht, den Kernel-Aufruf selbst
+setzen:
+
+```bash
+sudo ./scripts/tbs-test-vm.sh --usb --cmdline="root=UUID=$(findmnt -no UUID /) ro console=ttyS0,115200 init=/bin/sh rd.timeout=10"
+```
+
 Grenzen: die VM prüft den Treiber, nicht die Weboberfläche; für DVB-Empfang muss die Box durchgereicht
 sein und darf am Host von keinem Treiber belegt sein (bei fehlendem `/dev/dvb` ist sie frei).
 

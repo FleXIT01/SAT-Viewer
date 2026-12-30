@@ -15,6 +15,7 @@
 #   sudo ./scripts/tbs-test-vm.sh --print     # nur den QEMU-Aufruf zeigen
 #   sudo ./scripts/tbs-test-vm.sh --usb       # VM starten, Box durchreichen
 #   sudo ./scripts/tbs-test-vm.sh --usb --keep   # Overlay behalten
+#   sudo ./scripts/tbs-test-vm.sh --usb --cmdline="root=UUID=… rd.timeout=10"
 set -eu
 
 WORK="/var/tmp/satviewer-vm"
@@ -24,7 +25,8 @@ KEEP=0
 DISK=""
 KERNEL=""
 INITRD=""
-BOOT_TIMEOUT=45
+BOOT_TIMEOUT=60
+CMDLINE=""
 RUN_TIMEOUT=180
 LOG=""
 
@@ -56,6 +58,7 @@ for argument in "$@"; do
         --disk=*) DISK="${argument#*=}" ;;
         --kernel=*) KERNEL="${argument#*=}" ;;
         --initrd=*) INITRD="${argument#*=}" ;;
+        --cmdline=*) CMDLINE="${argument#*=}" ;;
         -h|--help) usage; exit 0 ;;
         *)
             echo "Unbekannte Option: $argument" >&2
@@ -188,6 +191,15 @@ if [ "$MODE" = "check" ]; then
     exit 0
 fi
 
+root_uuid="$(findmnt -no UUID / 2>/dev/null || true)"
+if [ -n "$CMDLINE" ]; then
+    append="$CMDLINE"
+elif [ -n "$root_uuid" ]; then
+    append="root=UUID=$root_uuid ro console=ttyS0,115200 init=/bin/sh panic=10 rd.timeout=20 rd.retry=20 rd.lvm=0 rd.luks=0 rd.md=0 rootwait"
+else
+    append="root=/dev/vda ro console=ttyS0,115200 init=/bin/sh panic=10 rd.timeout=20 rd.retry=20 rd.lvm=0 rd.luks=0 rd.md=0 rootwait"
+fi
+
 usb_args=""
 if [ "$USB" = 1 ]; then
     usb_args="-device qemu-xhci -device usb-host,vendorid=0x734c,productid=0x5580"
@@ -207,7 +219,7 @@ Konsole:  serial stdio, init=/bin/sh, danach modprobe in der VM
 
 qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \\
   -kernel $KERNEL -initrd $INITRD \\
-  -append "root=/dev/vda ro console=ttyS0,115200 init=/bin/sh panic=10" \\
+  -append "$append" \\
   -drive file=$OVERLAY,if=virtio,format=qcow2 \\
   -display none -serial stdio -monitor none -no-reboot $usb_args
 PRINT
@@ -253,13 +265,20 @@ echo
 } | timeout "$RUN_TIMEOUT" qemu-system-x86_64 \
         -enable-kvm -cpu host -smp 2 -m 2048 \
         -kernel "$KERNEL" -initrd "$INITRD" \
-        -append "root=/dev/vda ro console=ttyS0,115200 init=/bin/sh panic=10" \
+        -append "$append" \
         -drive "file=$OVERLAY,if=virtio,format=qcow2" \
         -display none -serial stdio -monitor none -no-reboot $usb_args \
         2>&1 | tee "$LOG" || true
 
 echo
 echo "Protokoll: $LOG"
+if grep -q "Job dev-disk-by" "$LOG" && ! grep -q "=== VM-Kernel ===" "$LOG"; then
+    echo "Das initramfs hat auf das Wurzelgeraet gewartet und die VM kam nicht bis zur Konsole."
+    echo "Der Kernel laeuft, es fehlt nur der richtige root=-Parameter. Nochmal mit:"
+    echo "  sudo $0 --usb --cmdline=\"root=UUID=$(findmnt -no UUID / 2>/dev/null || echo …) ro console=ttyS0,115200 init=/bin/sh rd.timeout=10\""
+    echo "oder ohne initramfs-Geduld: --boot-timeout=120"
+fi
+
 if grep -qiE "Call Trace|kernel panic|BUG:|Oops" "$LOG"; then
     echo "Im Mitschnitt steht ein Kernel-Fehler – genau das wollten wir sehen:"
     grep -nE "Call Trace|kernel panic|BUG:|Oops" "$LOG" | head -5
