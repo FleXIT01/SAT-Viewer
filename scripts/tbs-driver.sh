@@ -374,6 +374,197 @@ MODULES="dvb-usb-tbs5580"
 } > Makefile
 cp "$USB/tbs5580.c" "$USB/tbs5580.h" .
 
+if [ -n "$BUILD_ONLY" ]; then
+    # Release both locks after interrupted I2C transfers and reject incomplete USB I/O.
+    cat > tbs5580-i2c.patch <<'SATVIEWER_PATCH'
+--- tbs5580.c
++++ tbs5580.c
+@@ -65 +65,3 @@
+-	if (flags == TBS5580_READ_MSG)
++	if (ret >= 0 && ret != len)
++		ret = -EREMOTEIO;
++	if (ret >= 0 && flags == TBS5580_READ_MSG)
+@@ -93,5 +95,3 @@
+-
+-	//msleep(1);
+-
+-	ret = tbs5580_op_rw(d->udev, 0xa5, 0, 0,
+-						rbuf, 1, TBS5580_READ_MSG);
++	if (ret >= 0)
++		ret = tbs5580_op_rw(d->udev, 0xa5, 0, 0, rbuf, 1,
++				    TBS5580_READ_MSG);
+@@ -162,5 +162,3 @@
+-
+-	//msleep(10);
+-
+-	ret = tbs5580_op_rw(d->udev, 0xa5, 0, 0,
+-						rbuf, 1, TBS5580_READ_MSG);
++	if (ret >= 0)
++		ret = tbs5580_op_rw(d->udev, 0xa5, 0, 0, rbuf, 1,
++				    TBS5580_READ_MSG);
+@@ -295,0 +294 @@
++	int ret;
+@@ -302,2 +301 @@
+-	tbs5580_op_rw(d->udev, 0xa8, 0, 0,
+-					buf, 3, TBS5580_READ_MSG);
++	ret = tbs5580_op_rw(d->udev, 0xa8, 0, 0, buf, 3, TBS5580_READ_MSG);
+@@ -305,0 +304,2 @@
++	if (ret < 0)
++		return 0;
+@@ -374,2 +374,2 @@
+-static int tbs5580_i2c_transfer(struct i2c_adapter *adap,
+-					struct i2c_msg msg[], int num)
++static int tbs5580_i2c_transfer(struct i2c_adapter *adap,
++				struct i2c_msg msg[], int num)
+@@ -378,6 +378,5 @@
+-	struct tbs5580_state *state = (struct tbs5580_state *)d->priv;
+-	int i = 0;
+-	u8 buf6[20];
+-	u8 inbuf[20];
+-
+-	if (!d)
++	struct tbs5580_state *state;
++	u8 command[20];
++	int ret;
++
++	if (!d || !d->priv)
+@@ -385,4 +384,9 @@
+-	mutex_lock(&state->ca_mutex);
+-	if (mutex_lock_interruptible(&d->i2c_mutex) < 0)
+-		return -EAGAIN;
+-
++	state = d->priv;
++	ret = mutex_lock_interruptible(&state->ca_mutex);
++	if (ret)
++		return ret;
++	ret = mutex_lock_interruptible(&d->i2c_mutex);
++	if (ret)
++		goto unlock_ca;
++
++	ret = -EOPNOTSUPP;
+@@ -391,11 +395,14 @@
+-		buf6[0]=msg[1].len;//lenth
+-		buf6[1]=msg[0].addr<<1;//demod addr
+-		//register
+-		buf6[2] = msg[0].buf[0];
+-
+-		tbs5580_op_rw(d->udev, 0x90, 0, 0,
+-					buf6, 3, TBS5580_WRITE_MSG);
+-		//msleep(5);
+-		tbs5580_op_rw(d->udev, 0x91, 0, 0,
+-					inbuf, buf6[0], TBS5580_READ_MSG);
+-		memcpy(msg[1].buf, inbuf, msg[1].len);
++		if (msg[0].len != 1 || (msg[0].flags & I2C_M_RD) ||
++		    !(msg[1].flags & I2C_M_RD) || msg[0].addr != msg[1].addr ||
++		    !msg[1].len || msg[1].len > sizeof(command)) {
++			ret = -EINVAL;
++			break;
++		}
++		command[0] = msg[1].len;
++		command[1] = msg[0].addr << 1;
++		command[2] = msg[0].buf[0];
++		ret = tbs5580_op_rw(d->udev, 0x90, 0, 0, command, 3,
++				    TBS5580_WRITE_MSG);
++		if (ret >= 0)
++			ret = tbs5580_op_rw(d->udev, 0x91, 0, 0, msg[1].buf,
++					    msg[1].len, TBS5580_READ_MSG);
+@@ -404,21 +411,8 @@
+-		switch (msg[0].addr) {
+-			case 0x67:
+-			case 0x62:
+-			case 0x61:
+-			if (msg[0].flags == 0) {
+-				buf6[0] = msg[0].len+1;//lenth
+-				buf6[1] = msg[0].addr<<1;//addr
+-				for(i=0;i<msg[0].len;i++) {
+-					buf6[2+i] = msg[0].buf[i];//register
+-				}
+-				tbs5580_op_rw(d->udev, 0x80, 0, 0,
+-					buf6, msg[0].len+2, TBS5580_WRITE_MSG);
+-			} else {
+-				buf6[0] = msg[0].len;//length
+-				buf6[1] = (msg[0].addr<<1) | 0x01;//addr
+-				tbs5580_op_rw(d->udev, 0x93, 0, 0,
+-						buf6, 2, TBS5580_WRITE_MSG);
+-				//msleep(5);
+-				tbs5580_op_rw(d->udev, 0x91, 0, 0,
+-					inbuf, buf6[0], TBS5580_READ_MSG);
+-				memcpy(msg[0].buf, inbuf, msg[0].len);
++		if (!msg[0].len) {
++			ret = -EINVAL;
++			break;
++		}
++		if (msg[0].addr == TBS5580_VOLTAGE_CTRL) {
++			if (msg[0].len != 1 || (msg[0].flags & I2C_M_RD)) {
++				ret = -EINVAL;
++				break;
+@@ -426 +420,4 @@
+-			//msleep(3);
++			command[0] = 3;
++			command[1] = msg[0].buf[0];
++			ret = tbs5580_op_rw(d->udev, 0x8a, 0, 0, command, 2,
++					    TBS5580_WRITE_MSG);
+@@ -428,5 +425,2 @@
+-			case (TBS5580_VOLTAGE_CTRL):
+-				buf6[0] = 3;
+-				buf6[1] = msg[0].buf[0];
+-				tbs5580_op_rw(d->udev, 0x8a, 0, 0,
+-						buf6, 2, TBS5580_WRITE_MSG);
++		}
++		if (msg[0].addr != 0x67 && msg[0].addr != 0x62 && msg[0].addr != 0x61)
+@@ -434,2 +428,23 @@
+-		}
+-
++		if (msg[0].flags & I2C_M_RD) {
++			if (msg[0].len > sizeof(command)) {
++				ret = -EINVAL;
++				break;
++			}
++			command[0] = msg[0].len;
++			command[1] = (msg[0].addr << 1) | 1;
++			ret = tbs5580_op_rw(d->udev, 0x93, 0, 0, command, 2,
++					    TBS5580_WRITE_MSG);
++			if (ret >= 0)
++				ret = tbs5580_op_rw(d->udev, 0x91, 0, 0, msg[0].buf,
++						    msg[0].len, TBS5580_READ_MSG);
++		} else {
++			if (msg[0].len > sizeof(command) - 2) {
++				ret = -EINVAL;
++				break;
++			}
++			command[0] = msg[0].len + 1;
++			command[1] = msg[0].addr << 1;
++			memcpy(command + 2, msg[0].buf, msg[0].len);
++			ret = tbs5580_op_rw(d->udev, 0x80, 0, 0, command,
++					    msg[0].len + 2, TBS5580_WRITE_MSG);
++		}
+@@ -439,0 +455 @@
++unlock_ca:
+@@ -441 +457 @@
+-	return num;
++	return ret < 0 ? ret : num;
+@@ -465,0 +482,2 @@
++	int ret;
++
+@@ -469,4 +487,4 @@
+-
+-	i2c_transfer(&udev_adap->dev->i2c_adap, msg, 1);
+-
+-	return 0;
++	ret = i2c_transfer(&udev_adap->dev->i2c_adap, msg, 1);
++	if (ret < 0)
++		return ret;
++	return ret == 1 ? 0 : -EIO;
+@@ -487,2 +505,3 @@
+-		ret = tbs5580_op_rw(d->udev, 0x91, 0, 0,
+-					ibuf, 1, TBS5580_READ_MSG);
++		if (ret >= 0)
++			ret = tbs5580_op_rw(d->udev, 0x91, 0, 0, ibuf, 1,
++					    TBS5580_READ_MSG);
+SATVIEWER_PATCH
+    patch -l -p0 -i tbs5580-i2c.patch
+fi
+
 if [ -z "$BUILD_ONLY" ] && have_module si2183; then
     echo "si2183: kommt aus dem Kernel"
 else
@@ -567,7 +758,7 @@ MODULES="$MODULES dvb-usb"
 if [ -n "$BUILD_ONLY" ]; then
     # Validate that the initramfs contains the two modules built against one private DVB-USB ABI.
     for source in tbs5580.c dvb-usb-init.c; do
-        printf '\nMODULE_INFO(satviewer_dvb_usb_abi, "tbs-2ce787de-paired-v1");\n' >> "$source"
+        printf '\nMODULE_INFO(satviewer_dvb_usb_abi, "tbs-2ce787de-paired-v2");\n' >> "$source"
     done
 fi
 

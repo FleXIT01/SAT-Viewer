@@ -18,7 +18,7 @@
 set -eu
 
 TBS_MODULES="si2183 si2157 av201x dvb_usb dvb_usb_tbs5580"
-TBS_DVB_USB_ABI="tbs-2ce787de-paired-v1"
+TBS_DVB_USB_ABI="tbs-2ce787de-paired-v2"
 TBS_FIRMWARE="dvb-usb-id5580.fw dvb-demod-si2183-b60-01.fw"
 MODE=run
 SETUP=0

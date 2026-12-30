@@ -7,7 +7,7 @@ from pathlib import Path
 
 VM_SCRIPT = Path(__file__).resolve().parents[1] / "tbs-test-vm.sh"
 VIEWER_SCRIPT = VM_SCRIPT.with_name("sat-viewer.sh")
-ABI = "tbs-2ce787de-paired-v1"
+ABI = "tbs-2ce787de-paired-v2"
 
 
 class VmModulePairTest(unittest.TestCase):
@@ -33,7 +33,7 @@ class VmModulePairTest(unittest.TestCase):
         self.assertIn("Host-Kernel:", result.stdout)
         self.assertNotIn("VM startet", result.stdout)
 
-    def check_modules(self, core_abi):
+    def check_modules(self, core_abi, driver_abi=ABI):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             tools = root / "bin"
@@ -56,7 +56,7 @@ class VmModulePairTest(unittest.TestCase):
             stub(
                 "modinfo",
                 f'case "$*" in *"satviewer_dvb_usb_abi dvb_usb") printf "%s\\n" "{core_abi}" ;;\n'
-                f'*"satviewer_dvb_usb_abi dvb_usb_tbs5580") printf "%s\\n" "{ABI}" ;;\n'
+                f'*"satviewer_dvb_usb_abi dvb_usb_tbs5580") printf "%s\\n" "{driver_abi}" ;;\n'
                 "*) exit 99 ;; esac",
             )
             stub("modprobe", 'case "$*" in *--show-depends*) exit 0 ;; *) exit 99 ;; esac')
@@ -71,6 +71,12 @@ class VmModulePairTest(unittest.TestCase):
 
     def test_refuses_distribution_core_with_tbs_device_driver(self):
         result = self.check_modules(core_abi="")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("nicht aus demselben geprüften Build", result.stderr)
+
+    def test_refuses_previous_build_without_transfer_fixes(self):
+        previous_abi = "tbs-2ce787de-paired-v1"
+        result = self.check_modules(core_abi=previous_abi, driver_abi=previous_abi)
         self.assertEqual(result.returncode, 1)
         self.assertIn("nicht aus demselben geprüften Build", result.stderr)
 
