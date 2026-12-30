@@ -132,6 +132,37 @@ Dasselbe Skript gibt der Daemon aus, wenn kein Klon zur Hand ist:
 satviewd drivers --script | sudo sh
 ```
 
+### In der VM testen – der Host bleibt unberührt
+
+Ein **Container** hilft hier nicht: Container teilen den Kernel des Hosts, ein `modprobe` darin lädt das
+Modul in das laufende System. Isolation gibt es nur mit einer VM, die einen eigenen Kernel bootet.
+
+```bash
+sudo ./scripts/tbs-test-vm.sh --check          # Voraussetzungen prüfen
+sudo ./scripts/tbs-test-vm.sh --print          # nur den QEMU-Aufruf anzeigen
+sudo ./scripts/tbs-test-vm.sh --usb            # VM mit der Box starten
+sudo ./scripts/tbs-test-vm.sh --usb --keep     # Overlay nach dem Lauf behalten
+```
+
+Voraussetzungen: `qemu-system-x86`, `qemu-utils`, `/dev/kvm` (Virtualisierung im BIOS aktiv), rund 2 GB
+Platz unter `/var/tmp`.
+
+Was das Skript macht:
+
+- Es legt ein QCOW2-**Overlay** über die eigene Root-Partition (`--disk=/dev/…` überschreibt die
+  Erkennung). Schreibzugriffe der VM landen nur im Overlay; die echte Partition wird nicht verändert, das
+  Overlay wird am Ende gelöscht.
+- Es bootet den **laufenden Kernel aus `/boot`** der Reihe nach mit `init=/bin/sh` und hängt den
+  Kernel-Log an die serielle Konsole. Der Mitschnitt liegt in `/var/tmp/satviewer-vm/vm-*.log`.
+- In der VM wird die Leiter abgearbeitet: `si2183`, `si2157`, `av201x`, `dvb_usb_tbs5580`, danach
+  `/dev/dvb` und `dmesg`. Hängt die VM, betrifft das nur die VM – der Host läuft weiter, und der
+  Kernel-Oops steht im Mitschnitt.
+- Mit `--usb` wird die Box per USB-Passthrough durchgereicht (`usb-host,vendorid=0x734c,productid=0x5580`).
+  Ohne `--usb` lässt sich immerhin prüfen, ob die Module laden, ohne dass ein Gerät angesprochen wird.
+
+Grenzen: die VM prüft den Treiber, nicht die Weboberfläche; für DVB-Empfang muss die Box durchgereicht
+sein und darf am Host von keinem Treiber belegt sein (bei fehlendem `/dev/dvb` ist sie frei).
+
 ### Wenn der Rechner beim Laden hängt
 
 Symptom: nach `--load` oder `sudo modprobe dvb_usb_tbs5580` friert der Rechner ein, nur ein Neustart

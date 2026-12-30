@@ -953,6 +953,19 @@ mod driver_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn test_vm_script_is_valid_shell() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tbs-test-vm.sh");
+        assert!(path.exists(), "scripts/tbs-test-vm.sh fehlt");
+        let status = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&path)
+            .status();
+        assert!(status.map(|status| status.success()).unwrap_or(false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn embedded_script_is_valid_shell() {
         let path = std::env::temp_dir().join("satviewer-tbs-driver.sh");
         assert!(std::fs::write(&path, driver_script()).is_ok());

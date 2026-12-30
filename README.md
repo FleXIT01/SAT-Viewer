@@ -46,6 +46,7 @@ unter *Einstellungen → Umgebung prüfen*. Fehlt nur noch der Treiber, erledigt
 
 ```bash
 sudo ./scripts/tbs-driver.sh          # übersetzt nur den Gerätetreiber gegen den laufenden Kernel
+sudo ./scripts/tbs-test-vm.sh --usb   # testet das Laden isoliert in einer Wegwerf-VM
 ``` Details und Treiberinstallation:
 [docs/HARDWARE.md](docs/HARDWARE.md).
 
