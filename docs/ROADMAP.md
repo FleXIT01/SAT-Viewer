@@ -10,6 +10,9 @@ ist.
 - [x] `satviewd doctor` prüft Kernel, USB-Gerät, Kernelmodul, Firmware, `/dev/dvb`, Rechte und Secure Boot
   und nennt zu jedem fehlenden Punkt den passenden Befehl; derselbe Bericht liegt unter `/api/doctor` und
   in der Weboberfläche.
+- [x] Eine physische TBS5580 hat im RAM-Gast beide Frontends registriert und den CI-Schacht initialisiert.
+- [x] Der VM-Starter startet den Daemon auf dem Satelliten-Frontend, leitet die Weboberfläche an den
+  lokalen Browser weiter und speichert Einstellungen, Sender, Timer und Aufnahmen auf dem Host.
 - Sendersuchlauf mit der TBS5580 auf Astra 19,2° Ost, Abgleich der gefundenen Sender mit einem bekannten
   Receiver.
 - Tuning-Parameter der Startliste gegen die NIT-Realität prüfen (FEC/Modulation/Rolloff), DiSEqC-Pfad mit

@@ -154,11 +154,17 @@ impl SectionSource for LinuxSectionSource {
     }
 
     fn watch_pid(&mut self, pid: u16) -> Result<()> {
-        if self.watched.insert(pid) {
-            self.reader.watch_pid(pid);
-            self.demux.set_section_filter(pid, false)?;
-            self.demux.start()?;
+        if self.watched.contains(&pid) {
+            return Ok(());
         }
+        if self.watched.is_empty() {
+            self.demux.set_pes_filter(pid, crate::abi::DMX_PES_OTHER)?;
+            self.demux.start()?;
+        } else {
+            self.demux.add_pid(pid)?;
+        }
+        self.reader.watch_pid(pid);
+        self.watched.insert(pid);
         Ok(())
     }
 }

@@ -125,7 +125,11 @@ impl ScanCollector {
     }
 
     pub fn is_complete(&self) -> bool {
-        !self.programs.is_empty() && self.pending_pmts().is_empty()
+        !self.programs.is_empty()
+            && self
+                .programs
+                .iter()
+                .all(|(id, program)| program.pmt_seen && self.sdt.contains_key(id))
     }
 
     pub fn on_section(&mut self, raw: &RawSection) -> SectionAction {
@@ -536,6 +540,17 @@ mod tests {
         assert!(radio.is_radio());
         assert!(!radio.scrambled);
         assert_eq!(radio.lcn, None);
+    }
+
+    #[test]
+    fn scan_keeps_listening_when_channel_names_arrive_after_the_pmt() {
+        let mut collector = ScanCollector::new(transponder());
+        collector.on_section(&pat(&[(1, 100)]));
+        collector.on_section(&pmt(1, 256, None, &[(0x1B, 256)]));
+        assert!(!collector.is_complete());
+        collector.on_section(&sdt(&[(1, 1, b"Test", b"SAT-Viewer")]));
+        assert!(collector.is_complete());
+        assert_eq!(collector.finish(0).services[0].name, "SAT-Viewer");
     }
 
     #[test]

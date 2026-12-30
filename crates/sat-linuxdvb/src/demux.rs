@@ -83,10 +83,14 @@ impl Demux {
     }
 
     pub fn set_pes_filter(&self, pid: u16, pes_type: i32) -> Result<()> {
+        self.set_pes_output(pid, pes_type, DMX_OUT_TSDEMUX_TAP)
+    }
+
+    fn set_pes_output(&self, pid: u16, pes_type: i32, output: i32) -> Result<()> {
         let params = DmxPesFilterParams {
             pid,
             input: DMX_IN_FRONTEND,
-            output: DMX_OUT_TSDEMUX_TAP,
+            output,
             pes_type,
             flags: 0,
         };
@@ -103,7 +107,12 @@ impl Demux {
     }
 
     pub fn set_full_ts_filter(&self, pid: u16) -> Result<()> {
-        self.set_pes_filter(pid, DMX_PES_OTHER)
+        self.set_pes_output(pid, DMX_PES_OTHER, DMX_OUT_TS_TAP)
+    }
+
+    pub fn add_pid(&self, pid: u16) -> Result<()> {
+        ioctl::write_from(self.fd(), ioctl::iow::<u16>(b'o', 51), &pid)
+            .map_err(|err| Error::Tuner(format!("DMX_ADD_PID auf PID {pid} fehlgeschlagen: {err}")))
     }
 
     pub fn start(&self) -> Result<()> {

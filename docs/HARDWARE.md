@@ -136,6 +136,12 @@ satviewd drivers --script | sudo sh
 
 ### In der VM testen
 
+Für die Weboberfläche statt des reinen Treibertests starte `./scripts/sat-viewer.sh` als normaler
+Benutzer. Der Starter baut den Daemon, fragt für die USB-VM bei Bedarf nach sudo und öffnet die
+HTTP-Weiterleitung ausschließlich auf `127.0.0.1:8230`. Der Gast hat Schreibzugriff auf das separate
+Datenverzeichnis `/var/lib/satviewer-vm` für Konfiguration, Senderliste, Timer und Aufnahmen. Strg+C
+beendet den Daemon im Gast, synchronisiert die Daten und fährt den Gast herunter.
+
 Der Gast lädt die Module in seinem eigenen Kernel. Das Skript liest Kernel, Module und Firmware vom
 Host und baut daraus ein temporäres RAM-Abbild. QEMU bekommt keine Host-Partition. Damit entfallen
 die Datenträgeroptionen und die Abhängigkeit vom initramfs oder Dateisystem des Hosts.

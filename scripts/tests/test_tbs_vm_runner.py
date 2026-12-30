@@ -1,7 +1,11 @@
+import http.server
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -99,3 +103,51 @@ class VmRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 125, result.stderr)
         self.assertIn("test USB passthrough failure", result.stderr)
         self.assertIn("SATVIEWER-VM: usb-ready", log)
+
+    def test_viewer_survives_startup_deadline_and_receives_stop(self):
+        class Viewer(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"<title>SAT-Viewer</title>")
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Viewer) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                self.check_viewer_lifecycle(server.server_port)
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def check_viewer_lifecycle(self, port):
+        source = textwrap.dedent(r"""
+            import sys
+            print("SATVIEWER-VM: viewer-ready", flush=True)
+            assert sys.stdin.readline() == "stop\n"
+            print("SATVIEWER-VM: passed", flush=True)
+        """)
+        with tempfile.TemporaryDirectory() as work:
+            log = Path(work) / "vm.log"
+            with subprocess.Popen(
+                [sys.executable, str(RUNNER), "--http-port", str(port),
+                 str(log), "1", sys.executable, "-c", source],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as process:
+                try:
+                    time.sleep(2)
+                    self.assertIsNone(process.poll())
+                    process.send_signal(signal.SIGTERM)
+                    output, error = process.communicate(timeout=10)
+                    self.assertEqual(process.returncode, 0, error)
+                    self.assertIn("SAT-Viewer läuft", output)
+                    self.assertIn("SATVIEWER-VM: passed", log.read_text())
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.communicate(timeout=15)

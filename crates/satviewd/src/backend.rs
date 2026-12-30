@@ -209,9 +209,8 @@ pub fn media_frame(track: TrackKind, data: &[u8]) -> Vec<u8> {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
-    use sat_core::tuner::Tuner;
     use sat_linuxdvb::{
-        AdapterLayout, Demux, LinuxDvr, LinuxSectionSource, LinuxTuner, Lnb, DEFAULT_ROOT,
+        AdapterLayout, Demux, Frontend, LinuxDvr, LinuxSectionSource, LinuxTuner, Lnb, DEFAULT_ROOT,
     };
     use std::io::Write;
     use std::path::Path;
@@ -224,10 +223,10 @@ mod imp {
             let mut frontends = Vec::new();
             for index in 0..adapter.frontend_count as u32 {
                 let path = layout.frontend(index);
-                let Ok(tuner) = LinuxTuner::open(&path, Lnb::universal()) else {
+                let Ok(frontend) = Frontend::open_read_only(&path) else {
                     continue;
                 };
-                let Ok(info) = tuner.info() else {
+                let Ok(info) = frontend.info() else {
                     continue;
                 };
                 let cam = layout
@@ -241,7 +240,7 @@ mod imp {
                         slot_type: slot.slot_type,
                     })
                     .collect::<Vec<CamReport>>();
-                let lock = tuner.frontend().lock_info().ok().map(LockReport::from);
+                let lock = frontend.lock_info().ok().map(LockReport::from);
                 frontends.push(FrontendReport {
                     index,
                     name: info.name,
@@ -273,14 +272,36 @@ mod imp {
 
     pub fn measure(config: &Config) -> Result<LockReport> {
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
-        let tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
-        tuner.frontend().lock_info().map(LockReport::from)
+        let frontend = Frontend::open_read_only(&layout.frontend(config.frontend))?;
+        frontend.lock_info().map(LockReport::from)
     }
 
     pub fn tune(config: &Config, transponder: &Transponder) -> Result<LockReport> {
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
-        tuner.tune(transponder).map(LockReport::from)
+        tune_for_lock(&mut tuner, transponder).map(LockReport::from)
+    }
+
+    fn tune_for_lock(tuner: &mut LinuxTuner, transponder: &Transponder) -> Result<LockInfo> {
+        let options = ScanOptions::default();
+        sat_core::tuner::lock_with_retries(
+            tuner,
+            transponder,
+            options.lock_attempts,
+            options.lock_poll,
+        )
+    }
+
+    fn stream_filters(path: &Path, pids: &[u16]) -> Result<Vec<Demux>> {
+        // Each open file descriptor owns its filter, even when they use the same demux node.
+        pids.iter()
+            .map(|pid| {
+                let demux = Demux::open(path)?;
+                demux.set_full_ts_filter(*pid)?;
+                demux.start()?;
+                Ok(demux)
+            })
+            .collect()
     }
 
     pub fn ci_slots(config: &Config) -> Result<Vec<CamReport>> {
@@ -351,7 +372,7 @@ mod imp {
     ) -> Result<StreamSummary> {
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
-        let lock = tuner.tune(&service.transponder)?;
+        let lock = tune_for_lock(&mut tuner, &service.transponder)?;
         if !lock.lock {
             return Err(Error::Tuner(format!(
                 "Kein Lock auf {} für {}",
@@ -360,31 +381,28 @@ mod imp {
             )));
         }
         let pids = stream_pids(service);
-        let mut devices = Vec::new();
-        for (offset, pid) in pids.iter().enumerate() {
-            let demux = Demux::open(&layout.demux(config.demux_base + offset as u32))?;
-            demux.set_buffer_size(512 * 1024)?;
-            demux.set_full_ts_filter(*pid)?;
-            demux.start()?;
-            devices.push(demux);
-        }
         let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
+        let _devices = stream_filters(&layout.demux(config.demux_base), &pids)?;
         let mut buffer = vec![0u8; 188 * 512];
         let mut total = 0u64;
+        let mut last_packet = std::time::Instant::now();
         loop {
             let read = {
                 use sat_core::tuner::TransportStream;
                 dvr.read_chunk(&mut buffer)?
             };
             if read == 0 {
+                if last_packet.elapsed() >= std::time::Duration::from_secs(5) {
+                    return Err(Error::Tuner("Keine Transportpakete vom DVB-Gerät".into()));
+                }
                 continue;
             }
+            last_packet = std::time::Instant::now();
             total += read as u64;
             if !sink(&buffer[..read])? {
                 break;
             }
         }
-        drop(devices);
         Ok(StreamSummary {
             service_id: service.id,
             bytes: total,
@@ -397,7 +415,7 @@ mod imp {
         use sat_core::tuner::SectionSource;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
-        let lock = tuner.tune(&service.transponder)?;
+        let lock = tune_for_lock(&mut tuner, &service.transponder)?;
         if !lock.lock {
             return Err(Error::Tuner(format!(
                 "Kein Lock auf {} – EPG nicht abrufbar",
@@ -473,7 +491,7 @@ mod imp {
             ));
         }
         let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
-        let lock = tuner.tune(&service.transponder)?;
+        let lock = tune_for_lock(&mut tuner, &service.transponder)?;
         if !lock.lock {
             return Err(Error::Tuner(format!(
                 "Kein Lock auf {} für {}",
@@ -488,15 +506,8 @@ mod imp {
         if let Some(pid) = audio_pid {
             pids.push(pid);
         }
-        let mut devices = Vec::new();
-        for (offset, pid) in pids.iter().enumerate() {
-            let demux = Demux::open(&layout.demux(config.demux_base + offset as u32))?;
-            demux.set_buffer_size(512 * 1024)?;
-            demux.set_full_ts_filter(*pid)?;
-            demux.start()?;
-            devices.push(demux);
-        }
         let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
+        let _devices = stream_filters(&layout.demux(config.demux_base), &pids)?;
         let mut remuxer = Remuxer::new(video_pid, audio_pid);
         let mut buffer = vec![0u8; 188 * 512];
         let mut total = 0u64;
@@ -505,6 +516,7 @@ mod imp {
         let mut audio_init: Option<Vec<u8>> = None;
         let mut queued: Vec<(TrackKind, Vec<u8>)> = Vec::new();
         let wait_started = std::time::Instant::now();
+        let mut last_packet = wait_started;
         let need_video = video_pid.is_some();
         let need_audio = audio_pid.is_some();
         'stream: loop {
@@ -513,6 +525,9 @@ mod imp {
                 dvr.read_chunk(&mut buffer)?
             };
             if read == 0 {
+                if header_sent && last_packet.elapsed() >= std::time::Duration::from_secs(5) {
+                    return Err(Error::Timeout("Transportstrom ist unterbrochen".into()));
+                }
                 if !header_sent && wait_started.elapsed() > std::time::Duration::from_secs(10) {
                     return Err(Error::Timeout(format!(
                         "Kein verwertbarer Datenstrom für {} – verschlüsselt ohne CAM oder kein Empfang?",
@@ -521,6 +536,7 @@ mod imp {
                 }
                 continue;
             }
+            last_packet = std::time::Instant::now();
             total += read as u64;
             let mut outputs = Vec::new();
             remuxer.push_ts(&buffer[..read], &mut outputs);
@@ -562,7 +578,6 @@ mod imp {
                 }
             }
         }
-        drop(devices);
         Ok(StreamSummary {
             service_id: service.id,
             bytes: total,
@@ -576,19 +591,21 @@ mod imp {
         path: &Path,
         max_seconds: u64,
     ) -> Result<StreamSummary> {
-        let mut file = std::fs::File::create(path)?;
-        let started = std::time::Instant::now();
-        let mut summary = StreamSummary {
-            service_id: service.id,
-            bytes: 0,
-            filtered_pids: stream_pids(service),
-        };
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut output = None;
         stream_service(config, service, &mut |chunk| {
+            if output.is_none() {
+                output = Some((std::fs::File::create(path)?, std::time::Instant::now()));
+            }
+            let (file, started) = output.as_mut().unwrap();
             file.write_all(chunk)?;
-            Ok(!(max_seconds > 0 && started.elapsed().as_secs() >= max_seconds))
-        })?;
-        summary.bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-        Ok(summary)
+            Ok(max_seconds == 0 || started.elapsed().as_secs() < max_seconds)
+        })
     }
 
     pub fn lnb(config: &Config) -> Lnb {

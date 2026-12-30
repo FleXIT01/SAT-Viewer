@@ -32,6 +32,9 @@ CMDLINE=""
 RUN_TIMEOUT=180
 APT_UPDATED=0
 KVM=0
+VIEWER=""
+STATE_DIR="/var/lib/satviewer-vm"
+WEB_PORT=8230
 
 fail() {
     echo "$1" >&2
@@ -46,6 +49,9 @@ for argument in "$@"; do
         --usb) USB=1 ;;
         --keep) KEEP=1 ;;
         --kvm) KVM=1 ;;
+        --viewer=*) VIEWER="${argument#*=}" ;;
+        --state-dir=*) STATE_DIR="${argument#*=}" ;;
+        --web-port=*) WEB_PORT="${argument#*=}" ;;
         --timeout=*) RUN_TIMEOUT="${argument#*=}" ;;
         --release=*) RELEASE="${argument#*=}" ;;
         --kernel=*) KERNEL="${argument#*=}" ;;
@@ -70,6 +76,14 @@ case "$RUN_TIMEOUT" in
     ''|*[!0-9]*) fail "--timeout erwartet eine positive Anzahl Sekunden." ;;
 esac
 [ "$RUN_TIMEOUT" -gt 0 ] || fail "--timeout muss größer als null sein."
+if [ -n "$VIEWER" ]; then
+    [ "$USB" = 1 ] || fail "--viewer braucht --usb."
+    [ -x "$VIEWER" ] || fail "satviewd ist nicht ausführbar: $VIEWER"
+    case "$WEB_PORT" in
+        ''|*[!0-9]*) fail "--web-port erwartet eine Portnummer." ;;
+    esac
+    [ "$WEB_PORT" -gt 0 ] && [ "$WEB_PORT" -le 65535 ] || fail "Ungültiger Web-Port: $WEB_PORT"
+fi
 
 find_firmware() {
     if [ -n "$FIRMWARE_ROOT" ]; then
@@ -234,7 +248,12 @@ setup_and_test() {
     echo "Starte VM-Test ohne USB."
     sh "$0" "$@"
     if [ "$USB" = 1 ]; then
-        echo "Starte VM-Test mit TBS5580 per USB."
+        if [ -n "$VIEWER" ]; then
+            echo "Starte SAT-Viewer mit der TBS5580 im Gast."
+            set -- "$@" --viewer="$VIEWER" --state-dir="$STATE_DIR" --web-port="$WEB_PORT"
+        else
+            echo "Starte VM-Test mit TBS5580 per USB."
+        fi
         sh "$0" "$@" --usb
     fi
 }
@@ -279,6 +298,15 @@ if [ "$USB" = 1 ]; then
     lsusb -d 734c:5580 >/dev/null 2>&1 || fail "TBS5580 (734c:5580) ist am USB-Bus nicht sichtbar."
     modules="xhci_pci $modules"
 fi
+viewer_mode=0
+if [ -n "$VIEWER" ]; then
+    viewer_mode=1
+    modules="$modules virtio_pci virtio_net 9pnet_virtio 9p"
+    for applet in ip wget sync umount; do
+        printf '%s\n' "$applets" | grep -qx "$applet" ||
+            fail "Diese BusyBox enthält $applet nicht. Installiere busybox-static."
+    done
+fi
 
 # --show-depends only reads the module indexes. No host modprobe load is used.
 dependencies="$(
@@ -301,6 +329,21 @@ set -- qemu-system-x86_64 -no-user-config -nodefaults -accel "$accel" -cpu "$cpu
     -append "${CMDLINE:+$CMDLINE }console=ttyS0,115200 rdinit=/init oops=panic panic=1"
 if [ "$USB" = 1 ]; then
     set -- "$@" -device qemu-xhci,id=sat-usb
+fi
+if [ "$viewer_mode" = 1 ]; then
+    if [ "$MODE" = run ]; then
+        command -v flock >/dev/null 2>&1 || fail "flock fehlt (Paket util-linux)."
+        (umask 077; mkdir -p -- "$STATE_DIR")
+        STATE_DIR="$(cd "$STATE_DIR" && pwd -P)"
+        [ "$STATE_DIR" != / ] || fail "Das Datenverzeichnis darf nicht das Wurzelverzeichnis sein."
+        exec 9>"$STATE_DIR/.satviewer.lock"
+        flock -n 9 || fail "SAT-Viewer nutzt dieses Datenverzeichnis bereits."
+    fi
+    share_path="$(printf '%s\n' "$STATE_DIR" | sed 's/,/,,/g')"
+    set -- "$@" \
+        -netdev "user,id=sat-net,restrict=on,hostfwd=tcp:127.0.0.1:$WEB_PORT-10.0.2.15:8230" \
+        -device virtio-net-pci,netdev=sat-net \
+        -virtfs "local,path=$share_path,mount_tag=sat-data,security_model=mapped-xattr"
 fi
 if [ "$MODE" = print ]; then
     printf 'QEMU-Argumente (eines pro Zeile):\n'
@@ -341,7 +384,7 @@ copy_firmware() {
 
 copy_program() {
     program="$(command -v "$1")"
-    copy_file "$program" "/bin/$1"
+    copy_file "$program" "/bin/${2:-$1}"
     if ! libraries="$(LC_ALL=C ldd "$program" 2>&1)"; then
         case "$libraries" in
             *"not a dynamic executable"*|*"statically linked"*) return 0 ;;
@@ -363,6 +406,13 @@ ln -s kmod "$stage/bin/modprobe"
 for applet in sh mount dmesg ls sleep uname poweroff; do
     ln -s busybox "$stage/bin/$applet"
 done
+if [ "$viewer_mode" = 1 ]; then
+    copy_program "$VIEWER" satviewd
+    mkdir -p "$stage/state"
+    for applet in ip wget sync umount; do
+        ln -s busybox "$stage/bin/$applet"
+    done
+fi
 
 for index in modules.builtin modules.builtin.modinfo modules.order; do
     if [ -r "$MODULES_DIR/$index" ]; then
@@ -391,7 +441,8 @@ depmod -b "$stage" "$RELEASE"
 [ -r "$stage/lib/modules/$RELEASE/modules.dep.bin" ] || fail "Modulindex für den Gast konnte nicht erzeugt werden."
 
 {
-    printf '#!/bin/sh\nexpected_release=%s\nmodules="%s"\nusb=%s\n' "$RELEASE" "$modules" "$USB"
+    printf '#!/bin/sh\nexpected_release=%s\nmodules="%s"\nusb=%s\nviewer=%s\n' \
+        "$RELEASE" "$modules" "$USB" "$viewer_mode"
     cat <<'GUEST'
 export PATH=/bin
 report() {
@@ -436,7 +487,45 @@ test_modules() {
     fi
 }
 
-if test_modules; then
+serve_viewer() {
+    report viewer-starting
+    mount -t 9p -o trans=virtio,version=9p2000.L sat-data /state || return 1
+    ip link set lo up && ip addr add 10.0.2.15/24 dev eth0 && ip link set eth0 up || return 1
+    export XDG_CONFIG_HOME=/state/config XDG_DATA_HOME=/state/data
+    if [ ! -f "$XDG_CONFIG_HOME/satviewer/config.json" ]; then
+        satviewd config --frontend=1 >/dev/null || return 1
+    fi
+    satviewd serve --bind=0.0.0.0 --port=8230 &
+    viewer_pid=$!
+    attempts=0
+    until wget -q -T 1 -O /dev/null http://127.0.0.1:8230/ 2>/dev/null; do
+        if ! kill -0 "$viewer_pid" 2>/dev/null || [ "$attempts" -ge 10 ]; then
+            kill "$viewer_pid" 2>/dev/null || true
+            wait "$viewer_pid" 2>/dev/null || true
+            return 1
+        fi
+        attempts=$((attempts + 1))
+        sleep 1
+    done
+    report viewer-ready
+    (
+        while IFS= read -r command; do
+            if [ "$command" = stop ]; then
+                : > /viewer-stopping
+                kill "$viewer_pid" 2>/dev/null || true
+                break
+            fi
+        done
+    ) </dev/console &
+    console_pid=$!
+    wait "$viewer_pid" || true
+    kill "$console_pid" 2>/dev/null || true
+    sync
+    umount /state || return 1
+    [ -f /viewer-stopping ]
+}
+
+if test_modules && { [ "$viewer" = 0 ] || serve_viewer; }; then
     report passed
 else
     report failed
@@ -453,6 +542,9 @@ echo "VM startet (max. ${RUN_TIMEOUT}s insgesamt, höchstens 30s ohne Fortschrit
 set -- "$log" "$RUN_TIMEOUT" "$@" -initrd "$initrd"
 if [ "$USB" = 1 ]; then
     set -- --usb "$@"
+fi
+if [ "$viewer_mode" = 1 ]; then
+    set -- --http-port "$WEB_PORT" "$@"
 fi
 vm_status=0
 python3 "$runner" "$@" || vm_status=$?

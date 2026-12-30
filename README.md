@@ -4,10 +4,27 @@ Freier DVB-S/S2-Satelliten-Client für Linux und Windows – als Alternative zu 
 TBS5580 als Zielhardware. Verschlüsselte Programme (z. B. ORF) laufen ausschließlich über ein echtes
 CI/CAM-Modul mit gültiger Karte; SAT-Viewer selbst entschlüsselt nichts.
 
-**Status: Prototyp 0.1.** Der Linux-Pfad (LinuxDVB) ist implementiert und getestet, der Windows-Pfad (BDA)
+**Status: Prototyp 0.1.** Für Linux gibt es einen VM-Starter für die TBS5580. Der Windows-Pfad (BDA)
 ist als Gerüst vorhanden. Die Weboberfläche zeigt das laufende Programm direkt im Browser (MPEG-TS wird im
 Daemon zu fragmented MP4 umgepackt und über Media Source Extensions abgespielt). Ein externer Player bleibt
 als Ausweichweg für Formate, die der Browser nicht kann.
+
+## SAT-Viewer mit der TBS5580 starten
+
+Auf Ubuntu/Debian mit angeschlossener TBS5580 und Sat-Kabel im Repository ausführen:
+
+```bash
+./scripts/sat-viewer.sh
+```
+
+Der Starter baut SAT-Viewer, richtet die VM ein und nutzt deren Satelliten-Frontend `adapter0/frontend1`.
+Sobald im Terminal die Startmeldung erscheint, öffne `http://127.0.0.1:8230/`. Starte den **Suchlauf**
+und wähle anschließend einen gefundenen Sender. Wenn der Browser das Format nicht abspielt, nutze
+**Stream-Adresse kopieren** und öffne die Adresse in VLC oder mpv.
+
+Mit **Strg+C** beendest du die VM. Einstellungen, Senderliste, Timer und Aufnahmen bleiben unter
+`/var/lib/satviewer-vm` gespeichert. Aufnahmen kannst du in der Weboberfläche herunterladen.
+Der Treiber läuft ausschließlich im VM-Gast.
 
 ## Was funktioniert
 
@@ -32,7 +49,7 @@ als Ausweichweg für Formate, die der Browser nicht kann.
 - **TBS5580** – eine **USB-Box** (Cypress-FX2-Bridge, Si2183-Demodulator, AV2018-Tuner) für DVB-S/S2/S2X
   mit CI-Schacht, keine PCIe-Karte. Sie braucht den TBS-Treiber (nicht im Mainline-Kernel) **und** zwei
   Firmware-Dateien; Windows nutzt den TBS-BDA-Treiber.
-- Unicable/Universal-LNB (Standard: 9,75/10,6 GHz, 22-kHz-Umschaltung bei 11,7 GHz).
+- Universal-LNB (Standard: 9,75/10,6 GHz, 22-kHz-Umschaltung bei 11,7 GHz). Unicable ist noch offen.
 - Für ORF: CI-/CI+-Modul passend zur ORF-Karte im CI-Schacht der Box.
 
 Erster Befehl bei „kein Bild“ ist immer die Umgebungsprüfung:
@@ -112,6 +129,7 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 | `POST /api/timers/delete?timer=<id>` | Timer löschen |
 | `POST /api/record?id=<id>&seconds=<sek>` | Aufnahme starten (Datei landet im Aufnahmeverzeichnis) |
 | `GET /api/recordings` | Aufnahmen im Verzeichnis mit Größe |
+| `GET /api/recordings/download?file=<name>` | Aufnahme als TS-Datei herunterladen |
 | `GET /stream/<id>` | MPEG-TS-Livestream (für mpv, VLC, jeden TS-Player) |
 | `GET /mse/<id>` | fragmented MP4 für den Browser-Player (siehe unten) |
 
@@ -157,9 +175,9 @@ Vollständige Beschreibung: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md). Nächste
 
 ## Grenzen dieses Prototyps
 
-- **Keine Hardware im Test:** Die LinuxDVB-Pfade sind gegen die Kernel-ABI (Header-Werte, Strukturgrößen,
-  ioctl-Codes) geprüft und durch Tests abgedeckt, liefen aber noch nicht auf einer echten TBS5580.
-  Ein Sendersuchlauf ohne Karte ist hier naturgemäß nicht reproduzierbar.
+- **Hardware-Stand:** Eine echte TBS5580 hat im VM-Gast den CI-Schacht und das Satelliten-Frontend
+  registriert. Die Prüfung von Sendersuchlauf, Live-Empfang und Betrieb mit einem CAM am Sat-Anschluss
+  steht aus.
 - **Windows ist offen:** `sat-bda` bildet Tuning-Parameter ab und meldet sonst klar „nicht implementiert“.
   Der Daemon läuft unter Windows, die Tuner-Anbindung fehlt.
 - **Browser-Player nur für H.264/AAC:** HEVC, UHD und exotische Codecs laufen nicht über den Remuxer;

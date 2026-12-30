@@ -230,6 +230,14 @@ impl DtvProperty {
         self.stat(0)
     }
 
+    pub fn buffer(&self) -> &[u8] {
+        const BUFFER_SIZE: usize = 32;
+        const LENGTH: usize = DTV_PROPERTY_DATA_OFFSET + BUFFER_SIZE;
+        let length = u32::from_ne_bytes(self.bytes[LENGTH..LENGTH + 4].try_into().unwrap());
+        let length = (length as usize).min(BUFFER_SIZE);
+        &self.bytes[DTV_PROPERTY_DATA_OFFSET..DTV_PROPERTY_DATA_OFFSET + length]
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -391,9 +399,17 @@ mod tests {
 
     #[test]
     fn second_stat_slot_is_written() {
-        let mut property = DtvProperty::for_stats(DTV_ENUM_DELSYS);
+        let mut property = DtvProperty::for_stats(DTV_STAT_CNR);
         property.set_stat(1, 0, SYS_DVBS2 as u64);
         assert_eq!(property.stat(1), Some((0, SYS_DVBS2 as u64)));
+    }
+
+    #[test]
+    fn delivery_systems_use_the_kernel_buffer_layout() {
+        let mut property = DtvProperty::new(DTV_ENUM_DELSYS, 0);
+        property.bytes[16..19].copy_from_slice(&[SYS_DVBS as u8, SYS_DVBS2 as u8, 0xFF]);
+        property.bytes[48..52].copy_from_slice(&2u32.to_ne_bytes());
+        assert_eq!(property.buffer(), &[SYS_DVBS as u8, SYS_DVBS2 as u8]);
     }
 
     #[test]

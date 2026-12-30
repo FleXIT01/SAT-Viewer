@@ -59,7 +59,8 @@ pub fn build_tune_properties(transponder: &Transponder, lnb: &Lnb) -> Vec<DtvPro
     properties.push(DtvProperty::new(DTV_DELIVERY_SYSTEM, delivery_system));
     properties.push(DtvProperty::new(
         DTV_FREQUENCY,
-        lnb.intermediate_frequency_hz(transponder.frequency_hz) as u32,
+        // Linux reports and accepts DVB-S/S2 frontend frequencies in kHz.
+        (lnb.intermediate_frequency_hz(transponder.frequency_hz) / 1_000) as u32,
     ));
     properties.push(DtvProperty::new(DTV_SYMBOL_RATE, transponder.symbol_rate));
     properties.push(DtvProperty::new(
@@ -84,9 +85,9 @@ pub fn build_tune_properties(transponder: &Transponder, lnb: &Lnb) -> Vec<DtvPro
     properties.push(DtvProperty::new(
         DTV_VOLTAGE,
         if transponder.polarization.is_vertical() {
-            SEC_VOLTAGE_18
-        } else {
             SEC_VOLTAGE_13
+        } else {
+            SEC_VOLTAGE_18
         },
     ));
     properties.push(DtvProperty::new(
@@ -132,9 +133,17 @@ pub struct Frontend {
 
 impl Frontend {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_write(path, true)
+    }
+
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        Self::open_with_write(path, false)
+    }
+
+    fn open_with_write(path: &Path, write: bool) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
-            .write(true)
+            .write(write)
             .open(path)
             .map_err(|err| {
                 Error::Tuner(format!(
@@ -170,10 +179,12 @@ impl Frontend {
     pub fn info(&self) -> Result<FrontendInfo> {
         let raw = self.raw_info()?;
         let delivery_systems = self.delivery_systems().unwrap_or_default();
+        // FE_GET_INFO uses kHz for the legacy FE_QPSK frontend type.
+        let frequency_scale = if raw.frontend_type == 0 { 1_000 } else { 1 };
         Ok(FrontendInfo {
             name: raw.name_lossy(),
-            frequency_min_hz: raw.frequency_min as u64,
-            frequency_max_hz: raw.frequency_max as u64,
+            frequency_min_hz: u64::from(raw.frequency_min) * frequency_scale,
+            frequency_max_hz: u64::from(raw.frequency_max) * frequency_scale,
             symbol_rate_min: raw.symbol_rate_min,
             symbol_rate_max: raw.symbol_rate_max,
             caps: raw.caps,
@@ -182,29 +193,19 @@ impl Frontend {
     }
 
     pub fn delivery_systems(&self) -> Result<Vec<DeliverySystem>> {
-        let mut property = DtvProperty::for_stats(DTV_ENUM_DELSYS);
-        let properties = DtvProperties {
-            num: 1,
-            props: &mut property,
-        };
-        ioctl::write_from(
-            self.fd(),
-            ioctl::iow::<DtvProperties>(b'o', 83),
-            &properties,
-        )
-        .map_err(|err| Error::Tuner(format!("DTV_ENUM_DELSYS fehlgeschlagen: {err}")))?;
+        let mut property = DtvProperty::new(DTV_ENUM_DELSYS, 0);
+        self.get_property(&mut property)?;
         let mut systems = Vec::new();
-        for index in 0..MAX_DTV_STATS {
-            let Some((_, value)) = property.stat(index) else {
-                break;
+        for value in property.buffer() {
+            let system = match u32::from(*value) {
+                SYS_DVBS => DeliverySystem::DvbS,
+                SYS_DVBS2 => DeliverySystem::DvbS2,
+                _ => continue,
             };
-            match value as u32 {
-                SYS_DVBS => systems.push(DeliverySystem::DvbS),
-                SYS_DVBS2 => systems.push(DeliverySystem::DvbS2),
-                _ => {}
+            if !systems.contains(&system) {
+                systems.push(system);
             }
         }
-        systems.dedup();
         Ok(systems)
     }
 
@@ -236,17 +237,21 @@ impl Frontend {
 
     pub fn read_stat(&self, cmd: u32) -> Result<Option<(u8, u64)>> {
         let mut property = DtvProperty::for_stats(cmd);
-        let properties = DtvProperties {
-            num: 1,
-            props: &mut property,
-        };
-        ioctl::write_from(
-            self.fd(),
-            ioctl::iow::<DtvProperties>(b'o', 83),
-            &properties,
-        )
-        .map_err(|err| Error::Tuner(format!("FE_GET_PROPERTY fehlgeschlagen: {err}")))?;
+        self.get_property(&mut property)?;
         Ok(property.first_stat())
+    }
+
+    fn get_property(&self, property: &mut DtvProperty) -> Result<()> {
+        let mut properties = DtvProperties {
+            num: 1,
+            props: property,
+        };
+        ioctl::read_into(
+            self.fd(),
+            ioctl::ior::<DtvProperties>(b'o', 83),
+            &mut properties,
+        )
+        .map_err(|err| Error::Tuner(format!("FE_GET_PROPERTY fehlgeschlagen: {err}")))
     }
 
     pub fn lock_info(&self) -> Result<LockInfo> {
@@ -383,10 +388,10 @@ mod tests {
             command_of(&properties, DTV_DELIVERY_SYSTEM),
             Some(SYS_DVBS2)
         );
-        assert_eq!(command_of(&properties, DTV_FREQUENCY), Some(2_092_000_000));
+        assert_eq!(command_of(&properties, DTV_FREQUENCY), Some(2_092_000));
         assert_eq!(command_of(&properties, DTV_SYMBOL_RATE), Some(22_000_000));
         assert_eq!(command_of(&properties, DTV_INNER_FEC), Some(5));
-        assert_eq!(command_of(&properties, DTV_VOLTAGE), Some(SEC_VOLTAGE_13));
+        assert_eq!(command_of(&properties, DTV_VOLTAGE), Some(SEC_VOLTAGE_18));
         assert_eq!(command_of(&properties, DTV_TONE), Some(SEC_TONE_ON));
         assert_eq!(command_of(&properties, DTV_PILOT), Some(0));
         assert_eq!(command_of(&properties, DTV_ROLLOFF), Some(2));
@@ -394,11 +399,11 @@ mod tests {
     }
 
     #[test]
-    fn vertical_polarization_switches_to_18_volt() {
+    fn vertical_polarization_switches_to_13_volt() {
         let mut transponder = transponder();
         transponder.polarization = Polarization::Vertical;
         let properties = build_tune_properties(&transponder, &Lnb::universal());
-        assert_eq!(command_of(&properties, DTV_VOLTAGE), Some(SEC_VOLTAGE_18));
+        assert_eq!(command_of(&properties, DTV_VOLTAGE), Some(SEC_VOLTAGE_13));
     }
 
     #[test]

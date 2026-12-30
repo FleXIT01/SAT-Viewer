@@ -246,6 +246,7 @@ function stopPlayback() {
     } catch (error) {
       /* abgebrochen */
     }
+    if (state.player.url) URL.revokeObjectURL(state.player.url);
     state.player = null;
   }
   ui.video.pause();
@@ -259,16 +260,20 @@ function stopPlayback() {
 }
 
 async function startPlayback(service) {
+  stopPlayback();
   state.current = service;
   renderServices();
   ui.external.disabled = false;
-  await loadEpg(service);
-  stopPlayback();
-  state.current = service;
+  const controller = new AbortController();
+  const player = { controller, url: null };
+  state.player = player;
+  message(`Lade Programm für ${service.name} …`);
+  await loadEpg(service, controller.signal);
+  if (controller.signal.aborted) return;
 
   if (!window.MediaSource) {
     message(
-      "Dieser Browser unterstützt Media Source Extensions nicht. Nutze „Im externen Player“ (mpv/VLC).",
+      "Dieser Browser unterstützt Media Source Extensions nicht. Öffne den Stream in mpv oder VLC.",
       "error",
     );
     ui.overlay.classList.remove("hidden");
@@ -276,9 +281,6 @@ async function startPlayback(service) {
   }
 
   message(`Verbinde mit ${service.name} …`);
-  const controller = new AbortController();
-  const player = { controller, mediaSource: null };
-  state.player = player;
 
   let response;
   try {
@@ -327,13 +329,20 @@ async function startPlayback(service) {
     state.player = null;
     return;
   }
+  if ([header.video, header.audio].some((track) => track && !MediaSource.isTypeSupported(track.mime))) {
+    stopPlayback();
+    message("Dieser Browser unterstützt das Format nicht. Öffne den Stream in mpv oder VLC.", "error");
+    return;
+  }
 
   const mediaSource = new MediaSource();
-  player.mediaSource = mediaSource;
-  ui.video.src = URL.createObjectURL(mediaSource);
+  player.url = URL.createObjectURL(mediaSource);
+  ui.video.src = player.url;
   await new Promise((resolve) => {
-    mediaSource.addEventListener("sourceopen", resolve, { once: true });
+    mediaSource.addEventListener("sourceopen", resolve, { once: true, signal: controller.signal });
+    controller.signal.addEventListener("abort", resolve, { once: true });
   });
+  if (controller.signal.aborted) return;
 
   const buffers = {};
   if (header.video) {
@@ -355,11 +364,10 @@ async function startPlayback(service) {
   const resolution = header.video ? `${header.video.width}×${header.video.height}` : "Radio";
   ui.nowPlaying.textContent = `${service.name} · ${resolution}`;
   message(`Wiedergabe läuft: ${service.name}`, "ok");
-  try {
-    await ui.video.play();
-  } catch (error) {
+  // The promise resolves only after appending media below.
+  void ui.video.play().catch(() => {
     /* Autoplay kann blockiert sein; der Nutzer startet mit Play. */
-  }
+  });
 
   let pending = buffer;
   try {
@@ -387,6 +395,7 @@ async function startPlayback(service) {
     }
   }
   if (state.player === player) {
+    URL.revokeObjectURL(player.url);
     state.player = null;
     ui.stop.disabled = true;
   }
@@ -394,8 +403,20 @@ async function startPlayback(service) {
 
 async function playExternal() {
   if (!state.current) return;
+  const id = state.current.id;
+  stopPlayback();
+  if (state.status && !state.status.player) {
+    const url = new URL(`/stream/${id}`, window.location.href).href;
+    try {
+      await navigator.clipboard.writeText(url);
+      message("Stream-Adresse kopiert. Öffne sie in VLC oder mpv.", "ok");
+    } catch (error) {
+      window.prompt("Stream-Adresse für VLC oder mpv", url);
+    }
+    return;
+  }
   try {
-    const payload = await getJson(`/api/play?id=${state.current.id}`, { method: "POST" });
+    const payload = await getJson(`/api/play?id=${id}`, { method: "POST" });
     if (payload.ok) {
       message(`Externer Player gestartet: ${payload.player}`, "ok");
     } else {
@@ -423,12 +444,13 @@ async function recordCurrent() {
   }
 }
 
-async function loadEpg(service) {
+async function loadEpg(service, signal) {
   ui.epgTitle.textContent = `Programm – ${service.name}`;
   ui.epgHint.textContent = "Lade Programm …";
   ui.epgList.innerHTML = "";
   try {
-    const payload = await getJson(`/api/epg?id=${service.id}`);
+    const payload = await getJson(`/api/epg?id=${service.id}`, { signal });
+    if (signal.aborted) return;
     if (!payload.ok) {
       ui.epgHint.textContent = payload.error || "Kein Programm verfügbar";
       return;
@@ -460,7 +482,7 @@ async function loadEpg(service) {
       ui.epgList.appendChild(row);
     }
   } catch (error) {
-    ui.epgHint.textContent = `Programm nicht ladbar: ${error}`;
+    if (!signal.aborted) ui.epgHint.textContent = `Programm nicht ladbar: ${error}`;
   }
 }
 
@@ -537,11 +559,16 @@ async function loadRecordings() {
       const size = document.createElement("span");
       size.className = "epg-duration";
       size.textContent = `${(file.size / (1024 * 1024)).toFixed(1)} MB`;
-      row.append(name, size);
+      const download = document.createElement("a");
+      download.className = "button ghost small";
+      download.href = `/api/recordings/download?file=${encodeURIComponent(file.name)}`;
+      download.download = file.name;
+      download.textContent = "Herunterladen";
+      row.append(name, size, download);
       ui.recordingList.appendChild(row);
     }
   } catch (error) {
-    ui.recordingList.innerHTML = `<div class="empty">Aufnahmen nicht ladbar: ${error}</div>`;
+    ui.recordingList.textContent = `Aufnahmen nicht ladbar: ${error}`;
   }
 }
 
@@ -642,6 +669,7 @@ async function loadStatus() {
           : "kein Modul"
       : "kein CI-Slot";
     ui.playerInfo.textContent = payload.player || "nicht gefunden";
+    ui.external.textContent = payload.player ? "Im externen Player" : "Stream-Adresse kopieren";
     if (payload.recording) {
       message("Aufnahme läuft", "warn");
     }

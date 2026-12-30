@@ -9,7 +9,7 @@ use sat_core::scan::ScanOptions;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -177,6 +177,13 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             send_json(&mut stream, 200, &json!({ "ok": true }))
         }
         "/api/scan" => {
+            let Ok(_guard) = state.streaming.try_lock() else {
+                return send_json(
+                    &mut stream,
+                    409,
+                    &json!({ "ok": false, "error": "Der Tuner ist bereits belegt." }),
+                );
+            };
             let mode = query_param(&request.query, "mode").unwrap_or_else(|| "stored".to_string());
             let config = state.config();
             let mut database = state.database.lock().unwrap();
@@ -184,13 +191,21 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 "config" => config.transponders.clone(),
                 _ => backend::scan_sources(&config, &database),
             };
+            let mut scanned_database = database.clone();
             let report = backend::scan(
                 &config,
                 &transponders,
                 &ScanOptions::default(),
-                &mut database,
+                &mut scanned_database,
             );
-            let _ = database.save(&config.database_path());
+            if let Err(error) = scanned_database.save(&config.database_path()) {
+                return send_json(
+                    &mut stream,
+                    500,
+                    &json!({ "ok": false, "error": error.to_string() }),
+                );
+            }
+            *database = scanned_database;
             send_json(&mut stream, 200, &json!({ "ok": true, "report": report }))
         }
         "/api/epg" => {
@@ -447,13 +462,6 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                     &json!({ "ok": false, "error": "Sender unbekannt" }),
                 );
             };
-            if state.recording.lock().unwrap().is_some() {
-                return send_json(
-                    &mut stream,
-                    409,
-                    &json!({ "ok": false, "error": "Es läuft bereits eine Aufnahme" }),
-                );
-            }
             let config = state.config();
             let name = format!(
                 "{}-{}.ts",
@@ -462,9 +470,17 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             );
             let path = config.recordings_dir().join(&name);
             let state_clone = Arc::clone(state);
-            *state_clone.recording.lock().unwrap() = Some(0);
             let log_name = name.clone();
+            let (started, ready) = std::sync::mpsc::sync_channel(0);
             std::thread::spawn(move || {
+                let Ok(_guard) = state_clone.streaming.try_lock() else {
+                    return;
+                };
+                *state_clone.recording.lock().unwrap() = Some(0);
+                if started.send(()).is_err() {
+                    *state_clone.recording.lock().unwrap() = None;
+                    return;
+                }
                 let result = backend::record_service(&config, &service, &path, seconds);
                 *state_clone.recording.lock().unwrap() = None;
                 match result {
@@ -474,6 +490,13 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                     Err(error) => eprintln!("Aufnahme fehlgeschlagen: {error}"),
                 }
             });
+            if ready.recv().is_err() {
+                return send_json(
+                    &mut stream,
+                    409,
+                    &json!({ "ok": false, "error": "Der Tuner ist bereits belegt." }),
+                );
+            }
             send_json(&mut stream, 200, &json!({ "ok": true, "file": name }))
         }
         "/api/recordings" => {
@@ -482,14 +505,46 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             let mut files: Vec<Value> = Vec::new();
             if let Ok(entries) = std::fs::read_dir(&directory) {
                 for entry in entries.flatten() {
-                    let metadata = entry.metadata().ok();
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else { continue };
+                    let Ok(metadata) = entry.path().symlink_metadata() else {
+                        continue;
+                    };
+                    if !metadata.is_file() || !recording_name(name) {
+                        continue;
+                    }
                     files.push(json!({
-                        "name": entry.file_name().to_string_lossy(),
-                        "size": metadata.as_ref().map(|meta| meta.len()).unwrap_or(0)
+                        "name": name,
+                        "size": metadata.len(),
                     }));
                 }
             }
             send_json(&mut stream, 200, &json!({ "recordings": files }))
+        }
+        "/api/recordings/download" => {
+            if method != "GET" {
+                return send_text(&mut stream, 405, "Nur GET");
+            }
+            let Some(name) =
+                query_param(&request.query, "file").filter(|name| recording_name(name))
+            else {
+                return send_text(&mut stream, 400, "Ungültiger Aufnahmename");
+            };
+            let file = state.config().recordings_dir().join(name);
+            let Ok(metadata) = file.symlink_metadata() else {
+                return send_text(&mut stream, 404, "Aufnahme nicht gefunden");
+            };
+            if !metadata.is_file() {
+                return send_text(&mut stream, 404, "Aufnahme nicht gefunden");
+            }
+            let mut input = std::fs::File::open(file)?.take(metadata.len());
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Disposition: attachment\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                metadata.len()
+            )?;
+            std::io::copy(&mut input, &mut stream)?;
+            Ok(())
         }
         other if other.starts_with("/stream/") => {
             let id = other.trim_start_matches("/stream/").parse::<u32>().ok();
@@ -507,6 +562,12 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
         }
         _ => send_text(&mut stream, 404, "Nicht gefunden"),
     }
+}
+
+fn recording_name(name: &str) -> bool {
+    let path = Path::new(name);
+    path.file_name().is_some_and(|part| part == name)
+        && path.extension().is_some_and(|extension| extension == "ts")
 }
 
 fn stream_ts(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Result<()> {
@@ -613,9 +674,9 @@ fn stream_mse(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resu
 fn spawn_timer_worker(state: Arc<ServerState>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(15));
-        if state.recording.lock().unwrap().is_some() {
+        let Ok(_guard) = state.streaming.try_lock() else {
             continue;
-        }
+        };
         let config = state.config();
         let path = config.timers_path();
         let Ok(mut store) = TimerStore::load(&path) else {
@@ -649,27 +710,23 @@ fn spawn_timer_worker(state: Arc<ServerState>) {
         }
         let _ = store.save(&path);
         *state.recording.lock().unwrap() = Some(timer.id);
-        let state_clone = Arc::clone(&state);
-        std::thread::spawn(move || {
-            let result =
-                backend::record_service(&config, &service, &file_path, timer.duration_seconds);
-            if let Ok(mut store) = TimerStore::load(&state_clone.config().timers_path()) {
-                if let Some(entry) = store.get_mut(timer.id) {
-                    match &result {
-                        Ok(_) => entry.status = TimerStatus::Done,
-                        Err(error) => {
-                            entry.status = TimerStatus::Failed;
-                            entry.note = Some(error.to_string());
-                        }
+        let result = backend::record_service(&config, &service, &file_path, timer.duration_seconds);
+        if let Ok(mut store) = TimerStore::load(&path) {
+            if let Some(entry) = store.get_mut(timer.id) {
+                match &result {
+                    Ok(_) => entry.status = TimerStatus::Done,
+                    Err(error) => {
+                        entry.status = TimerStatus::Failed;
+                        entry.note = Some(error.to_string());
                     }
                 }
-                let _ = store.save(&state_clone.config().timers_path());
             }
-            *state_clone.recording.lock().unwrap() = None;
-            if let Err(error) = result {
-                eprintln!("Timer-Aufnahme fehlgeschlagen: {error}");
-            }
-        });
+            let _ = store.save(&path);
+        }
+        *state.recording.lock().unwrap() = None;
+        if let Err(error) = result {
+            eprintln!("Timer-Aufnahme fehlgeschlagen: {error}");
+        }
     });
 }
 
@@ -836,6 +893,14 @@ mod tests {
         assert_eq!(query_param("q=%C3%96sterreich", "q").unwrap(), "Österreich");
         assert!(query_param("", "id").is_none());
         assert!(query_param("id", "id").is_none());
+    }
+
+    #[test]
+    fn recordings_can_only_be_downloaded_by_filename() {
+        assert!(recording_name("SAT-Viewer Test.ts"));
+        assert!(!recording_name("../Test.ts"));
+        assert!(!recording_name("/tmp/Test.ts"));
+        assert!(!recording_name("Test.json"));
     }
 
     #[test]

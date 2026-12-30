@@ -90,6 +90,11 @@ fn run() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(Config::default_path);
     let mut config = Config::load(&config_path)?;
+    if let Some(frontend) = options.value("frontend") {
+        config.frontend = frontend
+            .parse()
+            .map_err(|_| Error::InvalidConfig(format!("Ungültiges Frontend: {frontend}")))?;
+    }
     if let Some(port) = options.value("port") {
         config.http.port = port
             .parse()
@@ -148,6 +153,7 @@ fn print_help() {
            --config=<pfad>     Konfigurationsdatei (Standard: {})\n\
            --port=<port>       HTTP-Port (Standard: 8230)\n\
            --bind=<adresse>    Bind-Adresse (Standard: 127.0.0.1)\n\
+           --frontend=<nr>     DVB-Frontend für diesen Aufruf\n\
          \n\
          Nach „cargo build --release“ liegt das Programm unter ./target/release/satviewd.\n\
          Alternativ immer: cargo run --release -- <Befehl>\n",
