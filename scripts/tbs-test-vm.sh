@@ -5,11 +5,11 @@
 # Der Host liest Kernel, Module und Firmware. Module lädt nur der Gast.
 #
 # Aufruf:
-#   sudo ./scripts/tbs-test-vm.sh --setup --usb  # Werkzeuge vorbereiten, beide VM-Tests starten
+#   sudo ./scripts/tbs-test-vm.sh --setup  # Werkzeuge vorbereiten und Module im Gast prüfen
+#   ./scripts/tbs-test-vm.sh --host-status  # Hostzustand lesen, ohne die Box anzusprechen
 #   ./scripts/tbs-test-vm.sh --check     # Voraussetzungen prüfen
 #   ./scripts/tbs-test-vm.sh --print     # geplanten VM-Aufruf anzeigen
 #   ./scripts/tbs-test-vm.sh             # Module im Gast ohne USB laden
-#   sudo ./scripts/tbs-test-vm.sh --usb  # Box an den Gast durchreichen
 #   ./scripts/tbs-test-vm.sh --keep      # RAM-Abbild und Protokoll behalten
 #
 # Für einen anderen Kernel: --release=... --kernel=/boot/...
@@ -23,6 +23,7 @@ TBS_FIRMWARE="dvb-usb-id5580.fw dvb-demod-si2183-b60-01.fw"
 MODE=run
 SETUP=0
 USB=0
+EXPERIMENTAL_USB=0
 KEEP=0
 KERNEL=""
 RELEASE="$(uname -r)"
@@ -41,12 +42,57 @@ fail() {
     exit 1
 }
 
+tbs_usb_paths() {
+    for device in /sys/bus/usb/devices/*; do
+        [ -r "$device/idVendor" ] && [ -r "$device/idProduct" ] || continue
+        if [ "$(cat "$device/idVendor")" = 734c ] && [ "$(cat "$device/idProduct")" = 5580 ]; then
+            printf '%s\n' "$device"
+        fi
+    done
+}
+
+tbs_usb_interfaces() {
+    for device in $(tbs_usb_paths); do
+        for interface in "$device":*; do
+            [ -L "$interface/driver" ] || continue
+            printf '%s %s\n' "${interface##*/}" "$(basename "$(readlink "$interface/driver")")"
+        done
+    done
+}
+
+check_host_usb() {
+    [ ! -d /sys/module/dvb_usb_tbs5580 ] ||
+        fail "Abbruch: Der TBS5580-Treiber ist bereits im Host-Kernel geladen."
+    interfaces="$(tbs_usb_interfaces)"
+    [ -z "$interfaces" ] ||
+        fail "Abbruch: Ein Host-Treiber oder USB-Prozess hat die Box bereits gebunden: $interfaces"
+}
+
+host_status() {
+    printf 'Host-Kernel: %s\n' "$(uname -r)"
+    if [ -d /sys/module/dvb_usb_tbs5580 ]; then
+        echo "TBS5580-Modul im Host-Kernel: geladen"
+    else
+        echo "TBS5580-Modul im Host-Kernel: nicht geladen"
+    fi
+    devices="$(tbs_usb_paths)"
+    if [ -n "$devices" ]; then
+        printf 'Erkannte TBS5580: %s\n' "$devices"
+        interfaces="$(tbs_usb_interfaces)"
+        printf 'Gebundene USB-Schnittstellen: %s\n' "${interfaces:-keine}"
+    else
+        echo "Keine TBS5580 in der USB-Geräteliste."
+    fi
+}
+
 for argument in "$@"; do
     case "$argument" in
         --check) MODE=check ;;
         --print) MODE=print ;;
         --setup) SETUP=1 ;;
         --usb) USB=1 ;;
+        --experimental-usb) EXPERIMENTAL_USB=1 ;;
+        --host-status) MODE=host-status ;;
         --keep) KEEP=1 ;;
         --kvm) KVM=1 ;;
         --viewer=*) VIEWER="${argument#*=}" ;;
@@ -68,6 +114,18 @@ for argument in "$@"; do
         *) fail "Unbekannte Option: $argument" ;;
     esac
 done
+
+if [ "$MODE" = host-status ]; then
+    [ "$#" -eq 1 ] || fail "--host-status ist eine eigenständige Prüfung."
+    host_status
+    exit 0
+fi
+
+if [ "$USB" = 1 ]; then
+    [ "$EXPERIMENTAL_USB" = 1 ] ||
+        fail "Physische USB-Durchreichung nach einem Host-Stillstand ausgesetzt. Der Test ohne USB bleibt verfügbar."
+    check_host_usb
+fi
 
 case "$RELEASE" in
     ''|*[!0-9A-Za-z._+-]*) fail "Ungültige Kernelversion: $RELEASE" ;;
@@ -254,7 +312,7 @@ setup_and_test() {
         else
             echo "Starte VM-Test mit TBS5580 per USB."
         fi
-        sh "$0" "$@" --usb
+        sh "$0" "$@" --usb --experimental-usb
     fi
 }
 
@@ -294,6 +352,11 @@ printf 'SAT-Viewer: Kernel %s, QEMU (%s), RAM-Gast ohne Host-Datenträger\n' "$R
 
 modules="$TBS_MODULES"
 if [ "$USB" = 1 ]; then
+    check_host_usb
+    if modinfo -F filename dvb_usb_tbs5580 >/dev/null 2>&1 &&
+       ! modprobe --showconfig | awk '$1 == "blacklist" && $2 == "dvb_usb_tbs5580" { found = 1 } END { exit !found }'; then
+        fail "Abbruch: Auf dem Host ist ein TBS5580-Modul ohne Autoload-Sperre vorhanden."
+    fi
     command -v lsusb >/dev/null 2>&1 || fail "lsusb fehlt (Paket usbutils)."
     lsusb -d 734c:5580 >/dev/null 2>&1 || fail "TBS5580 (734c:5580) ist am USB-Bus nicht sichtbar."
     modules="xhci_pci $modules"

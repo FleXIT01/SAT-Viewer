@@ -6,10 +6,33 @@ from pathlib import Path
 
 
 VM_SCRIPT = Path(__file__).resolve().parents[1] / "tbs-test-vm.sh"
+VIEWER_SCRIPT = VM_SCRIPT.with_name("sat-viewer.sh")
 ABI = "tbs-2ce787de-paired-v1"
 
 
 class VmModulePairTest(unittest.TestCase):
+    def test_default_hardware_commands_stop_before_vm_setup(self):
+        for script, args in (
+            (VM_SCRIPT, ("--setup", "--usb", "--kernel=/unused")),
+            (VIEWER_SCRIPT, ()),
+        ):
+            with self.subTest(script=script.name):
+                result = subprocess.run(
+                    ["sh", str(script), *args], capture_output=True, text=True, timeout=5
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Host-Stillstand ausgesetzt", result.stderr)
+                self.assertNotIn("/unused", result.stderr)
+
+    def test_host_status_does_not_start_viewer(self):
+        result = subprocess.run(
+            ["sh", str(VIEWER_SCRIPT), "--host-status"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Host-Kernel:", result.stdout)
+        self.assertNotIn("VM startet", result.stdout)
+
     def check_modules(self, core_abi):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

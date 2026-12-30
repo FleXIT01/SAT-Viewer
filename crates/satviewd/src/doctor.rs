@@ -66,9 +66,6 @@ pub const TBS5580_USB_ID: &str = "734c:5580";
 pub const TBS_DRIVER_MIN_KERNEL: (u32, u32) = (4, 19);
 pub const TBS_DRIVER_MAX_KERNEL: (u32, u32) = (6, 14);
 pub const TBS5580_FIRMWARE: [&str; 2] = ["dvb-usb-id5580.fw", "dvb-demod-si2183-b60-01.fw"];
-pub const FIRMWARE_URL: &str =
-    "http://www.tbsdtv.com/download/document/linux/tbs-tuner-firmwares_v1.0.tar.bz2";
-pub const EASY_INSTALL_URL: &str = "https://www.tbsdtv.com/download/document/linux/drv-tbs.sh";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusDevice {
@@ -265,26 +262,11 @@ pub fn driver_steps(kernel: Option<(u32, u32)>) -> Vec<String> {
     let version = kernel
         .map(|(major, minor)| format!("{major}.{minor}"))
         .unwrap_or_else(|| "unbekannt".to_string());
-    let mut steps = Vec::new();
-    steps.push(format!(
-        "Im SAT-Viewer-Verzeichnis: sudo ./scripts/tbs-driver.sh – baut nur den Geraetetreiber gegen Kernel {version}, ohne zu laden"
-    ));
-    steps.push(
-        "Laden nur bewusst: sudo ./scripts/tbs-driver.sh --load (ein fehlerhaftes Modul kann den Kernel aufhaengen; danach pstore/journalctl der letzten Sitzung ansehen)"
-            .to_string(),
-    );
-    steps.push(format!(
-        "Faellt der Mini-Build aus: sudo ./scripts/tbs-driver.sh --full (media_build mit minimaler DVB-Konfiguration), sonst Kurzweg mit Root-Rechten: curl -sSf {EASY_INSTALL_URL} | sh"
-    ));
-    steps.push(format!(
-        "Firmware nur bei Bedarf nach /lib/firmware: wget {FIRMWARE_URL} && sudo tar jxvf tbs-tuner-firmwares_v1.0.tar.bz2 -C /lib/firmware/"
-    ));
-    steps.push(format!(
-        "Modul von Hand laden und Kernel-Log ansehen: sudo depmod -a && sudo modprobe {TBS_MODULE} && sudo dmesg | tail -30"
-    ));
-    steps.push(format!(
-        "Danach pruefen: lsusb -d {TBS5580_USB_ID}, ls -l /dev/dvb/adapter0/ und satviewd doctor erneut"
-    ));
+    let mut steps = vec![
+        "Hostzustand lesen: ./scripts/tbs-test-vm.sh --host-status".to_string(),
+        format!("Module für Kernel {version} im Gast ohne USB prüfen: sudo ./scripts/tbs-test-vm.sh --setup"),
+        "Physische USB-Durchreichung nach einem Host-Stillstand ausgesetzt.".to_string(),
+    ];
     if kernel.map(kernel_too_new).unwrap_or(false) {
         steps.insert(
             0,
@@ -503,13 +485,11 @@ mod collect {
             ModuleState::Loaded => Check::ok("TBS-Modul", format!("{TBS_MODULE} ist geladen")),
             ModuleState::Built => Check::warn(
                 "TBS-Modul",
-                format!(
-                    "{TBS_MODULE} ist gebaut, aber nicht geladen: sudo depmod -a && sudo modprobe {TBS_MODULE}, dann dmesg | tail -30"
-                ),
+                format!("{TBS_MODULE} liegt im Host-Modulbaum und ist nicht geladen."),
             ),
             ModuleState::Missing => Check::fail(
                 "TBS-Modul",
-                format!("{TBS_MODULE} fehlt – sudo ./scripts/tbs-driver.sh baut es"),
+                format!("{TBS_MODULE} fehlt im aktuellen Kernel."),
             ),
         });
         let absent: Vec<String> = TBS_COMPANIONS
@@ -521,7 +501,7 @@ mod collect {
             checks.push(Check::warn(
                 "Bausteine",
                 format!(
-                    "{} {}; der Geraetetreiber braucht sie beim Start: sudo ./scripts/tbs-driver.sh",
+                    "{} {} im aktuellen Kernel.",
                     absent.join(", "),
                     if absent.len() == 1 { "fehlt" } else { "fehlen" }
                 ),
@@ -854,14 +834,19 @@ mod tests {
     #[test]
     fn driver_steps_use_the_script_inside_the_supported_range() {
         let steps = driver_steps(Some((6, 14)));
-        assert!(steps[0].contains("./scripts/tbs-driver.sh"));
+        assert!(steps[0].contains("./scripts/tbs-test-vm.sh --host-status"));
         assert!(!steps[0].contains("neuer als der TBS-Quellstand"));
     }
 
     #[test]
-    fn driver_steps_mention_sources_too() {
+    fn driver_steps_do_not_request_host_module_loading() {
         let steps = driver_steps(Some((5, 10)));
-        assert!(steps.iter().any(|step| step.contains("media_build")));
+        assert!(steps
+            .iter()
+            .any(|step| step.contains("tbs-test-vm.sh --setup")));
+        assert!(steps
+            .iter()
+            .all(|step| !step.contains("modprobe") && !step.contains("--load")));
     }
 }
 
@@ -897,19 +882,10 @@ pub fn driver_summary(kernel: Option<(u32, u32)>) -> String {
         )),
         _ => out.push_str("Kernelversion unbekannt, das Skript prueft Header und Module selbst.\n\n"),
     }
-    out.push_str("Ausfuehren (im SAT-Viewer-Verzeichnis):\n");
-    out.push_str(
-        "  sudo ./scripts/tbs-driver.sh            # uebersetzen und installieren, ohne Laden\n",
-    );
-    out.push_str("  sudo ./scripts/tbs-driver.sh --load     # zusaetzlich laden (kann den Kernel aufhaengen)\n");
-    out.push_str("  sudo ./scripts/tbs-driver.sh --remove   # eigene Module wieder entfernen\n");
-    out.push_str("  sudo ./scripts/tbs-driver.sh --full     # media_build mit minimaler DVB-Konfiguration\n\n");
-    out.push_str("Nach einem haengenden Laden: neu starten, dann\n");
-    out.push_str(
-        "  sudo cat /sys/fs/pstore/dmesg-ramoops-0 | tail -60   (falls pstore aktiv ist)\n",
-    );
-    out.push_str("  sudo journalctl -k -b -1 | tail -60\n\n");
-    out.push_str("Ohne Klon zur Hand geht auch:\n  satviewd drivers --script | sudo sh\n");
+    for step in driver_steps(kernel) {
+        out.push_str(&step);
+        out.push('\n');
+    }
     out
 }
 
@@ -981,8 +957,9 @@ mod driver_tests {
     fn summary_points_to_the_script_and_explains_newer_kernels() {
         let text = driver_summary(Some((7, 0)));
         assert!(text.contains("tbs5580.c"));
-        assert!(text.contains("./scripts/tbs-driver.sh"));
-        assert!(text.contains("satviewd drivers --script"));
+        assert!(text.contains("./scripts/tbs-test-vm.sh --host-status"));
+        assert!(text.contains("Host-Stillstand"));
+        assert!(!text.contains("--load"));
         let supported = driver_summary(Some((6, 8)));
         assert!(supported.contains("unterstuetzten Bereich"));
     }

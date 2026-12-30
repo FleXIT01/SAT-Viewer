@@ -2,8 +2,18 @@
 # Build the desktop user's SAT-Viewer binary and run it inside the TBS5580 VM.
 set -eu
 
-if [ "$#" -ne 0 ]; then
-    echo "Aufruf: $0" >&2
+if [ "$#" -eq 0 ]; then
+    echo "Der Start mit physischer TBS5580 ist nach einem Host-Stillstand ausgesetzt." >&2
+    echo "Für eine reine Host-Prüfung: $0 --host-status" >&2
+    exit 1
+fi
+
+repo="$(cd "$(dirname "$0")/.." && pwd -P)"
+if [ "$#" -eq 1 ] && [ "$1" = --host-status ]; then
+    exec "$repo/scripts/tbs-test-vm.sh" --host-status
+fi
+if [ "$#" -ne 1 ] || [ "$1" != --experimental-usb ]; then
+    echo "Aufruf: $0 --host-status" >&2
     exit 2
 fi
 if [ "$(id -u)" = 0 ]; then
@@ -11,7 +21,6 @@ if [ "$(id -u)" = 0 ]; then
     exit 1
 fi
 
-repo="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$repo"
 if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
     echo "Installiere die Rust-Werkzeuge."
@@ -23,5 +32,5 @@ if ! command -v cc >/dev/null 2>&1; then
 fi
 
 echo "Baue SAT-Viewer."
-cargo build --locked --release -p satviewd --target-dir "$repo/target"
-exec sudo "$repo/scripts/tbs-test-vm.sh" --setup --usb --viewer="$repo/target/release/satviewd"
+nice -n 10 cargo build --locked --release --jobs 2 -p satviewd --target-dir "$repo/target"
+exec sudo "$repo/scripts/tbs-test-vm.sh" --setup --usb --experimental-usb --viewer="$repo/target/release/satviewd"

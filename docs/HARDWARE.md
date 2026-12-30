@@ -1,5 +1,9 @@
 # Hardware und Treiber
 
+**Physischer Betrieb ausgesetzt.** Nach einem Stillstand des Linux-Hosts ist die USB-Durchreichung
+der TBS5580 in den normalen Startbefehlen gesperrt. Auf dem betroffenen Rechner die Box getrennt
+lassen und keine TBS-Module am Host laden. Der Gasttest ohne USB bleibt verfügbar.
+
 ## TBS5580 unter Linux
 
 Die TBS5580 ist eine **USB-Box**, keine PCIe-Karte: Cypress-FX2-Bridge, Silicon-Labs-Si2183-Demodulator,
@@ -71,16 +75,8 @@ Für die TBS5580 auf aktuellen Ubuntu-Kerneln verwende den isolierten [VM-Test](
 Der Mini-Build für den Host verweigert die Installation, wenn bereits ein DVB-USB-Kern vorhanden ist.
 TBS erweitert interne Strukturen, die der Gerätetreiber und der DVB-USB-Kern gemeinsam verwenden.
 
-```bash
-sudo ./scripts/tbs-driver.sh            # übersetzen und installieren, nichts laden
-sudo ./scripts/tbs-driver.sh --load     # zusätzlich laden
-```
-
-Das Skript lädt **von sich aus nichts**. Grund: ein Gerätetreiber, der zum laufenden Kernel nicht
-passt, kann den Rechner aufhängen – dann hilft nur ein Neustart. Laden deshalb bewusst und möglichst von
-einer Textkonsole aus (`Ctrl+Alt+F3`), damit die Grafikoberfläche nicht mitgeht. Zusätzlich sperrt das
-Skript das automatische Laden per `blacklist` in `/etc/modprobe.d/satviewer-tbs.conf`; ein ausdrückliches
-`modprobe` funktioniert trotzdem.
+Ein früherer Host-Mini-Build hat das automatische Laden per `blacklist` in
+`/etc/modprobe.d/satviewer-tbs.conf` gesperrt. Manuelles Laden kann diese Sperre umgehen.
 
 Vor jedem Laden laufen Prüfungen, die ohne Laden auskommen:
 
@@ -136,11 +132,9 @@ satviewd drivers --script | sudo sh
 
 ### In der VM testen
 
-Für die Weboberfläche statt des reinen Treibertests starte `./scripts/sat-viewer.sh` als normaler
-Benutzer. Der Starter baut den Daemon, fragt für die USB-VM bei Bedarf nach sudo und öffnet die
-HTTP-Weiterleitung ausschließlich auf `127.0.0.1:8230`. Der Gast hat Schreibzugriff auf das separate
-Datenverzeichnis `/var/lib/satviewer-vm` für Konfiguration, Senderliste, Timer und Aufnahmen. Strg+C
-beendet den Daemon im Gast, synchronisiert die Daten und fährt den Gast herunter.
+Der Viewer-Start mit der TBS5580 ist ausgesetzt. `./scripts/sat-viewer.sh --host-status` liest
+den Host-Kernel und die USB-Geräteliste. Einstellungen und Aufnahmen früherer Läufe liegen im
+Datenverzeichnis `/var/lib/satviewer-vm`.
 
 Der Gast lädt die Module in seinem eigenen Kernel. Das Skript liest Kernel, Module und Firmware vom
 Host und baut daraus ein temporäres RAM-Abbild. QEMU bekommt keine Host-Partition. Damit entfallen
@@ -149,7 +143,7 @@ die Datenträgeroptionen und die Abhängigkeit vom initramfs oder Dateisystem de
 Unter Ubuntu und Debian bereitet ein Befehl die VM-Tests vor und startet sie:
 
 ```bash
-sudo ./scripts/tbs-test-vm.sh --setup --usb
+sudo ./scripts/tbs-test-vm.sh --setup
 ```
 
 Das Setup installiert fehlende Werkzeuge aus den konfigurierten APT-Paketquellen. Für den Gast
@@ -187,21 +181,8 @@ sudo cat /sys/fs/pstore/dmesg-ramoops-0 | tail -60
 sudo journalctl -k -b -1 | tail -60                  # vorherige Sitzung, falls persistent
 ```
 
-Danach in dieser Reihenfolge eingrenzen, damit nicht jedes Mal der ganze Rechner neu startet:
-
-```bash
-sudo modprobe si2183        # berührt das Gerät nicht
-sudo modprobe si2157
-sudo modprobe av201x
-sudo modprobe dvb_usb_tbs5580   # dieser Schritt spricht die Box an
-```
-
-Hängt es schon bei `si2183`, liegt es am I2C-/Frontend-Teil. Hängt es erst beim Gerätetreiber, liegt es
-im USB-Teil (Firmware-Upload, Bulk-Transfers, CI-Anbindung). Zum Aufräumen:
-
-```bash
-sudo ./scripts/tbs-driver.sh --remove
-```
+Die Host-Prüfung mit `./scripts/sat-viewer.sh --host-status` liest den aktuellen Zustand.
+Weitere Ladeversuche am betroffenen Rechner bleiben ausgesetzt.
 
 ### Wenn der Mini-Build scheitert
 

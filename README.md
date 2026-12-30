@@ -9,22 +9,18 @@ ist als Gerüst vorhanden. Die Weboberfläche zeigt das laufende Programm direkt
 Daemon zu fragmented MP4 umgepackt und über Media Source Extensions abgespielt). Ein externer Player bleibt
 als Ausweichweg für Formate, die der Browser nicht kann.
 
-## SAT-Viewer mit der TBS5580 starten
+## Hardwarebetrieb der TBS5580 ausgesetzt
 
-Auf Ubuntu/Debian mit angeschlossener TBS5580 und Sat-Kabel im Repository ausführen:
+Nach einem Stillstand des Linux-Hosts sind der Viewer-Start mit der physischen TBS5580 und die
+reguläre USB-Durchreichung gesperrt. Bis zur Klärung die Box vom betroffenen Rechner getrennt lassen.
+Die Host-Prüfung liest den Kernel- und USB-Zustand, ohne eine VM zu starten:
 
 ```bash
-./scripts/sat-viewer.sh
+./scripts/sat-viewer.sh --host-status
 ```
 
-Der Starter baut SAT-Viewer, richtet die VM ein und nutzt deren Satelliten-Frontend `adapter0/frontend1`.
-Sobald im Terminal die Startmeldung erscheint, öffne `http://127.0.0.1:8230/`. Starte den **Suchlauf**
-und wähle anschließend einen gefundenen Sender. Wenn der Browser das Format nicht abspielt, nutze
-**Stream-Adresse kopieren** und öffne die Adresse in VLC oder mpv.
-
-Mit **Strg+C** beendest du die VM. Einstellungen, Senderliste, Timer und Aufnahmen bleiben unter
-`/var/lib/satviewer-vm` gespeichert. Aufnahmen kannst du in der Weboberfläche herunterladen.
-Der Treiber läuft ausschließlich im VM-Gast.
+Einstellungen, Senderliste, Timer und Aufnahmen aus vorherigen Läufen liegen unter
+`/var/lib/satviewer-vm`.
 
 ## Was funktioniert
 
@@ -63,7 +59,7 @@ unter *Einstellungen → Umgebung prüfen*. Der folgende Aufruf bereitet den iso
 Treiber-Test vor und startet ihn:
 
 ```bash
-sudo ./scripts/tbs-test-vm.sh --setup --usb
+sudo ./scripts/tbs-test-vm.sh --setup
 ```
 
 Weitere Details stehen in der [Hardware-Dokumentation](docs/HARDWARE.md).

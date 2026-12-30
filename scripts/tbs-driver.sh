@@ -342,7 +342,7 @@ fi
 
 if [ -z "$BUILD_ONLY" ] && have_module dvb_usb; then
     echo "Der TBS5580-Treiber und der vorhandene DVB-USB-Kern können inkompatibel sein." >&2
-    echo "Verwende den gemeinsamen Build im RAM-Gast: sudo ./scripts/tbs-test-vm.sh --setup --usb" >&2
+    echo "Prüfe den gemeinsamen Build im RAM-Gast ohne USB: sudo ./scripts/tbs-test-vm.sh --setup" >&2
     exit 1
 fi
 

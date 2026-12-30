@@ -13,6 +13,8 @@ ist.
 - [x] Eine physische TBS5580 hat im RAM-Gast beide Frontends registriert und den CI-Schacht initialisiert.
 - [x] Der VM-Starter startet den Daemon auf dem Satelliten-Frontend, leitet die Weboberfläche an den
   lokalen Browser weiter und speichert Einstellungen, Sender, Timer und Aufnahmen auf dem Host.
+- [ ] Einen gemeldeten Stillstand des Linux-Hosts beim Betrieb mit der echten TBS5580 eingrenzen.
+  Der reguläre Start mit physischer USB-Hardware ist bis dahin ausgesetzt.
 - Sendersuchlauf mit der TBS5580 auf Astra 19,2° Ost, Abgleich der gefundenen Sender mit einem bekannten
   Receiver.
 - Tuning-Parameter der Startliste gegen die NIT-Realität prüfen (FEC/Modulation/Rolloff), DiSEqC-Pfad mit
