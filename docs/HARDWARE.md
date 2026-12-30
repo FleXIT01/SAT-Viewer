@@ -140,6 +140,7 @@ Modul in das laufende System. Isolation gibt es nur mit einer VM, die einen eige
 ```bash
 sudo ./scripts/tbs-test-vm.sh --check          # Voraussetzungen prüfen
 sudo ./scripts/tbs-test-vm.sh --print          # nur den QEMU-Aufruf anzeigen
+sudo ./scripts/tbs-test-vm.sh                  # Module im Gast ohne USB-Gerät laden
 sudo ./scripts/tbs-test-vm.sh --usb            # VM mit der Box starten
 sudo ./scripts/tbs-test-vm.sh --usb --keep     # Overlay nach dem Lauf behalten
 ```
@@ -155,9 +156,9 @@ Was das Skript macht:
 - Es bootet den **laufenden Kernel aus `/boot`** mit `rd.break=pre-mount` und hängt den Kernel-Log an
   die serielle Konsole. Der Mitschnitt liegt in `/var/tmp/satviewer-vm/vm-*.log`.
 - Die VM sucht die Wurzel **nicht** über `root=UUID=…`: sie bleibt kontrolliert im initramfs stehen,
-  hängt das Overlay selbst ein (`/dev/vda`, `/dev/nvme0n1` bzw. `/dev/sda`, je nach `--bus=`) und lädt die
-  Module über `chroot` aus dem echten Wurzelverzeichnis. Damit hängt der Test nicht mehr daran, ob das
-  initramfs eine UUID auflösen kann; genau dort blieb er vorher mit „Job dev-disk-by… / no limit“ stehen.
+  hängt das Overlay selbst ein (`/dev/vda`, `/dev/nvme0n1` bzw. `/dev/sda`, je nach `--bus=`) und bindet
+  das vollständige Modulverzeichnis inklusive Abhängigkeitsindex sowie das Firmwareverzeichnis in das
+  Gast-initramfs ein. `modprobe` läuft dort direkt und nutzt diese Dateien.
 - Der Datenträger-Bus wird aus der Root-Platte des Hosts abgeleitet (`nvme*` → `nvme`, `sd*` → `sata`,
   sonst `virtio`), weil ein hostonly-initramfs nur die Treiber der eigenen Platte mitbringt.
 - In der VM wird die Leiter abgearbeitet: `si2183`, `si2157`, `av201x`, `dvb_usb_tbs5580`, danach
@@ -174,7 +175,8 @@ Das Skript wertet den Mitschnitt am Ende selbst aus: `Ergebnis der Ladeleiter` z
 | `kein Datentraeger sichtbar` | initramfs hat keinen Treiber für den gewählten Bus | `--bus=nvme`, `--bus=sata` oder `--bus=virtio` |
 | `hinweis  initramfs nennt keinen …-Treiber` | Vorabprüfung: das initramfs bringt den Busteiber nicht mit (hostonly) | `--bus=` passend zur Platte wählen |
 | `Datentraeger nicht einhaengbar` | falsche Partition oder fremdes Dateisystem | `--disk=/dev/nvme0n1p2` (bzw. `/dev/sda2`) |
-| `=== VM-Kernel ===` fehlt | Kernel kam nicht bis zur Konsole | `--boot-timeout=90`, Kernel/Initrd mit `--kernel=`/`--initrd=` prüfen |
+| `SATVIEWER-VM: start` fehlt | Das Gastskript hat an der VM-Konsole noch nicht begonnen | `--boot-timeout=90`, Kernel/Initrd mit `--kernel=`/`--initrd=` prüfen |
+| Modulindex für den gestarteten Kernel fehlt | Kernel und Modulverzeichnis auf der eingebundenen Partition passen nicht zusammen oder der Index fehlt | Im Protokoll Kernelversion und die mit `--disk=`, `--kernel=` und `--initrd=` gewählten Dateien prüfen |
 | Ladeleiter bleibt mitten in einem Schritt stehen | genau der gesuchte Hänger, der Host läuft weiter | Zeilen davor im Mitschnitt lesen (Call Trace) |
 
 Reicht das nicht, den Kernel-Aufruf vollständig selbst setzen:

@@ -322,86 +322,110 @@ run_drive="$(drive_args)"
 
 guest_script() {
     cat <<'GUEST'
-echo "=== VM-Kernel ==="
-cat /proc/version
-echo "=== Kernel-Aufruf ==="
-cat /proc/cmdline
+vm_report() {
+    printf '\nSATVIEWER-VM: %s\n' "$*"
+}
 
-release="$(uname -r)"
-target=""
+satviewer_test() {
+    vm_report start
+    echo "=== VM-Kernel ==="
+    cat /proc/version
+    echo "=== Kernel-Aufruf ==="
+    cat /proc/cmdline
 
-[ -r /proc/self/status ] || mount -t proc proc /proc 2>/dev/null
-[ -d /sys/class ] || mount -t sysfs sys /sys 2>/dev/null
-[ -c /dev/null ] || mount -t devtmpfs dev /dev 2>/dev/null
+    release="$(uname -r)"
+    target=""
 
-if [ ! -x /usr/bin/dpkg ]; then
-    echo "=== initramfs: Datentraeger einhaengen ==="
-    SUBOPT='@SUBOPT@'
-    mkdir -p /sysroot
-    trymount() {
-        umount /sysroot 2>/dev/null
-        mount -o "ro$1" "$2" /sysroot 2>/dev/null || return 1
-        [ -d /sysroot/bin ] && return 0
-        umount /sysroot 2>/dev/null
-        if [ -d /sysroot/@ ] || [ -z "$1" ]; then
-            mount -o "ro,subvol=@" "$2" /sysroot 2>/dev/null && [ -d /sysroot/bin ]
-        else
-            return 1
+    [ -r /proc/self/status ] || mount -t proc proc /proc 2>/dev/null
+    [ -d /sys/class ] || mount -t sysfs sys /sys 2>/dev/null
+    [ -c /dev/null ] || mount -t devtmpfs dev /dev 2>/dev/null
+
+    if [ ! -x /usr/bin/dpkg ]; then
+        echo "=== initramfs: Datentraeger einhaengen ==="
+        SUBOPT='@SUBOPT@'
+        mkdir -p /sysroot
+        trymount() {
+            umount /sysroot 2>/dev/null
+            mount -o "ro$1" "$2" /sysroot 2>/dev/null || return 1
+            [ -d /sysroot/bin ] && return 0
+            umount /sysroot 2>/dev/null
+            if [ -d /sysroot/@ ] || [ -z "$1" ]; then
+                mount -o "ro,subvol=@" "$2" /sysroot 2>/dev/null && [ -d /sysroot/bin ]
+            else
+                return 1
+            fi
+        }
+        rootdev=""
+        for dev in /dev/vda /dev/nvme0n1 /dev/sda; do
+            if trymount "$SUBOPT" "$dev"; then
+                echo "Datentraeger: $dev"
+                rootdev="$dev"
+                break
+            fi
+        done
+        if [ -z "$rootdev" ]; then
+            vm_report disk-mount-failed
+            cat /proc/cmdline
+            ls -l /dev/vd* 2>/dev/null
+            ls -l /dev/nvme* 2>/dev/null
+            ls -l /dev/sd* 2>/dev/null
+            if [ ! -e /dev/vda ] && [ ! -e /dev/nvme0n1 ] && [ ! -e /dev/sda ]; then
+                vm_report disk-missing
+            fi
+            ls -l /dev/disk/by-uuid/ 2>/dev/null || echo "kein /dev/disk/by-uuid"
+            blkid 2>/dev/null | head -20 || echo "blkid nicht verfuegbar"
+            return
         fi
-    }
-    rootdev=""
-    for dev in /dev/vda /dev/nvme0n1 /dev/sda; do
-        if trymount "$SUBOPT" "$dev"; then
-            echo "Datentraeger: $dev"
-            rootdev="$dev"
-            break
+        target="/sysroot"
+    fi
+
+    moddir="/lib/modules/$release"
+    if [ -n "$target" ]; then
+        # Keep kmod in the initramfs, but expose the guest's complete module tree
+        # with its prebuilt dependency indexes and the firmware to the guest kernel.
+        if [ ! -r "$target$moddir/modules.dep.bin" ] && [ ! -r "$target$moddir/modules.dep" ]; then
+            vm_report module-index-missing
+            return
+        fi
+        if ! mkdir -p "$moddir" || ! mount -o bind "$target$moddir" "$moddir"; then
+            vm_report module-mount-failed
+            return
+        fi
+        if [ -d "$target/lib/firmware" ]; then
+            if ! mkdir -p /lib/firmware || ! mount -o bind "$target/lib/firmware" /lib/firmware; then
+                vm_report firmware-mount-failed
+                return
+            fi
+        fi
+    fi
+
+    echo "=== Module in $moddir/extra ==="
+    ls -l "$moddir/extra" 2>/dev/null || echo "keine Zusatzmodule gefunden"
+
+    for module in si2183 si2157 av201x dvb_usb_tbs5580; do
+        vm_report loading "$module"
+        if modprobe "$module"; then
+            vm_report module "$module" ok
+        else
+            vm_report module "$module" fehler
         fi
     done
-    if [ -z "$rootdev" ]; then
-        echo "Datentraeger nicht einhaengbar - Diagnose folgt"
-        cat /proc/cmdline
-        ls -l /dev/vd* 2>/dev/null
-        ls -l /dev/nvme* 2>/dev/null
-        ls -l /dev/sd* 2>/dev/null
-        if [ ! -e /dev/vda ] && [ ! -e /dev/nvme0n1 ] && [ ! -e /dev/sda ]; then
-            echo "kein Datentraeger sichtbar"
-        fi
-        ls -l /dev/disk/by-uuid/ 2>/dev/null || echo "kein /dev/disk/by-uuid"
-        blkid 2>/dev/null | head -20 || echo "blkid nicht verfuegbar"
-        echo "=== Ende, VM wird beendet ==="
-        poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger
-        exit 0
+    sleep 3
+    echo "=== /dev/dvb ==="
+    if ls -l /dev/dvb/adapter0/ 2>/dev/null; then
+        vm_report adapter present
+    else
+        vm_report adapter missing
     fi
-    [ -d /sysroot/proc/self ] || mount --bind /proc /sysroot/proc 2>/dev/null
-    [ -d /sysroot/sys/class ] || mount --bind /sys /sysroot/sys 2>/dev/null
-    [ -c /sysroot/dev/null ] || mount --bind /dev /sysroot/dev 2>/dev/null
-    target="/sysroot"
-fi
+    echo "=== Kernel-Log ==="
+    if command -v tail >/dev/null 2>&1; then
+        dmesg | tail -60
+    else
+        dmesg
+    fi
+}
 
-moddir="$target/lib/modules/$release/extra"
-echo "=== Module in $moddir ==="
-ls -l "$moddir" 2>/dev/null || echo "keine Module gefunden"
-
-LADDER='for m in si2183 si2157 av201x dvb_usb_tbs5580; do printf "=== %s ===\n" "$m"; if modprobe "$m"; then echo "$m ok"; else echo "$m fehler"; fi; done
-sleep 3
-echo "=== /dev/dvb ==="
-ls -l /dev/dvb/adapter0/ 2>/dev/null || echo "kein /dev/dvb/adapter0"
-echo "=== Kernel-Log ==="
-dmesg 2>/dev/null | tail -60 || echo "dmesg nicht verfuegbar"'
-
-if [ -z "$target" ]; then
-    /bin/sh -c "$LADDER"
-elif command -v chroot >/dev/null 2>&1; then
-    echo "=== Module ueber chroot $target ==="
-    chroot "$target" /bin/sh -c "$LADDER"
-else
-    echo "=== kein chroot im initramfs, Modulverzeichnis wird uebernommen ==="
-    mkdir -p "/lib/modules/$release/extra" 2>/dev/null
-    cp "$moddir/"*.ko "/lib/modules/$release/extra/" 2>/dev/null
-    depmod -a "$release" 2>/dev/null
-    /bin/sh -c "$LADDER"
-fi
-
+satviewer_test
 echo "=== Ende, VM wird beendet ==="
 poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger
 GUEST
@@ -424,26 +448,42 @@ echo
 echo
 echo "Protokoll: $LOG"
 
-if ! grep -q "=== VM-Kernel ===" "$LOG"; then
-    echo "Die VM kam nicht bis zur Konsole – der Kernel startete nicht oder blieb davor stehen."
+vm_records() {
+    tr -d '\r' < "$LOG" | sed -n 's/^SATVIEWER-VM: //p'
+}
+
+records="$(vm_records)"
+if ! printf '%s\n' "$records" | grep -qx "start"; then
+    echo "Das Testskript wurde an der VM-Konsole nicht ausgeführt."
     echo "Nochmal mit mehr Geduld: sudo $0 --usb --boot-timeout=90"
-elif grep -q "kein Datentraeger sichtbar" "$LOG"; then
+elif printf '%s\n' "$records" | grep -qx "disk-missing"; then
     echo "Im initramfs fehlt der Treiber für den Datenträger."
     echo "Anderen Bus testen: sudo $0 --usb --bus=nvme   (oder --bus=sata, --bus=virtio)"
-elif grep -q "Datentraeger nicht einhaengbar" "$LOG"; then
+elif printf '%s\n' "$records" | grep -qx "disk-mount-failed"; then
     echo "Der Datenträger war sichtbar, ließ sich aber nicht einhängen."
     echo "Andere Partition angeben: sudo $0 --usb --disk=/dev/nvme0n1p2   (bzw. /dev/sda2)"
+elif printf '%s\n' "$records" | grep -qx "module-index-missing"; then
+    echo "Auf der eingebundenen Gastplatte fehlt der Modulindex für den gestarteten Kernel."
+elif printf '%s\n' "$records" | grep -qxE "module-mount-failed|firmware-mount-failed"; then
+    echo "Das Gast-initramfs konnte das Modul- oder Firmwareverzeichnis nicht einbinden."
 fi
 
 echo "Ergebnis der Ladeleiter:"
-grep -E "^(si2183|si2157|av201x|dvb_usb_tbs5580) (ok|fehler)$" "$LOG" || echo "  keine Ladeergebnisse im Mitschnitt"
+results="$(printf '%s\n' "$records" | sed -n 's/^module //p')"
+printf '%s\n' "${results:-  keine Ladeergebnisse im Mitschnitt}"
+if printf '%s\n' "$records" | grep -qx "adapter present"; then
+    echo "DVB-Gerät im Gast: /dev/dvb/adapter0"
+elif printf '%s\n' "$records" | grep -qx "adapter missing"; then
+    echo "Kein /dev/dvb/adapter0 im Gast."
+fi
 
-if grep -qiE "Call Trace|kernel panic|BUG:|Oops" "$LOG"; then
+kernel_error='(^|[^[:alnum:]_])(Call Trace:|kernel panic|BUG:|Oops:)'
+if grep -qiE "$kernel_error" "$LOG"; then
     echo
     echo "Im Mitschnitt steht ein Kernel-Fehler – genau das wollten wir sehen:"
-    grep -nE "Call Trace|kernel panic|BUG:|Oops" "$LOG" | head -5
+    grep -niE "$kernel_error" "$LOG" | head -5
     echo "Die Zeilen davor zeigen, welches Modul es erwischt hat:"
-    grep -nB4 -E "Call Trace|kernel panic|BUG:|Oops" "$LOG" | head -20
+    grep -niB4 -E "$kernel_error" "$LOG" | head -20
 else
     echo "Kein Kernel-Fehler im Mitschnitt."
 fi
