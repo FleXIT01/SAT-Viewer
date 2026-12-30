@@ -67,8 +67,9 @@ vor und nach dem Einstecken zu vergleichen. Denselben Bericht gibt die Weboberfl
 
 ### Treiber installieren
 
-Der kürzeste und robusteste Weg ist der Mini-Build: es wird **nur der Gerätetreiber** übersetzt, alles
-andere kommt aus dem laufenden Kernel.
+Für die TBS5580 auf aktuellen Ubuntu-Kerneln verwende den isolierten [VM-Test](#in-der-vm-testen).
+Der Mini-Build für den Host verweigert die Installation, wenn bereits ein DVB-USB-Kern vorhanden ist.
+TBS erweitert interne Strukturen, die der Gerätetreiber und der DVB-USB-Kern gemeinsam verwenden.
 
 ```bash
 sudo ./scripts/tbs-driver.sh            # übersetzen und installieren, nichts laden
@@ -85,8 +86,9 @@ Vor jedem Laden laufen Prüfungen, die ohne Laden auskommen:
 
 - `vermagic` jedes Moduls muss exakt zum laufenden Kernel passen (`modinfo -F vermagic`),
 - alle Abhängigkeiten aus `modinfo -F depends` müssen vorhanden sein,
-- wenn `bpftool` und BTF verfügbar sind: `struct dvb_usb_device_properties` muss im Kernel und im Modul
-  gleich groß sein – genau die Stelle, an der ein Treiber sonst in fremden Speicher schreibt.
+- wenn `bpftool` und BTF verfügbar sind, vergleicht das Skript die Größe von
+  `struct dvb_usb_device_properties`. Gleiche Größen garantieren keine kompatiblen verschachtelten
+  Strukturen. Der VM-Test prüft deshalb zusätzlich die gemeinsame Herkunft der Module.
 
 Schlägt eine Prüfung fehl, verweigert `--load` den Dienst.
 
@@ -144,11 +146,12 @@ Unter Ubuntu und Debian bereitet ein Befehl die VM-Tests vor und startet sie:
 sudo ./scripts/tbs-test-vm.sh --setup --usb
 ```
 
-Das Setup installiert fehlende Werkzeuge aus den konfigurierten APT-Paketquellen. Es nutzt
-vorhandene Module und Firmware. Fehlende TBS-Module baut es mit den passenden Kernel-Headern
-in einem temporären Verzeichnis. Fehlende TBS-Firmware lädt es in dieses Verzeichnis und prüft
-ihre SHA-256-Prüfsummen. Beides landet im RAM-Abbild für den Gast. Die Modul- und
-Firmwareverzeichnisse des Hosts werden dabei nur gelesen.
+Das Setup installiert fehlende Werkzeuge aus den konfigurierten APT-Paketquellen. Für den Gast
+baut es `dvb_usb` und `dvb_usb_tbs5580` aus demselben TBS-Quellstand. Beide bekommen dieselbe
+Build-Kennung. Ein alter TBS-Treiber zusammen mit dem Ubuntu-Modul `dvb_usb` wird abgewiesen.
+Der gemeinsame Build verwendet die passenden Kernel-Header in einem temporären Verzeichnis.
+Fehlende TBS-Firmware lädt das Setup ebenfalls dorthin und prüft ihre SHA-256-Prüfsummen.
+Die Modul- und Firmwareverzeichnisse des Hosts werden dabei nur gelesen.
 
 Mit `--setup` ohne `--usb` läuft nur der erste VM-Test. Für bereits eingerichtete Umgebungen ist
 `--check` eine reine Vorprüfung. Der Gast startet standardmäßig mit Softwareemulation.
@@ -156,7 +159,7 @@ Mit `--setup` ohne `--usb` läuft nur der erste VM-Test. Für bereits eingericht
 nachdem der Gast die Module für USB und DVB geladen hat.
 
 Der erste Lauf meldet Erfolg, sobald alle Module im Gast geladen sind. Der USB-Lauf verlangt
-zusätzlich `/dev/dvb/adapter0/frontend0`. Bei einem fehlgeschlagenen Ladeschritt, einem Kernel-Fehler
+das Satelliten-Frontend `/dev/dvb/adapter0/frontend1`. Bei einem fehlgeschlagenen Ladeschritt, einem Kernel-Fehler
 oder einem Zeitlimit endet das Skript mit einem Fehlerstatus. Nach 30 Sekunden ohne Fortschritt
 meldet es den letzten erreichten Schritt direkt im Terminal. Der serielle Mitschnitt bleibt unter
 dem ausgegebenen Pfad `/var/tmp/satviewer-vm.*/vm.log` erhalten.

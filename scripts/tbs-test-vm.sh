@@ -17,7 +17,8 @@
 # (enthält lib/modules/<release>). Nur --kvm aktiviert KVM.
 set -eu
 
-TBS_MODULES="si2183 si2157 av201x dvb_usb_tbs5580"
+TBS_MODULES="si2183 si2157 av201x dvb_usb dvb_usb_tbs5580"
+TBS_DVB_USB_ABI="tbs-2ce787de-paired-v1"
 TBS_FIRMWARE="dvb-usb-id5580.fw dvb-demod-si2183-b60-01.fw"
 MODE=run
 SETUP=0
@@ -105,6 +106,14 @@ install_packages() {
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "$@"
 }
 
+paired_dvb_modules() {
+    for module in dvb_usb dvb_usb_tbs5580; do
+        abi="$(modinfo -b "$MODULE_ROOT" -k "$RELEASE" -F satviewer_dvb_usb_abi "$module" 2>/dev/null)" ||
+            return 1
+        [ "$abi" = "$TBS_DVB_USB_ABI" ] || return 1
+    done
+}
+
 setup_and_test() {
     [ "$MODE" = run ] || fail "--setup startet VM-Tests und lässt sich nicht mit --check oder --print kombinieren."
     echo "SAT-Viewer: Voraussetzungen einrichten und TBS5580 im RAM-Gast testen."
@@ -146,34 +155,46 @@ setup_and_test() {
         depmod -b "$MODULE_ROOT" "$RELEASE"
     fi
 
+    build_needed=0
+    if ! paired_dvb_modules; then
+        build_needed=1
+    fi
     for module in $TBS_MODULES; do
         if ! modinfo -b "$MODULE_ROOT" -k "$RELEASE" "$module" >/dev/null 2>&1; then
-            set --
-            if ! command -v cc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
-                set -- "$@" build-essential
-            fi
-            for tool in patch git pahole; do
-                command -v "$tool" >/dev/null 2>&1 || set -- "$@" "$tool"
-            done
-            if [ ! -r "$MODULES_DIR/build/Makefile" ]; then
-                set -- "$@" "linux-headers-$RELEASE"
-            fi
-            install_packages "$@"
-            echo "Baue fehlende Treibermodule für $RELEASE im temporären Verzeichnis."
-            driver="$(dirname "$0")/tbs-driver.sh"
-            sh "$driver" --build-only="$setup_dir/build" --module-root="$MODULE_ROOT" \
-                --release="$RELEASE" --kernel-build="$MODULES_DIR/build"
-            if [ "$MODULE_ROOT" != "$setup_dir/modules" ]; then
-                mkdir -p "$setup_dir/modules/lib/modules"
-                cp -a --reflink=auto -- "$MODULES_DIR" "$setup_dir/modules/lib/modules/"
-                MODULE_ROOT="$setup_dir/modules"
-            fi
-            mkdir -p "$MODULE_ROOT/lib/modules/$RELEASE/extra"
-            cp -- "$setup_dir/build/modules/"*.ko "$MODULE_ROOT/lib/modules/$RELEASE/extra/"
-            depmod -b "$MODULE_ROOT" "$RELEASE"
+            build_needed=1
             break
         fi
     done
+    if [ "$build_needed" = 1 ]; then
+        if [ "$(modinfo -b "$MODULE_ROOT" -k "$RELEASE" -F filename dvb_usb 2>/dev/null || true)" = "(builtin)" ]; then
+            fail "Der Gastkernel enthält DVB-USB fest eingebaut. Der VM-Test braucht einen modularen DVB-USB-Kern."
+        fi
+        set --
+        if ! command -v cc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+            set -- "$@" build-essential
+        fi
+        for tool in patch git pahole; do
+            command -v "$tool" >/dev/null 2>&1 || set -- "$@" "$tool"
+        done
+        if [ ! -r "$MODULES_DIR/build/Makefile" ]; then
+            set -- "$@" "linux-headers-$RELEASE"
+        fi
+        install_packages "$@"
+        echo "Baue den TBS5580-Treiber und seinen DVB-USB-Kern gemeinsam für $RELEASE."
+        driver="$(dirname "$0")/tbs-driver.sh"
+        sh "$driver" --build-only="$setup_dir/build" --module-root="$MODULE_ROOT" \
+            --release="$RELEASE" --kernel-build="$MODULES_DIR/build"
+        if [ "$MODULE_ROOT" != "$setup_dir/modules" ]; then
+            mkdir -p "$setup_dir/modules/lib/modules"
+            cp -a --reflink=auto -- "$MODULES_DIR" "$setup_dir/modules/lib/modules/"
+            MODULE_ROOT="$setup_dir/modules"
+        fi
+        module_updates="$MODULE_ROOT/lib/modules/$RELEASE/updates/satviewer-tbs"
+        mkdir -p "$module_updates"
+        cp -- "$setup_dir/build/modules/"*.ko "$module_updates/"
+        depmod -C /dev/null -b "$MODULE_ROOT" "$RELEASE"
+        paired_dvb_modules || fail "Der private Modulindex wählt das zusammengehörige TBS-Modulpaar nicht aus."
+    fi
 
     if [ "$USB" = 1 ]; then
         # LibreELEC's published DVB firmware, pinned by revision and SHA-256.
@@ -240,6 +261,8 @@ done
 [ -r "$KERNEL" ] || fail "Kernel nicht lesbar: $KERNEL. Bei Bedarf sudo verwenden."
 [ -r "$MODULES_DIR/modules.dep.bin" ] ||
     fail "Modulindex fehlt: $MODULES_DIR/modules.dep.bin. Kernel und Modulbaum prüfen."
+paired_dvb_modules ||
+    fail "Der TBS-Treiber und der DVB-USB-Kern stammen nicht aus demselben geprüften Build. Starte den VM-Test mit --setup."
 
 accel=tcg
 cpu=max
@@ -275,7 +298,7 @@ fi
 # Build the argument list without a shell split of paths or the kernel command line.
 set -- qemu-system-x86_64 -no-user-config -nodefaults -accel "$accel" -cpu "$cpu" -smp 2 -m 1024 \
     -kernel "$KERNEL" -display none -serial stdio -monitor none -no-reboot -nic none \
-    -append "${CMDLINE:+$CMDLINE }console=ttyS0,115200 rdinit=/init panic=1"
+    -append "${CMDLINE:+$CMDLINE }console=ttyS0,115200 rdinit=/init oops=panic panic=1"
 if [ "$USB" = 1 ]; then
     set -- "$@" -device qemu-xhci,id=sat-usb
 fi
@@ -399,11 +422,12 @@ test_modules() {
     if [ "$usb" = 1 ]; then
         report usb-ready
         attempts=0
-        while [ "$attempts" -lt 15 ] && [ ! -c /dev/dvb/adapter0/frontend0 ]; do
+        # The TBS driver registers terrestrial reception first and satellite second.
+        while [ "$attempts" -lt 15 ] && [ ! -c /dev/dvb/adapter0/frontend1 ]; do
             sleep 1
             attempts=$((attempts + 1))
         done
-        if [ ! -c /dev/dvb/adapter0/frontend0 ]; then
+        if [ ! -c /dev/dvb/adapter0/frontend1 ]; then
             report adapter-missing
             return 1
         fi
@@ -453,13 +477,13 @@ case "$vm_status" in
     *) fail "QEMU endete mit Status $vm_status. Details stehen im Mitschnitt." ;;
 esac
 if printf '%s\n' "$records" | grep -qx "adapter-missing"; then
-    fail "Module geladen, aber im Gast ist kein DVB-Frontend erschienen."
+    fail "Module geladen, aber im Gast ist kein DVB-S/S2-Frontend erschienen."
 fi
 if ! printf '%s\n' "$records" | grep -qx "passed"; then
     fail "Der Gast hat die Prüfung nicht erfolgreich beendet. Details stehen im Mitschnitt."
 fi
 if [ "$USB" = 1 ]; then
-    echo "DVB-Gerät im Gast: /dev/dvb/adapter0/frontend0"
+    echo "DVB-S/S2-Frontend im Gast: /dev/dvb/adapter0/frontend1"
 else
     echo "Alle Module im Gast geladen. USB-Durchreichung war deaktiviert."
 fi

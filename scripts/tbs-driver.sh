@@ -340,6 +340,12 @@ if ! have_module dvb_core; then
     exit 1
 fi
 
+if [ -z "$BUILD_ONLY" ] && have_module dvb_usb; then
+    echo "Der TBS5580-Treiber und der vorhandene DVB-USB-Kern können inkompatibel sein." >&2
+    echo "Verwende den gemeinsamen Build im RAM-Gast: sudo ./scripts/tbs-test-vm.sh --setup --usb" >&2
+    exit 1
+fi
+
 [ -n "$BUILD_ONLY" ] || ensure_firmware
 ensure_sources
 
@@ -368,7 +374,7 @@ MODULES="dvb-usb-tbs5580"
 } > Makefile
 cp "$USB/tbs5580.c" "$USB/tbs5580.h" .
 
-if have_module si2183; then
+if [ -z "$BUILD_ONLY" ] && have_module si2183; then
     echo "si2183: kommt aus dem Kernel"
 else
     echo "si2183: wird mitgebaut (mit Anpassung fuer den Kernel-Baum)"
@@ -502,7 +508,7 @@ SATVIEWER_PATCH
     MODULES="$MODULES si2183"
 fi
 
-if have_module av201x; then
+if [ -z "$BUILD_ONLY" ] && have_module av201x; then
     echo "av201x: kommt aus dem Kernel"
 else
     echo "av201x: wird mitgebaut (mit Anpassung fuer den Kernel-Baum)"
@@ -547,19 +553,22 @@ else
     MODULES="$MODULES si2157"
 fi
 
-if have_module dvb_usb; then
-    echo "dvb_usb: kommt aus dem Kernel"
-else
-    echo "dvb_usb: wird mitgebaut"
-    for source in dvb-usb-init.c dvb-usb-urb.c dvb-usb-i2c.c dvb-usb-dvb.c \
-                  dvb-usb-firmware.c dvb-usb-remote.c dvb-usb.h dvb-usb-ids.h; do
-        cp "$USB/$source" .
+echo "dvb_usb: wird aus denselben TBS-Quellen wie der Gerätetreiber gebaut"
+for source in dvb-usb-init.c dvb-usb-urb.c dvb-usb-i2c.c dvb-usb-dvb.c \
+              dvb-usb-firmware.c dvb-usb-remote.c usb-urb.c dvb-usb-common.h dvb-usb.h; do
+    cp "$USB/$source" .
+done
+{
+    echo "obj-m += dvb-usb.o"
+    echo "dvb-usb-y := dvb-usb-init.o dvb-usb-urb.o dvb-usb-i2c.o dvb-usb-dvb.o dvb-usb-firmware.o dvb-usb-remote.o usb-urb.o"
+} >> Makefile
+MODULES="$MODULES dvb-usb"
+
+if [ -n "$BUILD_ONLY" ]; then
+    # Validate that the initramfs contains the two modules built against one private DVB-USB ABI.
+    for source in tbs5580.c dvb-usb-init.c; do
+        printf '\nMODULE_INFO(satviewer_dvb_usb_abi, "tbs-2ce787de-paired-v1");\n' >> "$source"
     done
-    {
-        echo "obj-m += dvb_usb.o"
-        echo "dvb_usb-y := dvb-usb-init.o dvb-usb-urb.o dvb-usb-i2c.o dvb-usb-dvb.o dvb-usb-firmware.o dvb-usb-remote.o"
-    } >> Makefile
-    MODULES="$MODULES dvb_usb"
 fi
 
 echo "ccflags-y := -I$KO -I$USB -I$FRONT -I$TUNER -include linux/version.h" >> Makefile
