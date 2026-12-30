@@ -936,6 +936,9 @@ mod driver_tests {
         assert!(script.contains("--tbs-installer"));
         assert!(script.contains("--load"));
         assert!(script.contains("--remove"));
+        assert!(script.contains("blacklist dvb_usb_tbs5580"));
+        assert!(script.contains("vermagic"));
+        assert!(script.contains("dvb_usb_device_properties"));
     }
 
     #[test]

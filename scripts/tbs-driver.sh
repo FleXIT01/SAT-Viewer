@@ -20,6 +20,8 @@ USB_ID="734c:5580"
 WORK="/usr/src/tbsdriver"
 MODE="tiny"
 LOAD=0
+MODULES=""
+KO=""
 
 for argument in "$@"; do
     case "$argument" in
@@ -103,9 +105,97 @@ require_headers() {
     fi
 }
 
+blacklist_write() {
+    mkdir -p /etc/modprobe.d
+    cat > /etc/modprobe.d/satviewer-tbs.conf <<'SATVIEWER_BLACKLIST'
+# SAT-Viewer: TBS5580-Treiber nicht automatisch laden.
+# Ein automatisch geladenes Modul kann den Kernel aufhaengen; laden nur von Hand.
+blacklist dvb_usb_tbs5580
+SATVIEWER_BLACKLIST
+}
+
+blacklist_remove() {
+    rm -f /etc/modprobe.d/satviewer-tbs.conf
+}
+
+verify_module() {
+    module_file="$1"
+    name="$(basename "$module_file" .ko)"
+    if [ ! -f "$module_file" ]; then
+        echo "  $name: nicht vorhanden"
+        return 1
+    fi
+    magic="$(modinfo -F vermagic "$module_file" 2>/dev/null | awk '{print $1}')"
+    if [ "$magic" != "$KREL" ]; then
+        echo "  $name: vermagic '$magic' passt nicht zu Kernel '$KREL'"
+        return 1
+    fi
+    depends="$(modinfo -F depends "$module_file" 2>/dev/null || true)"
+    missing=""
+    old_ifs="$IFS"
+    IFS=','
+    for dependency in $depends; do
+        if [ -n "$dependency" ] && ! modinfo -F filename "$dependency" >/dev/null 2>&1; then
+            missing="$missing $dependency"
+        fi
+    done
+    IFS="$old_ifs"
+    if [ -n "$missing" ]; then
+        echo "  $name: Abhaengigkeit fehlt:$missing"
+        return 1
+    fi
+    echo "  $name: vermagic ok, Abhaengigkeiten ok"
+    return 0
+}
+
+verify_abi() {
+    if [ -z "$KO" ] || [ ! -r /sys/kernel/btf/dvb_usb ] || ! command -v bpftool >/dev/null 2>&1; then
+        echo "  ABI-Vergleich: uebersprungen (bpftool oder BTF fehlt)"
+        return 0
+    fi
+    wanted="dvb_usb_device_properties"
+    size_of() {
+        bpftool btf dump file "$1" format raw 2>/dev/null |
+            awk -v n="$wanted" '$0 ~ ("STRUCT \x27" n "\x27") {
+                for (i = 1; i <= NF; i++) if ($i ~ /^size=/) { sub(/size=/, "", $i); print $i; exit }
+            }'
+    }
+    kernel_size="$(size_of /sys/kernel/btf/dvb_usb)"
+    module_size="$(size_of "$KO/dvb-usb-tbs5580.ko")"
+    if [ -z "$kernel_size" ] || [ -z "$module_size" ]; then
+        echo "  ABI-Vergleich: uebersprungen (keine BTF-Daten, pahole fehlt?)"
+        return 0
+    fi
+    if [ "$kernel_size" != "$module_size" ]; then
+        echo "  ABI-Vergleich: struct $wanted ist im Kernel $kernel_size Byte, im Modul $module_size Byte" >&2
+        return 1
+    fi
+    echo "  ABI-Vergleich: struct $wanted beidseitig $kernel_size Byte"
+    return 0
+}
+
+verify_all() {
+    problems=0
+    echo
+    echo "== Pruefung vor dem Laden =="
+    for module in $MODULES; do
+        verify_module "/lib/modules/$KREL/extra/$module.ko" || problems=$((problems + 1))
+    done
+    verify_abi || problems=$((problems + 1))
+    return $problems
+}
+
 finish() {
     depmod -a
+    blacklist_write
     echo "Module installiert: /lib/modules/$KREL/extra"
+    echo "Automatisches Laden ist gesperrt (/etc/modprobe.d/satviewer-tbs.conf)"
+    verify_all || {
+        echo >&2
+        echo "Pruefung fehlgeschlagen - es wird nichts geladen." >&2
+        echo "Module wieder entfernen: sudo $0 --remove" >&2
+        return 1
+    }
     if [ "$LOAD" != 1 ]; then
         echo
         echo "Es wurde nichts geladen. Laden erst mit --load, und besser in einer Textkonsole,"
@@ -147,8 +237,9 @@ remove_modules() {
     for module in dvb-usb-tbs5580 si2183 si2157 av201x; do
         rm -f "/lib/modules/$KREL/extra/$module.ko"
     done
+    blacklist_remove
     depmod -a
-    echo "Eigene Module entfernt."
+    echo "Eigene Module entfernt, Autoload-Sperre aufgehoben."
 }
 
 if [ "$MODE" = "remove" ]; then
