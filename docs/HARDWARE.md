@@ -152,21 +152,34 @@ Was das Skript macht:
 - Es legt ein QCOW2-**Overlay** über die eigene Root-Partition (`--disk=/dev/…` überschreibt die
   Erkennung). Schreibzugriffe der VM landen nur im Overlay; die echte Partition wird nicht verändert, das
   Overlay wird am Ende gelöscht.
-- Es bootet den **laufenden Kernel aus `/boot`** der Reihe nach mit `init=/bin/sh` und hängt den
-  Kernel-Log an die serielle Konsole. Der Mitschnitt liegt in `/var/tmp/satviewer-vm/vm-*.log`.
+- Es bootet den **laufenden Kernel aus `/boot`** mit `rd.break=pre-mount` und hängt den Kernel-Log an
+  die serielle Konsole. Der Mitschnitt liegt in `/var/tmp/satviewer-vm/vm-*.log`.
+- Die VM sucht die Wurzel **nicht** über `root=UUID=…`: sie bleibt kontrolliert im initramfs stehen,
+  hängt das Overlay selbst ein (`/dev/vda`, `/dev/nvme0n1` bzw. `/dev/sda`, je nach `--bus=`) und lädt die
+  Module über `chroot` aus dem echten Wurzelverzeichnis. Damit hängt der Test nicht mehr daran, ob das
+  initramfs eine UUID auflösen kann; genau dort blieb er vorher mit „Job dev-disk-by… / no limit“ stehen.
+- Der Datenträger-Bus wird aus der Root-Platte des Hosts abgeleitet (`nvme*` → `nvme`, `sd*` → `sata`,
+  sonst `virtio`), weil ein hostonly-initramfs nur die Treiber der eigenen Platte mitbringt.
 - In der VM wird die Leiter abgearbeitet: `si2183`, `si2157`, `av201x`, `dvb_usb_tbs5580`, danach
   `/dev/dvb` und `dmesg`. Hängt die VM, betrifft das nur die VM – der Host läuft weiter, und der
   Kernel-Oops steht im Mitschnitt.
 - Mit `--usb` wird die Box per USB-Passthrough durchgereicht (`usb-host,vendorid=0x734c,productid=0x5580`).
   Ohne `--usb` lässt sich immerhin prüfen, ob die Module laden, ohne dass ein Gerät angesprochen wird.
 
-Bleibt die VM im initramfs stehen („Job dev-disk-by… start running … / no limit"), wartet es auf das
-Wurzelgerät: das Skript übergibt deshalb `root=UUID=<UUID der Root-Partition>` und schaltet in der VM
-LVM/LUKS/MD ab, weil das Overlay die Dateisysteme direkt zeigt. Reicht das nicht, den Kernel-Aufruf selbst
-setzen:
+Das Skript wertet den Mitschnitt am Ende selbst aus: `Ergebnis der Ladeleiter` zeigt für jedes Modul
+`ok` oder `fehler`, und bei einem Abbruch nennt es die nächste Option.
+
+| Meldung im Mitschnitt | Ursache | Abhilfe |
+| --- | --- | --- |
+| `kein Datentraeger sichtbar` | initramfs hat keinen Treiber für den gewählten Bus | `--bus=nvme`, `--bus=sata` oder `--bus=virtio` |
+| `Datentraeger nicht einhaengbar` | falsche Partition oder fremdes Dateisystem | `--disk=/dev/nvme0n1p2` (bzw. `/dev/sda2`) |
+| `=== VM-Kernel ===` fehlt | Kernel kam nicht bis zur Konsole | `--boot-timeout=90`, Kernel/Initrd mit `--kernel=`/`--initrd=` prüfen |
+| Ladeleiter bleibt mitten in einem Schritt stehen | genau der gesuchte Hänger, der Host läuft weiter | Zeilen davor im Mitschnitt lesen (Call Trace) |
+
+Reicht das nicht, den Kernel-Aufruf vollständig selbst setzen:
 
 ```bash
-sudo ./scripts/tbs-test-vm.sh --usb --cmdline="root=UUID=$(findmnt -no UUID /) ro console=ttyS0,115200 init=/bin/sh rd.timeout=10"
+sudo ./scripts/tbs-test-vm.sh --usb --cmdline="root=/dev/vda ro console=ttyS0,115200 rd.break=pre-mount rd.shell=1"
 ```
 
 Grenzen: die VM prüft den Treiber, nicht die Weboberfläche; für DVB-Empfang muss die Box durchgereicht

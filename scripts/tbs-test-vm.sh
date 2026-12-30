@@ -10,22 +10,28 @@
 # mit einem QCOW2-Overlay ueber die Root-Partition. Schreibzugriffe bleiben im
 # Overlay, das nach dem Lauf geloescht wird.
 #
+# Die VM bleibt absichtlich im initramfs stehen (rd.break=pre-mount) und haengt
+# das Overlay selbst als /dev/vda ein. Damit ist der Test unabhaengig davon, ob
+# das initramfs die Wurzel per UUID findet - genau daran blieb er vorher stehen.
+#
 # Aufruf:
 #   sudo ./scripts/tbs-test-vm.sh --check     # Voraussetzungen pruefen
 #   sudo ./scripts/tbs-test-vm.sh --print     # nur den QEMU-Aufruf zeigen
 #   sudo ./scripts/tbs-test-vm.sh --usb       # VM starten, Box durchreichen
 #   sudo ./scripts/tbs-test-vm.sh --usb --keep   # Overlay behalten
-#   sudo ./scripts/tbs-test-vm.sh --usb --cmdline="root=UUID=… rd.timeout=10"
+#   sudo ./scripts/tbs-test-vm.sh --usb --cmdline="root=/dev/vda rd.timeout=10"
+#   sudo ./scripts/tbs-test-vm.sh --usb --bus=nvme     # anderer Datentraeger-Bus
 set -eu
 
 WORK="/var/tmp/satviewer-vm"
 MODE="run"
 USB=0
 KEEP=0
+BUS=""
 DISK=""
 KERNEL=""
 INITRD=""
-BOOT_TIMEOUT=60
+BOOT_TIMEOUT=30
 CMDLINE=""
 RUN_TIMEOUT=180
 LOG=""
@@ -52,6 +58,13 @@ for argument in "$@"; do
         --check) MODE="check" ;;
         --print) MODE="print" ;;
         --usb) USB=1 ;;
+        --bus=*)
+            BUS="${argument#*=}"
+            case "$BUS" in
+                virtio|nvme|sata) : ;;
+                *) fail "Unbekannter Bus '$BUS' (virtio, nvme oder sata)" ;;
+            esac
+            ;;
         --keep) KEEP=1 ;;
         --timeout=*) RUN_TIMEOUT="${argument#*=}" ;;
         --boot-timeout=*) BOOT_TIMEOUT="${argument#*=}" ;;
@@ -115,6 +128,16 @@ check_disk() {
             problems=$((problems + 1))
             ;;
     esac
+    if [ -n "$DISK" ] && [ -z "$BUS" ]; then
+        case "$DISK" in
+            /dev/nvme*) BUS="nvme" ;;
+            /dev/sd*) BUS="sata" ;;
+            *) BUS="virtio" ;;
+        esac
+    fi
+    if [ -n "$BUS" ]; then
+        ok "Datenträger-Bus $BUS (wie die Platte des Hosts)"
+    fi
     fstype="$(findmnt -no FSTYPE / || true)"
     case "$fstype" in
         ext4|ext3|xfs|btrfs) ok "Dateisystem $fstype" ;;
@@ -182,22 +205,53 @@ check_modules
 check_usb
 echo
 if [ "$problems" -gt 0 ]; then
-    echo "$problems Voraussetzung(en) fehlen."
-    exit 1
+    if [ "$MODE" = "print" ]; then
+        echo "$problems Voraussetzung(en) fehlen – der Aufruf wird trotzdem gezeigt."
+    else
+        echo "$problems Voraussetzung(en) fehlen."
+        exit 1
+    fi
+else
+    echo "Alle Voraussetzungen erfüllt."
 fi
-echo "Alle Voraussetzungen erfüllt."
 
 if [ "$MODE" = "check" ]; then
     exit 0
 fi
 
-root_uuid="$(findmnt -no UUID / 2>/dev/null || true)"
+subvol_option() {
+    printf '%s\n' "$1" | tr ',' '\n' | grep -m1 -E '^subvol(ume)?=' || true
+}
+
+root_fstype="$(findmnt -no FSTYPE / 2>/dev/null || true)"
+root_options="$(findmnt -no OPTIONS / 2>/dev/null || true)"
+subvol="$(subvol_option "$root_options")"
+subvol_opt=""
+if [ -n "$subvol" ]; then
+    subvol_opt=",$subvol"
+fi
+
+case "$BUS" in
+    nvme) guest_disk="/dev/nvme0n1" ;;
+    sata) guest_disk="/dev/sda" ;;
+    *) guest_disk="/dev/vda" ;;
+esac
+
+break_args="rd.break=pre-mount rd.shell=1"
 if [ -n "$CMDLINE" ]; then
     append="$CMDLINE"
-elif [ -n "$root_uuid" ]; then
-    append="root=UUID=$root_uuid ro console=ttyS0,115200 init=/bin/sh panic=10 rd.timeout=20 rd.retry=20 rd.lvm=0 rd.luks=0 rd.md=0 rootwait"
 else
-    append="root=/dev/vda ro console=ttyS0,115200 init=/bin/sh panic=10 rd.timeout=20 rd.retry=20 rd.lvm=0 rd.luks=0 rd.md=0 rootwait"
+    append="root=$guest_disk ro console=ttyS0,115200 $break_args init=/bin/sh panic=10"
+    if [ "$BUS" = "virtio" ]; then
+        append="$append rd.driver.pre=virtio_pci,virtio_blk,virtio_ring"
+    fi
+    case "$root_fstype" in
+        ext4|ext3|ext2|xfs|btrfs|f2fs) append="$append rootfstype=$root_fstype" ;;
+    esac
+    if [ -n "$subvol" ]; then
+        append="$append rootflags=$subvol"
+    fi
+    append="$append rd.timeout=10 rd.retry=10 rd.lvm=0 rd.luks=0 rd.md=0 rootwait"
 fi
 
 usb_args=""
@@ -209,18 +263,29 @@ mkdir -p "$WORK"
 OVERLAY="$WORK/overlay-$(date +%s).qcow2"
 LOG="$WORK/vm-$(date +%s).log"
 
+drive_args() {
+    case "$BUS" in
+        nvme) printf '%s' "-drive file=$OVERLAY,if=none,id=satdisk,format=qcow2 -device nvme,drive=satdisk,serial=satviewer" ;;
+        sata) printf '%s' "-drive file=$OVERLAY,if=none,id=satdisk,format=qcow2 -device ahci,id=ahci -device ide-hd,drive=satdisk,bus=ahci.0" ;;
+        *) printf '%s' "-drive file=$OVERLAY,if=virtio,format=qcow2" ;;
+    esac
+}
+
 if [ "$MODE" = "print" ]; then
     cat <<PRINT
-Overlay:  qemu-img create -f qcow2 -b $DISK -F raw $OVERLAY
-Protokoll: $LOG
-Kernel:   $KERNEL
-Initrd:   $INITRD
-Konsole:  serial stdio, init=/bin/sh, danach modprobe in der VM
+Overlay:      qemu-img create -f qcow2 -b $DISK -F raw $OVERLAY
+Protokoll:    $LOG
+Kernel:       $KERNEL
+Initrd:       $INITRD
+Datentraeger: $BUS (wie die Platte des Hosts)
+Wurzel:       $guest_disk im Gast, einghaengt als Dateisystem von $DISK
+Konsole:      serial stdio mit rd.break=pre-mount; dort wird $guest_disk einghaengt
+              und die Leiter si2183, si2157, av201x, dvb_usb_tbs5580 geladen
 
 qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \\
   -kernel $KERNEL -initrd $INITRD \\
   -append "$append" \\
-  -drive file=$OVERLAY,if=virtio,format=qcow2 \\
+  $(drive_args) \\
   -display none -serial stdio -monitor none -no-reboot $usb_args
 PRINT
     exit 0
@@ -229,29 +294,84 @@ fi
 echo
 echo "Overlay über $DISK wird angelegt (Host bleibt unverändert)"
 qemu-img create -f qcow2 -b "$DISK" -F raw "$OVERLAY" >/dev/null
+run_drive="$(drive_args)"
 
 guest_script() {
     cat <<'GUEST'
-mount -t proc proc /proc 2>/dev/null
-mount -t sysfs sys /sys 2>/dev/null
-mount -t devtmpfs dev /dev 2>/dev/null
 echo "=== VM-Kernel ==="
 cat /proc/version
-echo "=== Module in extra ==="
-ls -l /lib/modules/$(uname -r)/extra/ 2>/dev/null || echo "keine"
-echo "=== Schritt 1: si2183 ==="
-modprobe si2183 && echo "si2183 ok" || echo "si2183 fehler"
-echo "=== Schritt 2: si2157 ==="
-modprobe si2157 && echo "si2157 ok" || echo "si2157 fehler"
-echo "=== Schritt 3: av201x ==="
-modprobe av201x && echo "av201x ok" || echo "av201x fehler"
-echo "=== Schritt 4: dvb_usb_tbs5580 ==="
-modprobe dvb_usb_tbs5580 && echo "tbs5580 ok" || echo "tbs5580 fehler"
+echo "=== Kernel-Aufruf ==="
+cat /proc/cmdline
+
+release="$(uname -r)"
+target=""
+
+if [ ! -x /usr/bin/dpkg ]; then
+    echo "=== initramfs: Datentraeger einhaengen ==="
+    mount -t proc proc /proc 2>/dev/null
+    mount -t sysfs sys /sys 2>/dev/null
+    mount -t devtmpfs dev /dev 2>/dev/null
+    SUBOPT='@SUBOPT@'
+    mkdir -p /sysroot
+    trymount() {
+        umount /sysroot 2>/dev/null
+        mount -o "ro$1" "$2" /sysroot 2>/dev/null || return 1
+        [ -d /sysroot/bin ] && return 0
+        umount /sysroot 2>/dev/null
+        if [ -d /sysroot/@ ] || [ -z "$1" ]; then
+            mount -o "ro,subvol=@" "$2" /sysroot 2>/dev/null && [ -d /sysroot/bin ]
+        else
+            return 1
+        fi
+    }
+    rootdev=""
+    for dev in /dev/vda /dev/nvme0n1 /dev/sda; do
+        if trymount "$SUBOPT" "$dev"; then
+            echo "Datentraeger: $dev"
+            rootdev="$dev"
+            break
+        fi
+    done
+    if [ -z "$rootdev" ]; then
+        echo "Datentraeger nicht einhaengbar - Diagnose folgt"
+        cat /proc/cmdline
+        ls -l /dev/vd* /dev/nvme* /dev/sd* 2>/dev/null || echo "kein Datentraeger sichtbar"
+        ls -l /dev/disk/by-uuid/ 2>/dev/null || echo "kein /dev/disk/by-uuid"
+        blkid 2>/dev/null | head -20 || echo "blkid nicht verfuegbar"
+        echo "=== Ende, VM wird beendet ==="
+        poweroff -f
+        exit 0
+    fi
+    mount -t proc proc /sysroot/proc 2>/dev/null
+    mount -t sysfs sys /sysroot/sys 2>/dev/null
+    mount --bind /dev /sysroot/dev 2>/dev/null
+    target="/sysroot"
+fi
+
+moddir="$target/lib/modules/$release/extra"
+echo "=== Module in $moddir ==="
+ls -l "$moddir" 2>/dev/null || echo "keine Module gefunden"
+
+LADDER='for m in si2183 si2157 av201x dvb_usb_tbs5580; do printf "=== %s ===\n" "$m"; if modprobe "$m"; then echo "$m ok"; else echo "$m fehler"; fi; done
 sleep 3
 echo "=== /dev/dvb ==="
 ls -l /dev/dvb/adapter0/ 2>/dev/null || echo "kein /dev/dvb/adapter0"
 echo "=== Kernel-Log ==="
-dmesg | tail -60
+dmesg 2>/dev/null | tail -60 || echo "dmesg nicht verfuegbar"'
+
+if [ -z "$target" ]; then
+    /bin/sh -c "$LADDER"
+elif command -v chroot >/dev/null 2>&1; then
+    echo "=== Module ueber chroot $target ==="
+    chroot "$target" /bin/sh -c "$LADDER"
+else
+    echo "=== kein chroot im initramfs, Modulverzeichnis wird uebernommen ==="
+    mkdir -p "/lib/modules/$release/extra" 2>/dev/null
+    cp "$moddir/"*.ko "/lib/modules/$release/extra/" 2>/dev/null
+    depmod -a "$release" 2>/dev/null
+    /bin/sh -c "$LADDER"
+fi
+
 echo "=== Ende, VM wird beendet ==="
 poweroff -f
 GUEST
@@ -261,30 +381,32 @@ echo "VM startet (max ${RUN_TIMEOUT}s), Protokoll: $LOG"
 echo
 {
     sleep "$BOOT_TIMEOUT"
-    guest_script
+    printf '\n'
+    guest_script | sed "s|@SUBOPT@|$subvol_opt|g"
 } | timeout "$RUN_TIMEOUT" qemu-system-x86_64 \
         -enable-kvm -cpu host -smp 2 -m 2048 \
         -kernel "$KERNEL" -initrd "$INITRD" \
         -append "$append" \
-        -drive "file=$OVERLAY,if=virtio,format=qcow2" \
+        $run_drive \
         -display none -serial stdio -monitor none -no-reboot $usb_args \
         2>&1 | tee "$LOG" || true
 
 echo
 echo "Protokoll: $LOG"
-if grep -q "Job dev-disk-by" "$LOG" && ! grep -q "=== VM-Kernel ===" "$LOG"; then
-    echo "Das initramfs hat auf das Wurzelgeraet gewartet und die VM kam nicht bis zur Konsole."
-    echo "Der Kernel laeuft, es fehlt nur der richtige root=-Parameter. Nochmal mit:"
-    echo "  sudo $0 --usb --cmdline=\"root=UUID=$(findmnt -no UUID / 2>/dev/null || echo …) ro console=ttyS0,115200 init=/bin/sh rd.timeout=10\""
-    echo "oder ohne initramfs-Geduld: --boot-timeout=120"
+
+if ! grep -q "=== VM-Kernel ===" "$LOG"; then
+    echo "Die VM kam nicht bis zur Konsole – der Kernel startete nicht oder blieb davor stehen."
+    echo "Nochmal mit mehr Geduld: sudo $0 --usb --boot-timeout=90"
+elif grep -q "kein Datentraeger sichtbar" "$LOG"; then
+    echo "Im initramfs fehlt der Treiber für den Datenträger."
+    echo "Anderen Bus testen: sudo $0 --usb --bus=nvme   (oder --bus=sata, --bus=virtio)"
+elif grep -q "Datentraeger nicht einhaengbar" "$LOG"; then
+    echo "Der Datenträger war sichtbar, ließ sich aber nicht einhängen."
+    echo "Andere Partition angeben: sudo $0 --usb --disk=/dev/nvme0n1p2   (bzw. /dev/sda2)"
 fi
 
-if grep -qiE "Call Trace|kernel panic|BUG:|Oops" "$LOG"; then
-    echo "Im Mitschnitt steht ein Kernel-Fehler – genau das wollten wir sehen:"
-    grep -nE "Call Trace|kernel panic|BUG:|Oops" "$LOG" | head -5
-else
-    echo "Kein Kernel-Fehler im Mitschnitt."
-fi
+echo "Ergebnis der Ladeleiter:"
+grep -E "^(si2183|si2157|av201x|dvb_usb_tbs5580) (ok|fehler)$" "$LOG" || echo "  keine Ladeergebnisse im Mitschnitt"
 
 if [ "$KEEP" = 1 ]; then
     echo "Overlay behalten: $OVERLAY"
