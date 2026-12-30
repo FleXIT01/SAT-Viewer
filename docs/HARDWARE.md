@@ -151,13 +151,15 @@ ihre SHA-256-Prüfsummen. Beides landet im RAM-Abbild für den Gast. Die Modul- 
 Firmwareverzeichnisse des Hosts werden dabei nur gelesen.
 
 Mit `--setup` ohne `--usb` läuft nur der erste VM-Test. Für bereits eingerichtete Umgebungen ist
-`--check` eine reine Vorprüfung. Mit Zugriff auf `/dev/kvm` verwendet QEMU KVM. Sonst läuft der
-Gast mit Softwareemulation.
+`--check` eine reine Vorprüfung. Der Gast startet standardmäßig mit Softwareemulation.
+`--kvm` aktiviert KVM mit Zugriff auf `/dev/kvm`. Im USB-Test wird die Box erst angehängt,
+nachdem der Gast die Module für USB und DVB geladen hat.
 
 Der erste Lauf meldet Erfolg, sobald alle Module im Gast geladen sind. Der USB-Lauf verlangt
 zusätzlich `/dev/dvb/adapter0/frontend0`. Bei einem fehlgeschlagenen Ladeschritt, einem Kernel-Fehler
-oder einem Zeitlimit endet das Skript mit einem Fehlerstatus. Der serielle Mitschnitt zeigt den letzten
-Ladeschritt und bleibt unter dem ausgegebenen Pfad `/var/tmp/satviewer-vm.*/vm.log` erhalten.
+oder einem Zeitlimit endet das Skript mit einem Fehlerstatus. Nach 30 Sekunden ohne Fortschritt
+meldet es den letzten erreichten Schritt direkt im Terminal. Der serielle Mitschnitt bleibt unter
+dem ausgegebenen Pfad `/var/tmp/satviewer-vm.*/vm.log` erhalten.
 Mit `--keep` bleibt auch das RAM-Abbild erhalten.
 
 Standardmäßig verwendet der Test die Version des laufenden Kernels. Mit
@@ -234,6 +236,7 @@ Ohne Git, wenn der Klon partout nicht will – die beiden Skripte einzeln holen:
 mkdir -p ~/tbs-tools && cd ~/tbs-tools
 curl -sSfLO https://raw.githubusercontent.com/FleXIT01/SAT-Viewer/main/scripts/tbs-driver.sh
 curl -sSfLO https://raw.githubusercontent.com/FleXIT01/SAT-Viewer/main/scripts/tbs-test-vm.sh
+curl -sSfLO https://raw.githubusercontent.com/FleXIT01/SAT-Viewer/main/scripts/tbs-vm-runner.py
 chmod +x tbs-driver.sh tbs-test-vm.sh
 sh -n tbs-driver.sh && sh -n tbs-test-vm.sh && echo "Skripte in Ordnung"
 ```

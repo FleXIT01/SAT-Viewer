@@ -14,7 +14,7 @@
 #
 # Für einen anderen Kernel: --release=... --kernel=/boot/...
 # Dessen Modulbaum kann mit --module-root=/pfad angegeben werden
-# (enthält lib/modules/<release>). KVM wird genutzt, wenn verfügbar.
+# (enthält lib/modules/<release>). Nur --kvm aktiviert KVM.
 set -eu
 
 TBS_MODULES="si2183 si2157 av201x dvb_usb_tbs5580"
@@ -30,6 +30,7 @@ FIRMWARE_ROOT=""
 CMDLINE=""
 RUN_TIMEOUT=180
 APT_UPDATED=0
+KVM=0
 
 fail() {
     echo "$1" >&2
@@ -43,6 +44,7 @@ for argument in "$@"; do
         --setup) SETUP=1 ;;
         --usb) USB=1 ;;
         --keep) KEEP=1 ;;
+        --kvm) KVM=1 ;;
         --timeout=*) RUN_TIMEOUT="${argument#*=}" ;;
         --release=*) RELEASE="${argument#*=}" ;;
         --kernel=*) KERNEL="${argument#*=}" ;;
@@ -119,7 +121,7 @@ setup_and_test() {
     done
     command -v cpio >/dev/null 2>&1 || set -- "$@" cpio
     command -v ldd >/dev/null 2>&1 || set -- "$@" libc-bin
-    command -v timeout >/dev/null 2>&1 || set -- "$@" coreutils
+    command -v python3 >/dev/null 2>&1 || set -- "$@" python3
     if [ "$USB" = 1 ]; then
         command -v lsusb >/dev/null 2>&1 || set -- "$@" usbutils
         for firmware in $TBS_FIRMWARE; do
@@ -199,6 +201,9 @@ setup_and_test() {
     if [ "$KEEP" = 1 ]; then
         set -- "$@" --keep
     fi
+    if [ "$KVM" = 1 ]; then
+        set -- "$@" --kvm
+    fi
     if [ -n "$CMDLINE" ]; then
         set -- "$@" --cmdline="$CMDLINE"
     fi
@@ -216,12 +221,14 @@ setup_and_test() {
 KERNEL="${KERNEL:-/boot/vmlinuz-$RELEASE}"
 MODULE_ROOT="$(cd "$MODULE_ROOT" && pwd -P)" || fail "Modulwurzel nicht zugänglich."
 MODULES_DIR="${MODULE_ROOT%/}/lib/modules/$RELEASE"
+runner="$(dirname "$0")/tbs-vm-runner.py"
+[ -r "$runner" ] || fail "VM-Starthilfe fehlt: $runner"
 if [ "$SETUP" = 1 ]; then
     setup_and_test
     exit 0
 fi
 
-for tool in qemu-system-x86_64 busybox kmod modprobe modinfo depmod ldd cpio timeout; do
+for tool in qemu-system-x86_64 busybox kmod modprobe modinfo depmod ldd cpio python3; do
     command -v "$tool" >/dev/null 2>&1 ||
         fail "$tool fehlt. Unter Ubuntu/Debian richtet sudo $0 --setup die Werkzeuge ein."
 done
@@ -236,7 +243,8 @@ done
 
 accel=tcg
 cpu=max
-if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+if [ "$KVM" = 1 ]; then
+    [ -r /dev/kvm ] && [ -w /dev/kvm ] || fail "--kvm erfordert Zugriff auf /dev/kvm."
     accel=kvm
     cpu=host
 fi
@@ -269,11 +277,14 @@ set -- qemu-system-x86_64 -no-user-config -nodefaults -accel "$accel" -cpu "$cpu
     -kernel "$KERNEL" -display none -serial stdio -monitor none -no-reboot -nic none \
     -append "${CMDLINE:+$CMDLINE }console=ttyS0,115200 rdinit=/init panic=1"
 if [ "$USB" = 1 ]; then
-    set -- "$@" -device qemu-xhci -device usb-host,vendorid=0x734c,productid=0x5580
+    set -- "$@" -device qemu-xhci,id=sat-usb
 fi
 if [ "$MODE" = print ]; then
     printf 'QEMU-Argumente (eines pro Zeile):\n'
     printf '  %s\n' "$@" -initrd '<erzeugtes RAM-Abbild>'
+    if [ "$USB" = 1 ]; then
+        echo 'Die TBS5580 wird nach dem Gaststart über QMP angehängt.'
+    fi
     exit 0
 fi
 
@@ -283,7 +294,6 @@ initrd="$run_dir/initramfs.cpio"
 log="$run_dir/vm.log"
 cleanup() {
     rm -rf -- "$stage"
-    rm -f -- "$run_dir/serial"
     if [ "$KEEP" = 0 ]; then
         rm -f -- "$initrd"
     fi
@@ -387,6 +397,7 @@ test_modules() {
     done
 
     if [ "$usb" = 1 ]; then
+        report usb-ready
         attempts=0
         while [ "$attempts" -lt 15 ] && [ ! -c /dev/dvb/adapter0/frontend0 ]; do
             sleep 1
@@ -414,13 +425,14 @@ chmod +x "$stage/init"
 (cd "$stage" && find . -print0 | cpio --null -o -H newc --quiet) > "$initrd"
 rm -rf -- "$stage"
 
-echo "VM startet (max. ${RUN_TIMEOUT}s). Protokoll: $log"
-mkfifo "$run_dir/serial"
-tee "$log" < "$run_dir/serial" &
-logger_pid=$!
+echo "VM startet (max. ${RUN_TIMEOUT}s insgesamt, höchstens 30s ohne Fortschritt). Protokoll: $log"
+set -- "$log" "$RUN_TIMEOUT" "$@" -initrd "$initrd"
+if [ "$USB" = 1 ]; then
+    set -- --usb "$@"
+fi
 vm_status=0
-timeout -k 5 "$RUN_TIMEOUT" "$@" -initrd "$initrd" > "$run_dir/serial" 2>&1 || vm_status=$?
-wait "$logger_pid"
+python3 "$runner" "$@" || vm_status=$?
+[ -f "$log" ] || exit "$vm_status"
 
 records="$(tr -d '\r' < "$log" | sed -n 's/^SATVIEWER-VM: //p')"
 echo
@@ -437,7 +449,7 @@ if grep -qiE '(^|[^[:alnum:]_])(Call Trace:|kernel panic|BUG:|Oops:)' "$log"; th
 fi
 case "$vm_status" in
     0) : ;;
-    124|137) fail "Zeitlimit der VM erreicht. Der Mitschnitt zeigt den letzten Ladeschritt." ;;
+    124|125|130) exit "$vm_status" ;;
     *) fail "QEMU endete mit Status $vm_status. Details stehen im Mitschnitt." ;;
 esac
 if printf '%s\n' "$records" | grep -qx "adapter-missing"; then
