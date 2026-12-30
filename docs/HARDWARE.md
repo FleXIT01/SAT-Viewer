@@ -203,18 +203,40 @@ Reihenfolge:
 
 ### Wenn `git pull` scheitert
 
-Meldungen wie „Objektdatei .git/objects/… ist leer“ oder „fatal: fetch-pack: ungültige index-pack Ausgabe“
-bedeuten einen beschädigten Klon, meist durch eine volle Platte. Erst Platz prüfen, dann neu holen:
+Meldungen wie „Objektdatei .git/objects/… ist leer", „Index-Datei ist kleiner als erwartet" oder
+„fatal: fetch-pack: ungültige index-pack Ausgabe" heißen: der Klon ist beschädigt. Kommt das mehrfach vor,
+ist meist die Platte voll oder die SSD in Ordnung zweifelhaft – deshalb zuerst nachsehen:
 
 ```bash
-df -h .
-rm -rf .git
-git clone https://github.com/FleXIT01/SAT-Viewer.git /tmp/satviewer-fresh
-cp -a /tmp/satviewer-fresh/.git .git && git reset --hard HEAD
+df -h /            # freier Platz
+df -i /            # freie Inodes
+systemd-analyze blame >/dev/null 2>&1 || true
+sudo smartctl -H /dev/nvme0n1     # falls smartmontools installiert ist
 ```
 
-Das TBS-Quellverzeichnis `/usr/src/tbsdriver` braucht rund 1,5 GB; bei knapper Platte dort aufräumen
-(`rm -rf /usr/src/tbsdriver`), das Skript klont nur `linux_media` erneut.
+Platz schaffen, falls nötig: `/usr/src/tbsdriver` belegt rund 1,5 GB (`sudo rm -rf /usr/src/tbsdriver`,
+das Skript klont nur `linux_media` erneut).
+
+Danach neu holen. Eigene Commits gehen dabei nicht verloren, solange sie auf GitHub liegen:
+
+```bash
+cd ~
+mv SAT-Viewer SAT-Viewer.alt
+git clone https://github.com/FleXIT01/SAT-Viewer.git
+cd SAT-Viewer && cargo build --release
+```
+
+Ohne Git, wenn der Klon partout nicht will – die beiden Skripte einzeln holen:
+
+```bash
+mkdir -p ~/tbs-tools && cd ~/tbs-tools
+curl -sSfLO https://raw.githubusercontent.com/FleXIT01/SAT-Viewer/main/scripts/tbs-driver.sh
+curl -sSfLO https://raw.githubusercontent.com/FleXIT01/SAT-Viewer/main/scripts/tbs-test-vm.sh
+chmod +x tbs-driver.sh tbs-test-vm.sh
+sh -n tbs-driver.sh && sh -n tbs-test-vm.sh && echo "Skripte in Ordnung"
+```
+
+Beide Skripte arbeiten eigenständig und brauchen keinen Klon.
 
 ### Nach dem Neustart
 
