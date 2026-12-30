@@ -360,7 +360,12 @@ if [ ! -x /usr/bin/dpkg ]; then
     if [ -z "$rootdev" ]; then
         echo "Datentraeger nicht einhaengbar - Diagnose folgt"
         cat /proc/cmdline
-        ls -l /dev/vd* /dev/nvme* /dev/sd* 2>/dev/null || echo "kein Datentraeger sichtbar"
+        ls -l /dev/vd* 2>/dev/null
+        ls -l /dev/nvme* 2>/dev/null
+        ls -l /dev/sd* 2>/dev/null
+        if [ ! -e /dev/vda ] && [ ! -e /dev/nvme0n1 ] && [ ! -e /dev/sda ]; then
+            echo "kein Datentraeger sichtbar"
+        fi
         ls -l /dev/disk/by-uuid/ 2>/dev/null || echo "kein /dev/disk/by-uuid"
         blkid 2>/dev/null | head -20 || echo "blkid nicht verfuegbar"
         echo "=== Ende, VM wird beendet ==="
