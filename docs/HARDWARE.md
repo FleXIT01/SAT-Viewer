@@ -132,61 +132,33 @@ Dasselbe Skript gibt der Daemon aus, wenn kein Klon zur Hand ist:
 satviewd drivers --script | sudo sh
 ```
 
-### In der VM testen – der Host bleibt unberührt
+### In der VM testen
 
-Ein **Container** hilft hier nicht: Container teilen den Kernel des Hosts, ein `modprobe` darin lädt das
-Modul in das laufende System. Isolation gibt es nur mit einer VM, die einen eigenen Kernel bootet.
+Der Gast lädt die Module in seinem eigenen Kernel. Das Skript liest Kernel, Module und Firmware vom
+Host und baut daraus ein temporäres RAM-Abbild. QEMU bekommt keine Host-Partition. Damit entfallen
+die Datenträgeroptionen und die Abhängigkeit vom initramfs oder Dateisystem des Hosts.
 
-```bash
-sudo ./scripts/tbs-test-vm.sh --check          # Voraussetzungen prüfen
-sudo ./scripts/tbs-test-vm.sh --print          # nur den QEMU-Aufruf anzeigen
-sudo ./scripts/tbs-test-vm.sh                  # Module im Gast ohne USB-Gerät laden
-sudo ./scripts/tbs-test-vm.sh --usb            # VM mit der Box starten
-sudo ./scripts/tbs-test-vm.sh --usb --keep     # Overlay nach dem Lauf behalten
-```
-
-Voraussetzungen: `qemu-system-x86`, `qemu-utils`, `/dev/kvm` (Virtualisierung im BIOS aktiv), rund 2 GB
-Platz unter `/var/tmp`.
-
-Was das Skript macht:
-
-- Es legt ein QCOW2-**Overlay** über die eigene Root-Partition (`--disk=/dev/…` überschreibt die
-  Erkennung). Schreibzugriffe der VM landen nur im Overlay; die echte Partition wird nicht verändert, das
-  Overlay wird am Ende gelöscht.
-- Es bootet den **laufenden Kernel aus `/boot`** mit `rd.break=pre-mount` und hängt den Kernel-Log an
-  die serielle Konsole. Der Mitschnitt liegt in `/var/tmp/satviewer-vm/vm-*.log`.
-- Die VM sucht die Wurzel **nicht** über `root=UUID=…`: sie bleibt kontrolliert im initramfs stehen,
-  hängt das Overlay selbst ein (`/dev/vda`, `/dev/nvme0n1` bzw. `/dev/sda`, je nach `--bus=`) und bindet
-  das vollständige Modulverzeichnis inklusive Abhängigkeitsindex sowie das Firmwareverzeichnis in das
-  Gast-initramfs ein. `modprobe` läuft dort direkt und nutzt diese Dateien.
-- Der Datenträger-Bus wird aus der Root-Platte des Hosts abgeleitet (`nvme*` → `nvme`, `sd*` → `sata`,
-  sonst `virtio`), weil ein hostonly-initramfs nur die Treiber der eigenen Platte mitbringt.
-- In der VM wird die Leiter abgearbeitet: `si2183`, `si2157`, `av201x`, `dvb_usb_tbs5580`, danach
-  `/dev/dvb` und `dmesg`. Hängt die VM, betrifft das nur die VM – der Host läuft weiter, und der
-  Kernel-Oops steht im Mitschnitt.
-- Mit `--usb` wird die Box per USB-Passthrough durchgereicht (`usb-host,vendorid=0x734c,productid=0x5580`).
-  Ohne `--usb` lässt sich immerhin prüfen, ob die Module laden, ohne dass ein Gerät angesprochen wird.
-
-Das Skript wertet den Mitschnitt am Ende selbst aus: `Ergebnis der Ladeleiter` zeigt für jedes Modul
-`ok` oder `fehler`, und bei einem Abbruch nennt es die nächste Option.
-
-| Meldung im Mitschnitt | Ursache | Abhilfe |
-| --- | --- | --- |
-| `kein Datentraeger sichtbar` | initramfs hat keinen Treiber für den gewählten Bus | `--bus=nvme`, `--bus=sata` oder `--bus=virtio` |
-| `hinweis  initramfs nennt keinen …-Treiber` | Vorabprüfung: das initramfs bringt den Busteiber nicht mit (hostonly) | `--bus=` passend zur Platte wählen |
-| `Datentraeger nicht einhaengbar` | falsche Partition oder fremdes Dateisystem | `--disk=/dev/nvme0n1p2` (bzw. `/dev/sda2`) |
-| `SATVIEWER-VM: start` fehlt | Das Gastskript hat an der VM-Konsole noch nicht begonnen | `--boot-timeout=90`, Kernel/Initrd mit `--kernel=`/`--initrd=` prüfen |
-| Modulindex für den gestarteten Kernel fehlt | Kernel und Modulverzeichnis auf der eingebundenen Partition passen nicht zusammen oder der Index fehlt | Im Protokoll Kernelversion und die mit `--disk=`, `--kernel=` und `--initrd=` gewählten Dateien prüfen |
-| Ladeleiter bleibt mitten in einem Schritt stehen | genau der gesuchte Hänger, der Host läuft weiter | Zeilen davor im Mitschnitt lesen (Call Trace) |
-
-Reicht das nicht, den Kernel-Aufruf vollständig selbst setzen:
+Unter Ubuntu und Debian braucht der Test `qemu-system-x86`, `busybox-static`, `kmod` und `cpio`.
+Für USB-Passthrough braucht er auch `usbutils` und Zugriff auf die Box. Falls der angemeldete Benutzer
+den Kernel unter `/boot` nicht lesen kann, ist für die VM-Aufrufe `sudo` nötig. Mit Zugriff auf
+`/dev/kvm` verwendet QEMU KVM. Sonst läuft der Gast mit Softwareemulation.
 
 ```bash
-sudo ./scripts/tbs-test-vm.sh --usb --cmdline="root=/dev/vda ro console=ttyS0,115200 rd.break=pre-mount rd.shell=1"
+./scripts/tbs-test-vm.sh --check          # Kernel, Modulindex und Abhängigkeiten prüfen
+./scripts/tbs-test-vm.sh                  # Module im Gast ohne USB-Gerät laden
+sudo ./scripts/tbs-test-vm.sh --usb       # USB-Gerät im Gast bis zum DVB-Frontend prüfen
 ```
 
-Grenzen: die VM prüft den Treiber, nicht die Weboberfläche; für DVB-Empfang muss die Box durchgereicht
-sein und darf am Host von keinem Treiber belegt sein (bei fehlendem `/dev/dvb` ist sie frei).
+Der erste Lauf meldet Erfolg, sobald alle Module im Gast geladen sind. Der USB-Lauf verlangt
+zusätzlich `/dev/dvb/adapter0/frontend0`. Bei einem fehlgeschlagenen Ladeschritt, einem Kernel-Fehler
+oder einem Zeitlimit endet das Skript mit einem Fehlerstatus. Der serielle Mitschnitt zeigt den letzten
+Ladeschritt und bleibt unter dem ausgegebenen Pfad `/var/tmp/satviewer-vm.*/vm.log` erhalten.
+Mit `--keep` bleibt auch das RAM-Abbild erhalten.
+
+Standardmäßig verwendet der Test die Version des laufenden Kernels. Mit
+`--release=<version> --kernel=<datei>` kann eine andere passende Kombination gewählt werden.
+`--module-root=<ordner>` wählt bei Bedarf einen separaten Modulbaum, der
+`lib/modules/<version>/modules.dep.bin` enthält.
 
 ### Wenn der Rechner beim Laden hängt
 
