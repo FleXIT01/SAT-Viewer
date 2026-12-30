@@ -18,6 +18,40 @@ Airoha-AV2018-Tuner, DVB-S/S2/S2X und ein CI-Schacht. Daraus folgen drei Dinge, 
    dem TBS-Skript beziehungsweise von der TBS-Downloadseite – nicht aus dem Kernel. Dann hilft die
    Diagnose `sh -x drv-tbs.sh`, das Offline-Paket der Downloadseite oder der Quellbau.
 
+### Wenn der Rechner nach der Treiberinstallation nicht mehr startet
+
+Nach `depmod` lädt udev das Modul beim nächsten Start **von selbst**, sobald die Box am USB-Bus erscheint
+(die Modul-Kennung passt zur Geräte-ID `734c:5580`). Hängt der Kernel dabei, startet der Rechner immer
+wieder in denselben Hänger. Drei Wege heraus:
+
+**a) Noch bootfähig (Textkonsole oder Recovery-Modus):**
+
+```bash
+sudo rm -f /lib/modules/$(uname -r)/extra/dvb-usb-tbs5580.ko \
+           /lib/modules/$(uname -r)/extra/si2183.ko \
+           /lib/modules/$(uname -r)/extra/si2157.ko \
+           /lib/modules/$(uname -r)/extra/av201x.ko
+sudo depmod -a
+sudo reboot
+```
+
+**b) Start hängt, aber GRUB ist erreichbar:** im GRUB-Menü `e` drücken, an der `linux`-Zeile
+`module_blacklist=dvb_usb_tbs5580,si2183,si2157,av201x` anhängen, `F10`. Danach Variante a) ausführen.
+
+**c) Gar kein Start mehr:** von einem Live-System oder der zweiten Installation booten, die Root-Partition
+einbinden und dort aufräumen:
+
+```bash
+sudo mount /dev/nvme0n1p2 /mnt          # die eigene Root-Partition
+sudo rm -f /mnt/lib/modules/*/extra/dvb-usb-tbs5580.ko /mnt/lib/modules/*/extra/si2183.ko \
+            /mnt/lib/modules/*/extra/si2157.ko /mnt/lib/modules/*/extra/av201x.ko
+sudo depmod -a -b /mnt
+```
+
+Das Skript verhindert diesen Fall inzwischen selbst: es lädt nichts, und es legt
+`/etc/modprobe.d/satviewer-tbs.conf` mit einer `blacklist`-Zeile an, damit udev das Modul nicht automatisch
+zieht. `--remove` löscht Module und Sperre wieder.
+
 ### Erster Schritt: prüfen statt raten
 
 ```bash
@@ -43,7 +77,18 @@ sudo ./scripts/tbs-driver.sh --load     # zusätzlich laden
 
 Das Skript lädt **von sich aus nichts**. Grund: ein Gerätetreiber, der zum laufenden Kernel nicht
 passt, kann den Rechner aufhängen – dann hilft nur ein Neustart. Laden deshalb bewusst und möglichst von
-einer Textkonsole aus (`Ctrl+Alt+F3`), damit die Grafikoberfläche nicht mitgeht.
+einer Textkonsole aus (`Ctrl+Alt+F3`), damit die Grafikoberfläche nicht mitgeht. Zusätzlich sperrt das
+Skript das automatische Laden per `blacklist` in `/etc/modprobe.d/satviewer-tbs.conf`; ein ausdrückliches
+`modprobe` funktioniert trotzdem.
+
+Vor jedem Laden laufen Prüfungen, die ohne Laden auskommen:
+
+- `vermagic` jedes Moduls muss exakt zum laufenden Kernel passen (`modinfo -F vermagic`),
+- alle Abhängigkeiten aus `modinfo -F depends` müssen vorhanden sein,
+- wenn `bpftool` und BTF verfügbar sind: `struct dvb_usb_device_properties` muss im Kernel und im Modul
+  gleich groß sein – genau die Stelle, an der ein Treiber sonst in fremden Speicher schreibt.
+
+Schlägt eine Prüfung fehl, verweigert `--load` den Dienst.
 
 Das Skript legt die Firmware ab (falls nötig), holt `linux_media` nach `/usr/src/tbsdriver`, prüft mit
 `modinfo`, welche Bausteine der Kernel schon hat (`dvb_core`, `dvb_usb`, `si2183`, `si2157`, `av201x`) und
