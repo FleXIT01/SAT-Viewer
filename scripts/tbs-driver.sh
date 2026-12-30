@@ -22,6 +22,10 @@ MODE="tiny"
 LOAD=0
 MODULES=""
 KO=""
+BUILD_ONLY=""
+MODULE_ROOT=/
+KREL="$(uname -r)"
+KBUILD=""
 
 for argument in "$@"; do
     case "$argument" in
@@ -29,6 +33,13 @@ for argument in "$@"; do
         --tbs-installer) MODE="installer" ;;
         --load) LOAD=1 ;;
         --remove) MODE="remove" ;;
+        --build-only=*)
+            BUILD_ONLY="${argument#*=}"
+            [ -n "$BUILD_ONLY" ] || { echo "--build-only braucht ein neues Zielverzeichnis." >&2; exit 1; }
+            ;;
+        --module-root=*) MODULE_ROOT="${argument#*=}" ;;
+        --release=*) KREL="${argument#*=}" ;;
+        --kernel-build=*) KBUILD="${argument#*=}" ;;
         -h|--help)
             sed -n '2,16p' "$0"
             exit 0
@@ -40,13 +51,27 @@ for argument in "$@"; do
     esac
 done
 
-if [ "$(id -u)" != 0 ]; then
+case "$KREL" in
+    ''|*[!0-9A-Za-z._+-]*) echo "Ungültige Kernelversion: $KREL" >&2; exit 1 ;;
+esac
+
+if [ -n "$BUILD_ONLY" ]; then
+    [ "$MODE" = tiny ] && [ "$LOAD" = 0 ] || {
+        echo "--build-only lässt sich nur mit dem Mini-Build verwenden." >&2
+        exit 1
+    }
+    mkdir -- "$BUILD_ONLY"
+    BUILD_ONLY="$(cd "$BUILD_ONLY" && pwd -P)"
+    WORK="$BUILD_ONLY/work"
+elif [ "$MODULE_ROOT" != / ] || [ "$KREL" != "$(uname -r)" ] || [ -n "$KBUILD" ]; then
+    echo "--module-root, --release und --kernel-build setzen --build-only voraus." >&2
+    exit 1
+elif [ "$(id -u)" != 0 ]; then
     echo "Bitte mit Root-Rechten starten: sudo $0" >&2
     exit 1
 fi
 
-KREL="$(uname -r)"
-KBUILD="/lib/modules/$KREL/build"
+KBUILD="${KBUILD:-${MODULE_ROOT%/}/lib/modules/$KREL/build}"
 KMAJ="${KREL%%.*}"
 KREST="${KREL#*.}"
 KMIN="${KREST%%.*}"
@@ -67,7 +92,7 @@ case "$KMAJ" in
 esac
 
 have_module() {
-    modinfo -F filename "$1" >/dev/null 2>&1
+    modinfo -b "$MODULE_ROOT" -k "$KREL" -F filename "$1" >/dev/null 2>&1
 }
 
 ensure_firmware() {
@@ -90,7 +115,15 @@ ensure_firmware() {
 ensure_sources() {
     mkdir -p "$WORK"
     cd "$WORK"
-    if [ ! -d media ]; then
+    if [ -n "$BUILD_ONLY" ]; then
+        echo "Quellen: geprüfter Stand von TBS linux_media"
+        git init -q media
+        git -C media remote add origin https://github.com/tbsdtv/linux_media.git
+        git -C media sparse-checkout set drivers/media/usb/dvb-usb \
+            drivers/media/dvb-frontends drivers/media/tuners
+        GIT_TERMINAL_PROMPT=0 git -C media fetch --depth=1 --filter=blob:none origin 2ce787de9f6e81b4294692a45de15596ae2e1322
+        GIT_TERMINAL_PROMPT=0 git -C media -c advice.detachedHead=false checkout --detach FETCH_HEAD
+    elif [ ! -d media ]; then
         echo "Quellen: linux_media wird geklont"
         git clone --depth=1 https://github.com/tbsdtv/linux_media.git -b latest ./media
     else
@@ -307,7 +340,7 @@ if ! have_module dvb_core; then
     exit 1
 fi
 
-ensure_firmware
+[ -n "$BUILD_ONLY" ] || ensure_firmware
 ensure_sources
 
 USB="$WORK/media/drivers/media/usb/dvb-usb"
@@ -535,11 +568,15 @@ echo
 echo "== Uebersetzen =="
 make -C "$KBUILD" M="$KO" modules
 
-DEST="/lib/modules/$KREL/extra"
+if [ -n "$BUILD_ONLY" ]; then
+    DEST="$BUILD_ONLY/modules"
+else
+    DEST="/lib/modules/$KREL/extra"
+fi
 mkdir -p "$DEST"
 for module in $MODULES; do
     cp "$KO/$module.ko" "$DEST/"
 done
 echo "Module liegen in $DEST"
 
-finish
+[ -n "$BUILD_ONLY" ] || finish

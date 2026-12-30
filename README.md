@@ -42,13 +42,14 @@ satviewd doctor     # Kernel, USB-Gerät, Kernelmodul, Firmware, /dev/dvb, Recht
 ```
 
 Sie sagt im Klartext, was fehlt, und nennt die passenden Befehle. Dasselbe gibt es in der Weboberfläche
-unter *Einstellungen → Umgebung prüfen*. Fehlt nur noch der Treiber, erledigt das ein Aufruf:
+unter *Einstellungen → Umgebung prüfen*. Der folgende Aufruf bereitet den isolierten
+Treiber-Test vor und startet ihn:
 
 ```bash
-sudo ./scripts/tbs-driver.sh          # übersetzt nur den Gerätetreiber gegen den laufenden Kernel
-sudo ./scripts/tbs-test-vm.sh --usb   # testet das Laden isoliert in einer Wegwerf-VM
-``` Details und Treiberinstallation:
-[docs/HARDWARE.md](docs/HARDWARE.md).
+sudo ./scripts/tbs-test-vm.sh --setup --usb
+```
+
+Weitere Details stehen in der [Hardware-Dokumentation](docs/HARDWARE.md).
 
 ## Bauen
 

@@ -138,16 +138,21 @@ Der Gast lädt die Module in seinem eigenen Kernel. Das Skript liest Kernel, Mod
 Host und baut daraus ein temporäres RAM-Abbild. QEMU bekommt keine Host-Partition. Damit entfallen
 die Datenträgeroptionen und die Abhängigkeit vom initramfs oder Dateisystem des Hosts.
 
-Unter Ubuntu und Debian braucht der Test `qemu-system-x86`, `busybox-static`, `kmod` und `cpio`.
-Für USB-Passthrough braucht er auch `usbutils` und Zugriff auf die Box. Falls der angemeldete Benutzer
-den Kernel unter `/boot` nicht lesen kann, ist für die VM-Aufrufe `sudo` nötig. Mit Zugriff auf
-`/dev/kvm` verwendet QEMU KVM. Sonst läuft der Gast mit Softwareemulation.
+Unter Ubuntu und Debian bereitet ein Befehl die VM-Tests vor und startet sie:
 
 ```bash
-./scripts/tbs-test-vm.sh --check          # Kernel, Modulindex und Abhängigkeiten prüfen
-./scripts/tbs-test-vm.sh                  # Module im Gast ohne USB-Gerät laden
-sudo ./scripts/tbs-test-vm.sh --usb       # USB-Gerät im Gast bis zum DVB-Frontend prüfen
+sudo ./scripts/tbs-test-vm.sh --setup --usb
 ```
+
+Das Setup installiert fehlende Werkzeuge aus den konfigurierten APT-Paketquellen. Es nutzt
+vorhandene Module und Firmware. Fehlende TBS-Module baut es mit den passenden Kernel-Headern
+in einem temporären Verzeichnis. Fehlende TBS-Firmware lädt es in dieses Verzeichnis und prüft
+ihre SHA-256-Prüfsummen. Beides landet im RAM-Abbild für den Gast. Die Modul- und
+Firmwareverzeichnisse des Hosts werden dabei nur gelesen.
+
+Mit `--setup` ohne `--usb` läuft nur der erste VM-Test. Für bereits eingerichtete Umgebungen ist
+`--check` eine reine Vorprüfung. Mit Zugriff auf `/dev/kvm` verwendet QEMU KVM. Sonst läuft der
+Gast mit Softwareemulation.
 
 Der erste Lauf meldet Erfolg, sobald alle Module im Gast geladen sind. Der USB-Lauf verlangt
 zusätzlich `/dev/dvb/adapter0/frontend0`. Bei einem fehlgeschlagenen Ladeschritt, einem Kernel-Fehler

@@ -5,6 +5,7 @@
 # Der Host liest Kernel, Module und Firmware. Module lädt nur der Gast.
 #
 # Aufruf:
+#   sudo ./scripts/tbs-test-vm.sh --setup --usb  # Werkzeuge vorbereiten, beide VM-Tests starten
 #   ./scripts/tbs-test-vm.sh --check     # Voraussetzungen prüfen
 #   ./scripts/tbs-test-vm.sh --print     # geplanten VM-Aufruf anzeigen
 #   ./scripts/tbs-test-vm.sh             # Module im Gast ohne USB laden
@@ -19,13 +20,16 @@ set -eu
 TBS_MODULES="si2183 si2157 av201x dvb_usb_tbs5580"
 TBS_FIRMWARE="dvb-usb-id5580.fw dvb-demod-si2183-b60-01.fw"
 MODE=run
+SETUP=0
 USB=0
 KEEP=0
 KERNEL=""
 RELEASE="$(uname -r)"
 MODULE_ROOT=/
+FIRMWARE_ROOT=""
 CMDLINE=""
 RUN_TIMEOUT=180
+APT_UPDATED=0
 
 fail() {
     echo "$1" >&2
@@ -36,12 +40,14 @@ for argument in "$@"; do
     case "$argument" in
         --check) MODE=check ;;
         --print) MODE=print ;;
+        --setup) SETUP=1 ;;
         --usb) USB=1 ;;
         --keep) KEEP=1 ;;
         --timeout=*) RUN_TIMEOUT="${argument#*=}" ;;
         --release=*) RELEASE="${argument#*=}" ;;
         --kernel=*) KERNEL="${argument#*=}" ;;
         --module-root=*) MODULE_ROOT="${argument#*=}" ;;
+        --firmware-root=*) FIRMWARE_ROOT="${argument#*=}" ;;
         --cmdline=*) CMDLINE="${argument#*=}" ;;
         --disk=*|--bus=*|--initrd=*|--boot-timeout=*)
             fail "$argument entfällt. Der Gast startet ohne Datenträger und erhält ein eigenes RAM-Abbild."
@@ -62,14 +68,169 @@ case "$RUN_TIMEOUT" in
 esac
 [ "$RUN_TIMEOUT" -gt 0 ] || fail "--timeout muss größer als null sein."
 
-for tool in qemu-system-x86_64 busybox kmod modprobe modinfo depmod ldd cpio timeout; do
-    command -v "$tool" >/dev/null 2>&1 ||
-        fail "$tool fehlt. Unter Ubuntu/Debian: apt install qemu-system-x86 busybox-static kmod cpio"
-done
+find_firmware() {
+    if [ -n "$FIRMWARE_ROOT" ]; then
+        for suffix in "" .xz .zst; do
+            file="$FIRMWARE_ROOT/$1$suffix"
+            if [ -r "$file" ]; then
+                printf '%s\n' "$file"
+                return 0
+            fi
+        done
+    fi
+    for directory in "updates/$RELEASE" updates "$RELEASE" ""; do
+        relative="${directory:+$directory/}$1"
+        for suffix in "" .xz .zst; do
+            file="/lib/firmware/$relative$suffix"
+            if [ -r "$file" ]; then
+                printf '%s\n' "$file"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+install_packages() {
+    [ "$#" -gt 0 ] || return 0
+    command -v apt-get >/dev/null 2>&1 || fail "Für die automatische Paketinstallation ist APT erforderlich."
+    [ "$(id -u)" = 0 ] || fail "Fehlende Pakete: $*. Starte den Setup-Befehl mit sudo."
+    echo "Installiere fehlende Pakete: $*"
+    if [ "$APT_UPDATED" = 0 ]; then
+        apt-get update
+        APT_UPDATED=1
+    fi
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "$@"
+}
+
+setup_and_test() {
+    [ "$MODE" = run ] || fail "--setup startet VM-Tests und lässt sich nicht mit --check oder --print kombinieren."
+    echo "SAT-Viewer: Voraussetzungen einrichten und TBS5580 im RAM-Gast testen."
+    [ -r "$KERNEL" ] || fail "Kernel nicht lesbar: $KERNEL. Bei Bedarf sudo verwenden."
+
+    set --
+    command -v qemu-system-x86_64 >/dev/null 2>&1 || set -- "$@" qemu-system-x86
+    command -v busybox >/dev/null 2>&1 || set -- "$@" busybox-static
+    for tool in kmod modprobe modinfo depmod; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            set -- "$@" kmod
+            break
+        fi
+    done
+    command -v cpio >/dev/null 2>&1 || set -- "$@" cpio
+    command -v ldd >/dev/null 2>&1 || set -- "$@" libc-bin
+    command -v timeout >/dev/null 2>&1 || set -- "$@" coreutils
+    if [ "$USB" = 1 ]; then
+        command -v lsusb >/dev/null 2>&1 || set -- "$@" usbutils
+        for firmware in $TBS_FIRMWARE; do
+            if ! find_firmware "$firmware" >/dev/null; then
+                command -v curl >/dev/null 2>&1 || set -- "$@" curl
+                break
+            fi
+        done
+    fi
+    install_packages "$@"
+
+    setup_dir="$(mktemp -d "${TMPDIR:-/var/tmp}/satviewer-setup.XXXXXXXX")"
+    trap 'rm -rf -- "$setup_dir"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if [ ! -r "$MODULES_DIR/modules.dep.bin" ]; then
+        [ -d "$MODULES_DIR" ] || fail "Kein Modulbaum für $RELEASE: $MODULES_DIR"
+        mkdir -p "$setup_dir/modules/lib/modules"
+        cp -a --reflink=auto -- "$MODULES_DIR" "$setup_dir/modules/lib/modules/"
+        MODULE_ROOT="$setup_dir/modules"
+        depmod -b "$MODULE_ROOT" "$RELEASE"
+    fi
+
+    for module in $TBS_MODULES; do
+        if ! modinfo -b "$MODULE_ROOT" -k "$RELEASE" "$module" >/dev/null 2>&1; then
+            set --
+            if ! command -v cc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+                set -- "$@" build-essential
+            fi
+            for tool in patch git pahole; do
+                command -v "$tool" >/dev/null 2>&1 || set -- "$@" "$tool"
+            done
+            if [ ! -r "$MODULES_DIR/build/Makefile" ]; then
+                set -- "$@" "linux-headers-$RELEASE"
+            fi
+            install_packages "$@"
+            echo "Baue fehlende Treibermodule für $RELEASE im temporären Verzeichnis."
+            driver="$(dirname "$0")/tbs-driver.sh"
+            sh "$driver" --build-only="$setup_dir/build" --module-root="$MODULE_ROOT" \
+                --release="$RELEASE" --kernel-build="$MODULES_DIR/build"
+            if [ "$MODULE_ROOT" != "$setup_dir/modules" ]; then
+                mkdir -p "$setup_dir/modules/lib/modules"
+                cp -a --reflink=auto -- "$MODULES_DIR" "$setup_dir/modules/lib/modules/"
+                MODULE_ROOT="$setup_dir/modules"
+            fi
+            mkdir -p "$MODULE_ROOT/lib/modules/$RELEASE/extra"
+            cp -- "$setup_dir/build/modules/"*.ko "$MODULE_ROOT/lib/modules/$RELEASE/extra/"
+            depmod -b "$MODULE_ROOT" "$RELEASE"
+            break
+        fi
+    done
+
+    if [ "$USB" = 1 ]; then
+        # LibreELEC's published DVB firmware, pinned by revision and SHA-256.
+        mkdir -p "$setup_dir/firmware"
+        for firmware in $TBS_FIRMWARE; do
+            if existing="$(find_firmware "$firmware")"; then
+                suffix="${existing##*/$firmware}"
+                cp -L -- "$existing" "$setup_dir/firmware/$firmware$suffix"
+                continue
+            fi
+            case "$firmware" in
+                dvb-usb-id5580.fw) checksum=259006ba32c7562e58d0fd947232f52d64774939f56423f03e784d2d3209ef2a ;;
+                dvb-demod-si2183-b60-01.fw) checksum=8a0b46cb367e91ae78b10bdb171acbb02c9f8704eb5e5619cd5314715e67b0a8 ;;
+            esac
+            echo "Lade Firmware für das RAM-Abbild: $firmware"
+            curl --fail --silent --show-error --location --proto '=https' --retry 2 \
+                "https://raw.githubusercontent.com/LibreELEC/dvb-firmware/90261ae2934329f6ca84dd6c72d10d0777bf4b0e/firmware/$firmware" \
+                -o "$setup_dir/firmware/$firmware"
+            (cd "$setup_dir/firmware" && printf '%s  %s\n' "$checksum" "$firmware" | sha256sum -c -)
+        done
+        FIRMWARE_ROOT="$setup_dir/firmware"
+    fi
+
+    set -- --kernel="$KERNEL" --release="$RELEASE" --module-root="$MODULE_ROOT" --timeout="$RUN_TIMEOUT"
+    if [ "$KEEP" = 1 ]; then
+        set -- "$@" --keep
+    fi
+    if [ -n "$CMDLINE" ]; then
+        set -- "$@" --cmdline="$CMDLINE"
+    fi
+    if [ -n "$FIRMWARE_ROOT" ]; then
+        set -- "$@" --firmware-root="$FIRMWARE_ROOT"
+    fi
+    echo "Starte VM-Test ohne USB."
+    sh "$0" "$@"
+    if [ "$USB" = 1 ]; then
+        echo "Starte VM-Test mit TBS5580 per USB."
+        sh "$0" "$@" --usb
+    fi
+}
+
 KERNEL="${KERNEL:-/boot/vmlinuz-$RELEASE}"
-[ -r "$KERNEL" ] || fail "Kernel nicht lesbar: $KERNEL. Bei Bedarf sudo verwenden."
 MODULE_ROOT="$(cd "$MODULE_ROOT" && pwd -P)" || fail "Modulwurzel nicht zugänglich."
 MODULES_DIR="${MODULE_ROOT%/}/lib/modules/$RELEASE"
+if [ "$SETUP" = 1 ]; then
+    setup_and_test
+    exit 0
+fi
+
+for tool in qemu-system-x86_64 busybox kmod modprobe modinfo depmod ldd cpio timeout; do
+    command -v "$tool" >/dev/null 2>&1 ||
+        fail "$tool fehlt. Unter Ubuntu/Debian richtet sudo $0 --setup die Werkzeuge ein."
+done
+applets="$(busybox --list)"
+for applet in sh mount dmesg ls sleep uname poweroff; do
+    printf '%s\n' "$applets" | grep -qx "$applet" ||
+        fail "Diese BusyBox enthält $applet nicht. Für den RAM-Gast wird busybox-static benötigt."
+done
+[ -r "$KERNEL" ] || fail "Kernel nicht lesbar: $KERNEL. Bei Bedarf sudo verwenden."
 [ -r "$MODULES_DIR/modules.dep.bin" ] ||
     fail "Modulindex fehlt: $MODULES_DIR/modules.dep.bin. Kernel und Modulbaum prüfen."
 
@@ -95,20 +256,6 @@ dependencies="$(
             { echo "Modul $module oder eine seiner Abhängigkeiten fehlt für $RELEASE." >&2; exit 1; }
     done
 )" || exit 1
-
-find_firmware() {
-    for directory in "updates/$RELEASE" updates "$RELEASE" ""; do
-        relative="${directory:+$directory/}$1"
-        for suffix in "" .xz .zst; do
-            file="/lib/firmware/$relative$suffix"
-            if [ -r "$file" ]; then
-                printf '%s\n' "$file"
-                return 0
-            fi
-        done
-    done
-    return 1
-}
 
 if [ "$USB" = 1 ]; then
     for firmware in $TBS_FIRMWARE; do
@@ -151,6 +298,14 @@ copy_file() {
     cp -L -- "$1" "$stage$2"
 }
 
+copy_firmware() {
+    firmware_name="$1"
+    if source_file="$(find_firmware "$firmware_name")"; then
+        suffix="${source_file##*/$firmware_name}"
+        copy_file "$source_file" "/lib/firmware/$firmware_name$suffix"
+    fi
+}
+
 copy_program() {
     program="$(command -v "$1")"
     copy_file "$program" "/bin/$1"
@@ -190,16 +345,13 @@ printf '%s\n' "$dependencies" | sed -n '/^insmod /{s/^insmod //;s/[[:blank:]]*$/
         if [ "$USB" = 1 ]; then
             modinfo -F firmware "$module_file" |
                 while IFS= read -r firmware; do
-                    if source_file="$(find_firmware "$firmware")"; then
-                        copy_file "$source_file" "$source_file"
-                    fi
+                    copy_firmware "$firmware"
                 done
         fi
     done
 if [ "$USB" = 1 ]; then
     for firmware in $TBS_FIRMWARE; do
-        source_file="$(find_firmware "$firmware")"
-        copy_file "$source_file" "$source_file"
+        copy_firmware "$firmware"
     done
 fi
 depmod -b "$stage" "$RELEASE"
