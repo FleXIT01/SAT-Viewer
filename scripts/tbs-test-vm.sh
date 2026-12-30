@@ -167,6 +167,29 @@ check_kernel_files() {
     done
 }
 
+check_initrd_driver() {
+    case "$BUS" in
+        nvme) pattern="nvme" ; name="nvme" ;;
+        sata) pattern="ahci" ; name="ahci" ;;
+        *) pattern="virtio_blk" ; name="virtio_blk" ;;
+    esac
+    listing=""
+    if command -v lsinitrd >/dev/null 2>&1; then
+        listing="$(lsinitrd "$INITRD" 2>/dev/null || true)"
+    elif command -v lsinitramfs >/dev/null 2>&1; then
+        listing="$(lsinitramfs "$INITRD" 2>/dev/null || true)"
+    fi
+    if [ -z "$listing" ]; then
+        echo "  hinweis  initramfs nicht lesbar (lsinitrd fehlt) – Treiber für $name unbekannt"
+        return
+    fi
+    if printf '%s\n' "$listing" | grep -q "$pattern"; then
+        ok "initramfs bringt den Treiber für $BUS mit ($name)"
+    else
+        echo "  hinweis  initramfs nennt keinen $name-Treiber – falls die VM den Datenträger nicht sieht, --bus=… wechseln"
+    fi
+}
+
 check_modules() {
     release="$(uname -r)"
     built=0
@@ -201,6 +224,7 @@ echo
 check_tools
 check_disk
 check_kernel_files
+check_initrd_driver
 check_modules
 check_usb
 echo
@@ -306,11 +330,12 @@ cat /proc/cmdline
 release="$(uname -r)"
 target=""
 
+[ -r /proc/self/status ] || mount -t proc proc /proc 2>/dev/null
+[ -d /sys/class ] || mount -t sysfs sys /sys 2>/dev/null
+[ -c /dev/null ] || mount -t devtmpfs dev /dev 2>/dev/null
+
 if [ ! -x /usr/bin/dpkg ]; then
     echo "=== initramfs: Datentraeger einhaengen ==="
-    mount -t proc proc /proc 2>/dev/null
-    mount -t sysfs sys /sys 2>/dev/null
-    mount -t devtmpfs dev /dev 2>/dev/null
     SUBOPT='@SUBOPT@'
     mkdir -p /sysroot
     trymount() {
@@ -339,12 +364,12 @@ if [ ! -x /usr/bin/dpkg ]; then
         ls -l /dev/disk/by-uuid/ 2>/dev/null || echo "kein /dev/disk/by-uuid"
         blkid 2>/dev/null | head -20 || echo "blkid nicht verfuegbar"
         echo "=== Ende, VM wird beendet ==="
-        poweroff -f
+        poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger
         exit 0
     fi
-    mount -t proc proc /sysroot/proc 2>/dev/null
-    mount -t sysfs sys /sysroot/sys 2>/dev/null
-    mount --bind /dev /sysroot/dev 2>/dev/null
+    [ -d /sysroot/proc/self ] || mount --bind /proc /sysroot/proc 2>/dev/null
+    [ -d /sysroot/sys/class ] || mount --bind /sys /sysroot/sys 2>/dev/null
+    [ -c /sysroot/dev/null ] || mount --bind /dev /sysroot/dev 2>/dev/null
     target="/sysroot"
 fi
 
@@ -373,7 +398,7 @@ else
 fi
 
 echo "=== Ende, VM wird beendet ==="
-poweroff -f
+poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger
 GUEST
 }
 
@@ -407,6 +432,16 @@ fi
 
 echo "Ergebnis der Ladeleiter:"
 grep -E "^(si2183|si2157|av201x|dvb_usb_tbs5580) (ok|fehler)$" "$LOG" || echo "  keine Ladeergebnisse im Mitschnitt"
+
+if grep -qiE "Call Trace|kernel panic|BUG:|Oops" "$LOG"; then
+    echo
+    echo "Im Mitschnitt steht ein Kernel-Fehler – genau das wollten wir sehen:"
+    grep -nE "Call Trace|kernel panic|BUG:|Oops" "$LOG" | head -5
+    echo "Die Zeilen davor zeigen, welches Modul es erwischt hat:"
+    grep -nB4 -E "Call Trace|kernel panic|BUG:|Oops" "$LOG" | head -20
+else
+    echo "Kein Kernel-Fehler im Mitschnitt."
+fi
 
 if [ "$KEEP" = 1 ]; then
     echo "Overlay behalten: $OVERLAY"

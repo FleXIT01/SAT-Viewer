@@ -172,6 +172,7 @@ Das Skript wertet den Mitschnitt am Ende selbst aus: `Ergebnis der Ladeleiter` z
 | Meldung im Mitschnitt | Ursache | Abhilfe |
 | --- | --- | --- |
 | `kein Datentraeger sichtbar` | initramfs hat keinen Treiber für den gewählten Bus | `--bus=nvme`, `--bus=sata` oder `--bus=virtio` |
+| `hinweis  initramfs nennt keinen …-Treiber` | Vorabprüfung: das initramfs bringt den Busteiber nicht mit (hostonly) | `--bus=` passend zur Platte wählen |
 | `Datentraeger nicht einhaengbar` | falsche Partition oder fremdes Dateisystem | `--disk=/dev/nvme0n1p2` (bzw. `/dev/sda2`) |
 | `=== VM-Kernel ===` fehlt | Kernel kam nicht bis zur Konsole | `--boot-timeout=90`, Kernel/Initrd mit `--kernel=`/`--initrd=` prüfen |
 | Ladeleiter bleibt mitten in einem Schritt stehen | genau der gesuchte Hänger, der Host läuft weiter | Zeilen davor im Mitschnitt lesen (Call Trace) |
