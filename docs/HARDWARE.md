@@ -136,6 +136,18 @@ Der Viewer-Start mit der TBS5580 ist ausgesetzt. `./scripts/sat-viewer.sh --host
 den Host-Kernel und die USB-Geräteliste. Einstellungen und Aufnahmen früherer Läufe liegen im
 Datenverzeichnis `/var/lib/satviewer-vm`.
 
+Die Oberfläche kann für einen Funktionstest ohne angeschlossenen Tuner im Gast laufen.
+`./scripts/sat-viewer.sh --ohne-tuner` speichert Testdaten unter `/var/lib/satviewer-vm-demo`.
+
+Der experimentelle VFIO-Pfad reicht einen **dedizierten PCIe-xHCI-USB-Controller** an den
+Gast durch. So bedient der Gast den USB-Controller selbst. Dieser Pfad setzt KVM, eine
+eigene IOMMU-Gruppe und einen bereits an `vfio-pci` gebundenen Controller voraus.
+SAT-Viewer prüft diese Voraussetzungen und verändert die Host-Konfiguration nicht.
+Ein Controller für Tastatur, Maus oder andere Host-Geräte ist dafür ungeeignet.
+Der Aufruf für ein entsprechend eingerichtetes Testsystem lautet
+`./scripts/sat-viewer.sh --experimental-vfio=0000:03:00.0` mit dessen PCI-Adresse.
+Die Abnahme an physischer Hardware steht aus.
+
 Der Gast lädt die Module in seinem eigenen Kernel. Das Skript liest Kernel, Module und Firmware vom
 Host und baut daraus ein temporäres RAM-Abbild. QEMU bekommt keine Host-Partition. Damit entfallen
 die Datenträgeroptionen und die Abhängigkeit vom initramfs oder Dateisystem des Hosts.

@@ -8,13 +8,15 @@
 #   sudo ./scripts/tbs-test-vm.sh --setup  # Werkzeuge vorbereiten und Module im Gast prüfen
 #   ./scripts/tbs-test-vm.sh --host-status  # Hostzustand lesen, ohne die Box anzusprechen
 #   ./scripts/tbs-test-vm.sh --check     # Voraussetzungen prüfen
+#   ./scripts/tbs-test-vm.sh --check --experimental-vfio=0000:03:00.0
+#                                        # einen vorbereiteten USB-Controller prüfen
 #   ./scripts/tbs-test-vm.sh --print     # geplanten VM-Aufruf anzeigen
 #   ./scripts/tbs-test-vm.sh             # Module im Gast ohne USB laden
 #   ./scripts/tbs-test-vm.sh --keep      # RAM-Abbild und Protokoll behalten
 #
 # Für einen anderen Kernel: --release=... --kernel=/boot/...
 # Dessen Modulbaum kann mit --module-root=/pfad angegeben werden
-# (enthält lib/modules/<release>). Nur --kvm aktiviert KVM.
+# (enthält lib/modules/<release>). KVM wird mit --kvm oder für VFIO aktiviert.
 set -eu
 
 TBS_MODULES="si2183 si2157 av201x dvb_usb dvb_usb_tbs5580"
@@ -24,6 +26,7 @@ MODE=run
 SETUP=0
 USB=0
 EXPERIMENTAL_USB=0
+VFIO_CONTROLLER=""
 KEEP=0
 KERNEL=""
 RELEASE="$(uname -r)"
@@ -92,6 +95,7 @@ for argument in "$@"; do
         --setup) SETUP=1 ;;
         --usb) USB=1 ;;
         --experimental-usb) EXPERIMENTAL_USB=1 ;;
+        --experimental-vfio=*) VFIO_CONTROLLER="${argument#*=}"; [ -n "$VFIO_CONTROLLER" ] || fail "PCI-Adresse fehlt." ;;
         --host-status) MODE=host-status ;;
         --keep) KEEP=1 ;;
         --kvm) KVM=1 ;;
@@ -121,6 +125,17 @@ if [ "$MODE" = host-status ]; then
     exit 0
 fi
 
+check_controller() {
+    python3 "$(dirname "$0")/tbs-vfio-check.py" "$VFIO_CONTROLLER"
+}
+
+if [ -n "$VFIO_CONTROLLER" ]; then
+    [ "$USB" = 0 ] && [ "$EXPERIMENTAL_USB" = 0 ] ||
+        fail "Die VFIO-Option ist eigenständig."
+    check_controller
+    KVM=1
+fi
+
 if [ "$USB" = 1 ]; then
     [ "$EXPERIMENTAL_USB" = 1 ] ||
         fail "Physische USB-Durchreichung nach einem Host-Stillstand ausgesetzt. Der Test ohne USB bleibt verfügbar."
@@ -135,12 +150,16 @@ case "$RUN_TIMEOUT" in
 esac
 [ "$RUN_TIMEOUT" -gt 0 ] || fail "--timeout muss größer als null sein."
 if [ -n "$VIEWER" ]; then
-    [ "$USB" = 1 ] || fail "--viewer braucht --usb."
     [ -x "$VIEWER" ] || fail "satviewd ist nicht ausführbar: $VIEWER"
     case "$WEB_PORT" in
         ''|*[!0-9]*) fail "--web-port erwartet eine Portnummer." ;;
     esac
     [ "$WEB_PORT" -gt 0 ] && [ "$WEB_PORT" -le 65535 ] || fail "Ungültiger Web-Port: $WEB_PORT"
+fi
+
+has_tuner=0
+if [ "$USB" = 1 ] || [ -n "$VFIO_CONTROLLER" ]; then
+    has_tuner=1
 fi
 
 find_firmware() {
@@ -203,8 +222,10 @@ setup_and_test() {
     command -v cpio >/dev/null 2>&1 || set -- "$@" cpio
     command -v ldd >/dev/null 2>&1 || set -- "$@" libc-bin
     command -v python3 >/dev/null 2>&1 || set -- "$@" python3
-    if [ "$USB" = 1 ]; then
-        command -v lsusb >/dev/null 2>&1 || set -- "$@" usbutils
+    if [ "$USB" = 1 ] && ! command -v lsusb >/dev/null 2>&1; then
+        set -- "$@" usbutils
+    fi
+    if [ "$has_tuner" = 1 ]; then
         for firmware in $TBS_FIRMWARE; do
             if ! find_firmware "$firmware" >/dev/null; then
                 command -v curl >/dev/null 2>&1 || set -- "$@" curl
@@ -268,7 +289,7 @@ setup_and_test() {
         paired_dvb_modules || fail "Der private Modulindex wählt das zusammengehörige TBS-Modulpaar nicht aus."
     fi
 
-    if [ "$USB" = 1 ]; then
+    if [ "$has_tuner" = 1 ]; then
         # LibreELEC's published DVB firmware, pinned by revision and SHA-256.
         mkdir -p "$setup_dir/firmware"
         for firmware in $TBS_FIRMWARE; do
@@ -305,14 +326,15 @@ setup_and_test() {
     fi
     echo "Starte VM-Test ohne USB."
     sh "$0" "$@"
+    if [ -n "$VIEWER" ]; then
+        set -- "$@" --viewer="$VIEWER" --state-dir="$STATE_DIR" --web-port="$WEB_PORT"
+    fi
     if [ "$USB" = 1 ]; then
-        if [ -n "$VIEWER" ]; then
-            echo "Starte SAT-Viewer mit der TBS5580 im Gast."
-            set -- "$@" --viewer="$VIEWER" --state-dir="$STATE_DIR" --web-port="$WEB_PORT"
-        else
-            echo "Starte VM-Test mit TBS5580 per USB."
-        fi
         sh "$0" "$@" --usb --experimental-usb
+    elif [ -n "$VFIO_CONTROLLER" ]; then
+        sh "$0" "$@" --experimental-vfio="$VFIO_CONTROLLER"
+    elif [ -n "$VIEWER" ]; then
+        sh "$0" "$@"
     fi
 }
 
@@ -359,6 +381,8 @@ if [ "$USB" = 1 ]; then
     fi
     command -v lsusb >/dev/null 2>&1 || fail "lsusb fehlt (Paket usbutils)."
     lsusb -d 734c:5580 >/dev/null 2>&1 || fail "TBS5580 (734c:5580) ist am USB-Bus nicht sichtbar."
+fi
+if [ "$has_tuner" = 1 ]; then
     modules="xhci_pci $modules"
 fi
 viewer_mode=0
@@ -379,7 +403,7 @@ dependencies="$(
     done
 )" || exit 1
 
-if [ "$USB" = 1 ]; then
+if [ "$has_tuner" = 1 ]; then
     for firmware in $TBS_FIRMWARE; do
         find_firmware "$firmware" >/dev/null || fail "TBS-Firmware fehlt: $firmware"
     done
@@ -392,6 +416,8 @@ set -- qemu-system-x86_64 -no-user-config -nodefaults -accel "$accel" -cpu "$cpu
     -append "${CMDLINE:+$CMDLINE }console=ttyS0,115200 rdinit=/init oops=panic panic=1"
 if [ "$USB" = 1 ]; then
     set -- "$@" -device qemu-xhci,id=sat-usb
+elif [ -n "$VFIO_CONTROLLER" ]; then
+    set -- "$@" -machine q35 -device "vfio-pci,host=$VFIO_CONTROLLER"
 fi
 if [ "$viewer_mode" = 1 ]; then
     if [ "$MODE" = run ]; then
@@ -488,14 +514,14 @@ printf '%s\n' "$dependencies" | sed -n '/^insmod /{s/^insmod //;s/[[:blank:]]*$/
         relative="${module_file#*/lib/modules/$RELEASE/}"
         [ "$relative" != "$module_file" ] || fail "Unerwarteter Modulpfad: $module_file"
         copy_file "$module_file" "/lib/modules/$RELEASE/$relative"
-        if [ "$USB" = 1 ]; then
+        if [ "$has_tuner" = 1 ]; then
             modinfo -F firmware "$module_file" |
                 while IFS= read -r firmware; do
                     copy_firmware "$firmware"
                 done
         fi
     done
-if [ "$USB" = 1 ]; then
+if [ "$has_tuner" = 1 ]; then
     for firmware in $TBS_FIRMWARE; do
         copy_firmware "$firmware"
     done
@@ -505,7 +531,7 @@ depmod -b "$stage" "$RELEASE"
 
 {
     printf '#!/bin/sh\nexpected_release=%s\nmodules="%s"\nusb=%s\nviewer=%s\n' \
-        "$RELEASE" "$modules" "$USB" "$viewer_mode"
+        "$RELEASE" "$modules" "$has_tuner" "$viewer_mode"
     cat <<'GUEST'
 export PATH=/bin
 report() {
@@ -609,6 +635,9 @@ fi
 if [ "$viewer_mode" = 1 ]; then
     set -- --http-port "$WEB_PORT" "$@"
 fi
+if [ -n "$VFIO_CONTROLLER" ]; then
+    check_controller
+fi
 vm_status=0
 python3 "$runner" "$@" || vm_status=$?
 [ -f "$log" ] || exit "$vm_status"
@@ -637,7 +666,7 @@ fi
 if ! printf '%s\n' "$records" | grep -qx "passed"; then
     fail "Der Gast hat die Prüfung nicht erfolgreich beendet. Details stehen im Mitschnitt."
 fi
-if [ "$USB" = 1 ]; then
+if [ "$has_tuner" = 1 ]; then
     echo "DVB-S/S2-Frontend im Gast: /dev/dvb/adapter0/frontend1"
 else
     echo "Alle Module im Gast geladen. USB-Durchreichung war deaktiviert."
