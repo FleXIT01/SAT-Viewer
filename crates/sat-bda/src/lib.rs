@@ -2,7 +2,8 @@ use sat_core::error::{Error, Result};
 use sat_core::model::{DeliverySystem, LockInfo, Modulation, Polarization, Transponder};
 use sat_core::tuner::{AdapterInfo, Tuner, TunerCapabilities};
 
-pub const DVBS_NETWORK_PROVIDER: &str = "{B2B0B2A8-...}";
+#[cfg(windows)]
+mod devices;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuningSpace {
@@ -41,8 +42,9 @@ pub struct BdaTuneRequest {
     pub tune_request_clsid: String,
 }
 
-pub const BDA_DVBS_TUNE_REQUEST_CLSID: &str = "{B2B0B2A9-0E42-4C55-A1E0-4BD3A1DC0AB7}";
-pub const BDA_DVBS_NETWORK_PROVIDER: &str = "{B2B0B2A8-0E42-4C55-A1E0-4BD3A1DC0AB7}";
+pub const BDA_DVBS_TUNE_REQUEST_CLSID: &str = "{15D6504A-5494-499C-886C-973C9E53B9F1}";
+pub const BDA_DVBS_NETWORK_PROVIDER: &str = "{FA4B375A-45B4-4D45-8440-263957B11623}";
+pub const DVBS_NETWORK_PROVIDER: &str = BDA_DVBS_NETWORK_PROVIDER;
 
 impl BdaTuneRequest {
     pub fn from_transponder(transponder: &Transponder) -> Self {
@@ -133,7 +135,14 @@ impl Tuner for BdaTuner {
 }
 
 pub fn enumerate_adapters() -> Vec<AdapterInfo> {
-    Vec::new()
+    try_enumerate_adapters().unwrap_or_default()
+}
+
+pub fn try_enumerate_adapters() -> Result<Vec<AdapterInfo>> {
+    #[cfg(windows)]
+    return devices::enumerate();
+    #[cfg(not(windows))]
+    Ok(Vec::new())
 }
 
 pub fn platform_name() -> &'static str {
@@ -186,6 +195,7 @@ mod tests {
     fn unsupported_backend_reports_clearly() {
         let error = BdaTuner::open("anything").unwrap_err();
         assert!(matches!(error, Error::Unsupported(_)));
+        #[cfg(not(windows))]
         assert!(enumerate_adapters().is_empty());
         assert_eq!(
             BdaTuner::probe_status(),

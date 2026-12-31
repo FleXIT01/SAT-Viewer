@@ -19,3 +19,6 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sat-linuxdvb = { path = "../sat-linuxdvb" }
+
+[target.'cfg(windows)'.dependencies]
+sat-bda = { path = "../sat-bda" }

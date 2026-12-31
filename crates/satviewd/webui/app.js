@@ -26,6 +26,7 @@ const ui = {
   overlay: el("player-overlay"),
   nowPlaying: el("now-playing"),
   stop: el("stop"),
+  live: el("live"),
   fullscreen: el("fullscreen"),
   external: el("external"),
   epgList: el("epg-list"),
@@ -208,35 +209,71 @@ async function setFlags(id, flags) {
   }
 }
 
-function attachBuffer(mediaSource, mime) {
+const TIMESHIFT_SECONDS = 60;
+const MAX_PENDING_FRAGMENTS = 256;
+
+function bufferedRange() {
+  const ranges = ui.video.buffered;
+  if (!ranges.length) return null;
+  const last = ranges.length - 1;
+  return { start: ranges.start(last), end: ranges.end(last) };
+}
+
+function attachBuffer(mediaSource, mime, player) {
   const sourceBuffer = mediaSource.addSourceBuffer(mime);
   const queue = [];
-  let busy = false;
+  let retainedSeconds = TIMESHIFT_SECONDS;
+
+  const fail = () => {
+    if (state.player !== player) return;
+    stopPlayback();
+    message("Der Browser konnte den Live-Puffer nicht fortsetzen.", "error");
+  };
+
+  const trim = (seconds) => {
+    const ranges = sourceBuffer.buffered;
+    if (!ranges.length) return false;
+    const cutoff = ranges.end(ranges.length - 1) - seconds;
+    if (cutoff - ranges.start(0) < 2) return false;
+    sourceBuffer.remove(0, cutoff);
+    return true;
+  };
+
   const pump = () => {
-    if (busy || sourceBuffer.updating || queue.length === 0) return;
-    const chunk = queue.shift();
-    busy = true;
+    if (state.player !== player || sourceBuffer.updating) return;
     try {
-      sourceBuffer.appendBuffer(chunk);
+      if (trim(retainedSeconds) || !queue.length) return;
+      sourceBuffer.appendBuffer(queue[0]);
+      queue.shift();
     } catch (error) {
-      queue.unshift(chunk);
-      busy = false;
-      if (error.name === "QuotaExceededError") {
-        const current = ui.video.currentTime;
-        if (sourceBuffer.buffered.length && current > 25) {
-          sourceBuffer.remove(0, current - 10);
-        }
+      if (error.name === "QuotaExceededError" && retainedSeconds > 10) {
+        retainedSeconds = Math.max(10, Math.floor(retainedSeconds / 2));
+        if (trim(retainedSeconds)) return;
       }
+      fail();
     }
   };
+
   sourceBuffer.addEventListener("updateend", () => {
-    busy = false;
+    if (state.player !== player) return;
+    const ranges = ui.video.buffered;
+    ui.live.disabled = !ranges.length;
+    if (ranges.length && ui.video.readyState > 0 && ui.video.currentTime < ranges.start(0)) {
+      ui.video.currentTime = ranges.start(0);
+    }
     pump();
   });
-  sourceBuffer.addEventListener("error", () => {
-    busy = false;
-  });
-  return { sourceBuffer, queue, pump };
+  sourceBuffer.addEventListener("error", fail);
+
+  return (fragment) => {
+    if (state.player !== player) return;
+    if (queue.length >= MAX_PENDING_FRAGMENTS) {
+      fail();
+      return;
+    }
+    queue.push(fragment);
+    pump();
+  };
 }
 
 function stopPlayback() {
@@ -254,6 +291,7 @@ function stopPlayback() {
   ui.video.load();
   ui.overlay.classList.remove("hidden");
   ui.stop.disabled = true;
+  ui.live.disabled = true;
   ui.fullscreen.disabled = true;
   ui.external.disabled = !state.current;
   ui.nowPlaying.textContent = "–";
@@ -346,16 +384,12 @@ async function startPlayback(service) {
 
   const buffers = {};
   if (header.video) {
-    const buffer = attachBuffer(mediaSource, header.video.mime);
-    buffer.queue.push(base64ToBytes(header.video.init));
-    buffers[0] = buffer;
-    buffer.pump();
+    buffers[0] = attachBuffer(mediaSource, header.video.mime, player);
+    buffers[0](base64ToBytes(header.video.init));
   }
   if (header.audio) {
-    const buffer = attachBuffer(mediaSource, header.audio.mime);
-    buffer.queue.push(base64ToBytes(header.audio.init));
-    buffers[1] = buffer;
-    buffer.pump();
+    buffers[1] = attachBuffer(mediaSource, header.audio.mime, player);
+    buffers[1](base64ToBytes(header.audio.init));
   }
 
   ui.overlay.classList.add("hidden");
@@ -380,10 +414,7 @@ async function startPlayback(service) {
         const payload = pending.slice(5, 5 + length);
         pending = pending.slice(5 + length);
         const target = buffers[tag];
-        if (target) {
-          target.queue.push(payload);
-          target.pump();
-        }
+        if (target) target(payload);
       }
       const { value, done } = await reader.read();
       if (done) break;
@@ -398,6 +429,7 @@ async function startPlayback(service) {
     URL.revokeObjectURL(player.url);
     state.player = null;
     ui.stop.disabled = true;
+    ui.live.disabled = true;
   }
 }
 
@@ -737,6 +769,12 @@ ui.search.addEventListener("input", () => {
 });
 
 ui.stop.addEventListener("click", stopPlayback);
+ui.live.addEventListener("click", () => {
+  const range = bufferedRange();
+  if (!range) return;
+  ui.video.currentTime = Math.max(range.start, range.end - 0.5);
+  void ui.video.play().catch(() => {});
+});
 ui.external.addEventListener("click", playExternal);
 ui.fullscreen.addEventListener("click", () => {
   if (ui.video.requestFullscreen) ui.video.requestFullscreen();

@@ -5,8 +5,8 @@ TBS5580 als Zielhardware. Verschlüsselte Programme (z. B. ORF) laufen ausschlie
 CI/CAM-Modul mit gültiger Karte; SAT-Viewer selbst entschlüsselt nichts.
 
 **Status: Prototyp 0.1.** Für Linux gibt es einen VM-Starter für die TBS5580. Der Windows-Pfad (BDA)
-ist als Gerüst vorhanden. Die Weboberfläche zeigt das laufende Programm direkt im Browser (MPEG-TS wird im
-Daemon zu fragmented MP4 umgepackt und über Media Source Extensions abgespielt). Ein externer Player bleibt
+listet die in Windows registrierten BDA-Tuner auf. Tuning und Empfang sind offen.
+Die Weboberfläche zeigt das laufende Programm direkt im Browser (MPEG-TS wird im Daemon zu fragmented MP4 umgepackt und über Media Source Extensions abgespielt). Ein externer Player bleibt
 als Ausweichweg für Formate, die der Browser nicht kann.
 
 ## Hardwarebetrieb der TBS5580 ausgesetzt
@@ -20,7 +20,8 @@ Die Host-Prüfung liest den Kernel- und USB-Zustand, ohne eine VM zu starten:
 ```
 
 Einstellungen, Senderliste, Timer und Aufnahmen aus vorherigen Läufen liegen unter
-`/var/lib/satviewer-vm`.
+`/var/lib/satviewer-vm`. `./scripts/sat-viewer.sh --ohne-tuner` startet die Oberfläche im
+Gast mit einem eigenen Testdatenverzeichnis.
 
 ## Was funktioniert
 
@@ -31,6 +32,7 @@ Einstellungen, Senderliste, Timer und Aufnahmen aus vorherigen Läufen liegen un
 | Senderdatenbank | implementiert: JSON, Zusammenführung, Suche, LCN |
 | Live-Streaming | implementiert: PID-Filter → DVR → HTTP (`/stream/<id>`, MPEG-TS) |
 | Videobild im Browser | implementiert: Remuxer MPEG-TS → fragmented MP4 (`/mse/<id>`), Wiedergabe über MSE |
+| Zeitversetzte Browser-Wiedergabe | Pause, Zurückspulen im Live-Puffer und Rückkehr zum Live-Bild. Bis zu rund einer Minute, abhängig vom verfügbaren Browserspeicher. |
 | Aufnahme | implementiert: `.ts` auf Platte, zeitbegrenzt oder bis Abbruch, Start/Stopp per Weboberfläche |
 | Timer | implementiert: Anlegen aus der Senderliste oder aus dem EPG, Hintergrundprüfung alle 15 s |
 | EPG | implementiert: EIT-Auswertung (Present/Following) für den gewählten Sender |
@@ -38,7 +40,7 @@ Einstellungen, Senderliste, Timer und Aufnahmen aus vorherigen Läufen liegen un
 | Einstellungen | implementiert: Weboberfläche und `GET`/`PUT /api/config` |
 | CI/CAM (ORF) | implementiert: CI-Slot- und Modulstatus über `/dev/dvb/adapterN/ca0`, EN-50221-Codec |
 | Weboberfläche + HTTP-API | implementiert: Player, Senderliste, EPG, Timer, Aufnahmen, Einstellungen |
-| Tuner-Anbindung Windows (DirectShow/BDA) | **Gerüst**: Tuning-Parameter-Abbildung vorhanden, COM-Anbindung offen |
+| Tuner-Anbindung Windows (DirectShow/BDA) | Registrierte BDA-Tuner werden aufgelistet. Tuning und Empfang sind offen. |
 
 ## Hardware
 
@@ -154,7 +156,7 @@ Base64-Init-Segmente je Track), danach Frames im Format `[Track 0=Video, 1=Audio
 
 Vier Crates: `sat-core` (Modelle, DVB-SI-Parser, Scan-Logik, Senderdatenbank, EN-50221-Codec, ohne
 Plattformcode), `sat-linuxdvb` (LinuxDVB-Anbindung über ioctl, DVBv5-Properties, Demux, DVR, CA-Gerät),
-`sat-bda` (Windows-Gerüst: Abbildung der Tuning-Parameter auf BDA-Tunerequests), `satviewd` (Daemon mit
+`sat-bda` (Windows: BDA-Geräteliste und Abbildung der Tuning-Parameter), `satviewd` (Daemon mit
 CLI, HTTP-API und Weboberfläche). Hardware wird hinter den Traits `Tuner`, `SectionSource` und
 `TransportStream` gekapselt; alles Protokollnahe ist ohne Hardware testbar.
 
@@ -174,8 +176,7 @@ Vollständige Beschreibung: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md). Nächste
 - **Hardware-Stand:** Eine echte TBS5580 hat im VM-Gast den CI-Schacht und das Satelliten-Frontend
   registriert. Die Prüfung von Sendersuchlauf, Live-Empfang und Betrieb mit einem CAM am Sat-Anschluss
   steht aus.
-- **Windows ist offen:** `sat-bda` bildet Tuning-Parameter ab und meldet sonst klar „nicht implementiert“.
-  Der Daemon läuft unter Windows, die Tuner-Anbindung fehlt.
+- **Windows:** `sat-bda` listet registrierte BDA-Tuner auf. Das Einstellen und Auslesen eines Senders sind offen.
 - **Browser-Player nur für H.264/AAC:** HEVC, UHD und exotische Codecs laufen nicht über den Remuxer;
   dort bleibt der externe Player (mpv/VLC) der Weg. Der Browser entscheidet selbst, ob er den Codec
   dekodieren kann – die Oberfläche zeigt es an.

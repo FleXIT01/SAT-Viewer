@@ -483,6 +483,16 @@ mod imp {
     ) -> Result<StreamSummary> {
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let video_pid = service.video_pid();
+        if service
+            .streams
+            .iter()
+            .any(|stream| Some(stream.pid) == video_pid && stream.stream_type == 0x24)
+        {
+            return Err(Error::Unsupported(
+                "Dieser Sender liefert HEVC. Wähle „Im externen Player“ für den Originalstream."
+                    .into(),
+            ));
+        }
         let audio_pid = service.audio_pids().first().copied();
         if video_pid.is_none() && audio_pid.is_none() {
             return Err(Error::Tuner(
@@ -516,27 +526,25 @@ mod imp {
         let mut audio_init: Option<Vec<u8>> = None;
         let mut queued: Vec<(TrackKind, Vec<u8>)> = Vec::new();
         let wait_started = std::time::Instant::now();
-        let mut last_packet = wait_started;
+        let mut last_media = wait_started;
         let need_video = video_pid.is_some();
         let need_audio = audio_pid.is_some();
         'stream: loop {
+            if header_sent && last_media.elapsed() >= std::time::Duration::from_secs(5) {
+                return Err(Error::Timeout(
+                    "Der Sender liefert keine abspielbaren Mediensegmente mehr".into(),
+                ));
+            }
+            if !header_sent && wait_started.elapsed() >= std::time::Duration::from_secs(10) {
+                return Err(Error::Timeout(format!(
+                    "Kein abspielbares Bild oder Ton für {}. Prüfe Empfang, Medienformat und bei verschlüsselten Sendern das CI/CAM-Modul.",
+                    service.display_name()
+                )));
+            }
             let read = {
                 use sat_core::tuner::TransportStream;
                 dvr.read_chunk(&mut buffer)?
             };
-            if read == 0 {
-                if header_sent && last_packet.elapsed() >= std::time::Duration::from_secs(5) {
-                    return Err(Error::Timeout("Transportstrom ist unterbrochen".into()));
-                }
-                if !header_sent && wait_started.elapsed() > std::time::Duration::from_secs(10) {
-                    return Err(Error::Timeout(format!(
-                        "Kein verwertbarer Datenstrom für {} – verschlüsselt ohne CAM oder kein Empfang?",
-                        service.display_name()
-                    )));
-                }
-                continue;
-            }
-            last_packet = std::time::Instant::now();
             total += read as u64;
             let mut outputs = Vec::new();
             remuxer.push_ts(&buffer[..read], &mut outputs);
@@ -551,6 +559,7 @@ mod imp {
                             if !sink(&media_frame(track, &data))? {
                                 break 'stream;
                             }
+                            last_media = std::time::Instant::now();
                         } else if queued.len() < 64 {
                             queued.push((track, data));
                         }
@@ -570,6 +579,7 @@ mod imp {
                         break 'stream;
                     }
                     header_sent = true;
+                    last_media = std::time::Instant::now();
                     for (track, data) in queued.drain(..) {
                         if !sink(&media_frame(track, &data))? {
                             break 'stream;
@@ -630,6 +640,20 @@ mod imp {
                            die Tuner-Anbindung fehlt.";
 
     pub fn probe(_config: &Config) -> Result<Vec<AdapterReport>> {
+        #[cfg(windows)]
+        return Ok(sat_bda::try_enumerate_adapters()?
+            .into_iter()
+            .map(|adapter| AdapterReport {
+                index: adapter.index,
+                name: adapter.name,
+                frontend_count: adapter.frontend_count,
+                demux_count: adapter.demux_count,
+                dvr_count: adapter.dvr_count,
+                ca_slot_count: adapter.ca_slot_count,
+                frontends: Vec::new(),
+            })
+            .collect());
+        #[cfg(not(windows))]
         Ok(Vec::new())
     }
 
