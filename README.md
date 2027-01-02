@@ -9,10 +9,10 @@ listet die in Windows registrierten BDA-Tuner auf. Tuning und Empfang sind offen
 Die Weboberfläche zeigt das laufende Programm direkt im Browser (MPEG-TS wird im Daemon zu fragmented MP4 umgepackt und über Media Source Extensions abgespielt). Ein externer Player bleibt
 als Ausweichweg für Formate, die der Browser nicht kann.
 
-## Hardwarebetrieb der TBS5580 ausgesetzt
+## TBS5580 unter Linux
 
-Nach einem Stillstand des Linux-Hosts sind der Viewer-Start mit der physischen TBS5580 und die
-reguläre USB-Durchreichung gesperrt. Bis zur Klärung die Box vom betroffenen Rechner getrennt lassen.
+Nach einem Stillstand des Linux-Hosts sind die Installation und das Laden der TBS-Treiber am Host
+gesperrt. Der reguläre Start mit Hardware bleibt ausgesetzt.
 Die Host-Prüfung liest den Kernel- und USB-Zustand, ohne eine VM zu starten:
 
 ```bash
@@ -22,6 +22,10 @@ Die Host-Prüfung liest den Kernel- und USB-Zustand, ohne eine VM zu starten:
 Einstellungen, Senderliste, Timer und Aufnahmen aus vorherigen Läufen liegen unter
 `/var/lib/satviewer-vm`. `./scripts/sat-viewer.sh --ohne-tuner` startet die Oberfläche im
 Gast mit einem eigenen Testdatenverzeichnis.
+
+Die [USB-Vorprüfung](docs/HARDWARE.md#usb-einzelgerät-testen) findet die Box unabhängig
+vom Anschluss. Der experimentelle Einzelgerätetest ist mit einem verbleibenden Risiko
+für den Host verbunden.
 
 ## Was funktioniert
 
@@ -89,9 +93,9 @@ Ohne Installation funktioniert jeder Befehl auch über `cargo run --release -- <
 
 ```bash
 satviewd doctor                    # Treiber, Firmware, Geräte und Rechte prüfen
-satviewd drivers                   # erklärt den Treiberweg (--script: eingebettetes Skript)
+satviewd drivers                   # erklärt den Gast-Build (--script: eingebettetes Skript)
 satviewd probe                     # Adapter, Frontends, CI-Slots
-satviewd scan                      # Sendersuchlauf über alle bekannten Transponder
+satviewd scan                      # Netzwerksuchlauf inklusive neu erkannter Transponder
 satviewd scan --mode=config        # nur die Starttransponder aus der Konfiguration
 satviewd services                  # Senderliste (LCN, Name, Satellit, Transponder, Flags)
 satviewd status                    # Lock, SNR, CI-Modul, Player
@@ -146,7 +150,7 @@ fragmented MP4. Der Browser hängt die Daten über Media Source Extensions an ei
 Übertragen wird ein einfaches eigenes Protokoll: eine Kopfzeile als JSON (Mime-Typ, Auflösung,
 Base64-Init-Segmente je Track), danach Frames im Format `[Track 0=Video, 1=Audio][Länge u32][Daten]`.
 
-- Unterstützt werden **H.264** und **AAC-LC**, also die Regel bei DVB-S/S2 (SD und HD).
+- Unterstützt werden **H.264**, **AAC-LC** und **MPEG Layer II**. Der Daemon wandelt MP2 für den Browser in AAC-LC um.
 - **HEVC/H.265 und UHD** kann der Remuxer nicht, dort meldet die Oberfläche das und bietet den
   externen Player an.
 - Kommt innerhalb von vier Sekunden kein verwertbarer Datenstrom (kein Lock, kein Empfang), antwortet
@@ -177,7 +181,7 @@ Vollständige Beschreibung: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md). Nächste
   registriert. Die Prüfung von Sendersuchlauf, Live-Empfang und Betrieb mit einem CAM am Sat-Anschluss
   steht aus.
 - **Windows:** `sat-bda` listet registrierte BDA-Tuner auf. Das Einstellen und Auslesen eines Senders sind offen.
-- **Browser-Player nur für H.264/AAC:** HEVC, UHD und exotische Codecs laufen nicht über den Remuxer;
+- **Browser-Player für H.264 mit AAC oder MP2:** HEVC, UHD und exotische Codecs laufen nicht über den Remuxer;
   dort bleibt der externe Player (mpv/VLC) der Weg. Der Browser entscheidet selbst, ob er den Codec
   dekodieren kann – die Oberfläche zeigt es an.
 - **Ein Tuner gleichzeitig:** Wiedergabe, Aufnahme und EPG-Abfrage teilen sich den Tuner; läuft etwas,

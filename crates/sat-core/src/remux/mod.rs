@@ -1,6 +1,7 @@
 pub mod aac;
 pub mod avc;
 pub mod boxes;
+mod mp2;
 pub mod pes;
 
 use aac::{esds_payload, parse_adts};
@@ -110,6 +111,7 @@ pub struct Remuxer {
     demuxer: PidDemuxer,
     video_pid: Option<u16>,
     audio_pid: Option<u16>,
+    mp2: Option<mp2::Mp2Audio>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
     sps_info: Option<SpsInfo>,
@@ -119,6 +121,7 @@ pub struct Remuxer {
     video_samples: Vec<Sample>,
     audio_samples: Vec<Sample>,
     origin: Option<u64>,
+    first_video_pts: Option<u64>,
     description: StreamDescription,
     video_init_written: bool,
     audio_init_written: bool,
@@ -134,6 +137,7 @@ impl Remuxer {
             demuxer: PidDemuxer::new(pids),
             video_pid,
             audio_pid,
+            mp2: None,
             sps: None,
             pps: None,
             sps_info: None,
@@ -143,6 +147,7 @@ impl Remuxer {
             video_samples: Vec::new(),
             audio_samples: Vec::new(),
             origin: None,
+            first_video_pts: None,
             description: StreamDescription::default(),
             video_init_written: false,
             audio_init_written: false,
@@ -150,6 +155,11 @@ impl Remuxer {
             audio_sequence: 0,
             dropped: 0,
         }
+    }
+
+    pub fn enable_mpeg_audio(&mut self) -> crate::error::Result<()> {
+        self.mp2 = Some(mp2::Mp2Audio::new()?);
+        Ok(())
     }
 
     pub fn description(&self) -> &StreamDescription {
@@ -232,9 +242,12 @@ impl Remuxer {
                 return;
             }
             self.origin = Some(dts);
+            self.first_video_pts = Some(pts);
         }
         let base = self.origin.unwrap();
-        if dts < base {
+        // A DVB open GOP can start with B pictures that still depend on the
+        // preceding GOP. They are decoded after the I picture but shown before it.
+        if dts < base || self.first_video_pts.is_some_and(|first| pts < first) {
             self.dropped += 1;
             return;
         }
@@ -252,7 +265,17 @@ impl Remuxer {
         let Some(pts) = packet.pts else {
             return;
         };
-        let frames = parse_adts(&packet.payload);
+        let converted;
+        let (pts, data) = if let Some(mp2) = &mut self.mp2 {
+            let Some((start, encoded)) = mp2.convert(pts, &packet.payload) else {
+                return;
+            };
+            converted = encoded;
+            (start, converted.as_slice())
+        } else {
+            (pts, packet.payload.as_slice())
+        };
+        let frames = parse_adts(data);
         if frames.is_empty() {
             return;
         }
@@ -266,6 +289,9 @@ impl Remuxer {
             channels: self.audio_channels,
         });
         if self.origin.is_none() {
+            if self.video_pid.is_some() {
+                return;
+            }
             self.origin = Some(pts);
         }
         let base = self.origin.unwrap();
@@ -292,7 +318,7 @@ impl Remuxer {
         let video_span = span(&self.video_samples);
         let audio_span = span(&self.audio_samples);
         if video_span >= FRAGMENT_TARGET
-            || audio_span >= FRAGMENT_TARGET
+            || audio_span >= 2 * u64::from(self.audio_rate)
             || self.video_samples.len() > MAX_BUFFERED_FRAMES
         {
             self.flush_video(out);

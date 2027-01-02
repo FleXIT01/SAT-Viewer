@@ -186,18 +186,24 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             };
             let mode = query_param(&request.query, "mode").unwrap_or_else(|| "stored".to_string());
             let config = state.config();
-            let mut database = state.database.lock().unwrap();
+            let mut scanned_database = state.database.lock().unwrap().clone();
             let transponders = match mode.as_str() {
                 "config" => config.transponders.clone(),
-                _ => backend::scan_sources(&config, &database),
+                _ => backend::scan_sources(&config, &scanned_database),
             };
-            let mut scanned_database = database.clone();
-            let report = backend::scan(
-                &config,
-                &transponders,
-                &ScanOptions::default(),
-                &mut scanned_database,
-            );
+            let options = ScanOptions {
+                collect_nit: mode != "config",
+                ..ScanOptions::default()
+            };
+            let report = backend::scan(&config, &transponders, &options, &mut scanned_database);
+            let mut database = state.database.lock().unwrap();
+            for service in &database.services {
+                scanned_database.set_flags(
+                    service.id,
+                    Some(service.favorite),
+                    Some(service.hidden),
+                );
+            }
             if let Err(error) = scanned_database.save(&config.database_path()) {
                 return send_json(
                     &mut stream,
@@ -583,14 +589,15 @@ fn stream_ts(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resul
         Err(_) => {
             return send_text(
                 stream,
-                503,
-                "Es läuft bereits eine Wiedergabe oder Aufnahme. Die TBS5580 liefert pro Tuner einen Transportstrom.",
+                409,
+                "Der Tuner ist noch belegt. Beende die laufende Wiedergabe oder Aufnahme.",
             )
         }
     };
     let config = state.config();
     let mut started = false;
     let mut failure = None;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let result = backend::stream_service(&config, &service, &mut |chunk| {
         if !started {
             if stream
@@ -632,14 +639,15 @@ fn stream_mse(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resu
         Err(_) => {
             return send_text(
                 stream,
-                503,
-                "Es läuft bereits eine Wiedergabe oder Aufnahme. Die TBS5580 liefert pro Tuner einen Transportstrom.",
+                409,
+                "Der Tuner ist noch belegt. Beende die laufende Wiedergabe oder Aufnahme.",
             )
         }
     };
     let config = state.config();
     let mut started = false;
     let mut failure = None;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let result = backend::stream_mse(&config, &service, &mut |chunk| {
         if !started {
             if stream
@@ -732,9 +740,18 @@ fn spawn_timer_worker(state: Arc<ServerState>) {
 
 fn status_json(state: &Arc<ServerState>) -> Value {
     let config = state.config();
-    let adapters = backend::probe(&config).unwrap_or_default();
-    let cam = backend::ci_slots(&config).unwrap_or_default();
-    let lock = backend::measure(&config).ok();
+    let guard = state.streaming.try_lock();
+    let (adapters, cam, lock) = if guard.is_ok() {
+        (
+            backend::probe(&config).unwrap_or_default(),
+            backend::ci_slots(&config).unwrap_or_default(),
+            backend::measure(&config).ok(),
+        )
+    } else {
+        (Vec::new(), Vec::new(), None)
+    };
+    let streaming = guard.is_err();
+    drop(guard);
     let player = player::detect_player(&config);
     let database = state.database.lock().unwrap();
     let recording = state.recording.lock().unwrap().is_some();
@@ -747,7 +764,7 @@ fn status_json(state: &Arc<ServerState>) -> Value {
         "services": database.services.len(),
         "updated_unix": database.updated_unix,
         "recording": recording,
-        "streaming": state.streaming.try_lock().is_err(),
+        "streaming": streaming,
         "config": {
             "adapter": config.adapter,
             "frontend": config.frontend,

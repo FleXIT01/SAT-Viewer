@@ -215,7 +215,34 @@ mod imp {
     use std::io::Write;
     use std::path::Path;
 
+    pub fn check_dvb_access() -> Result<()> {
+        check_tbs_driver(
+            Path::new("/sys/module/dvb_usb_tbs5580"),
+            Path::new("/run/satviewer-tuner-guest"),
+        )
+    }
+
+    fn check_tbs_driver(module: &Path, guest_marker: &Path) -> Result<()> {
+        if module.try_exists()? && !guest_marker.is_file() {
+            return Err(Error::Unsupported(
+                "TBS5580-Treiber im Host geladen. DVB-Zugriff nach einem Host-Stillstand gesperrt."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_loaded_host_driver_but_allows_tuner_guest() {
+        let module = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let missing = module.join("missing-tbs-test-path");
+        assert!(check_tbs_driver(&missing, &missing).is_ok());
+        assert!(check_tbs_driver(module, &missing).is_err());
+        assert!(check_tbs_driver(module, &module.join("Cargo.toml")).is_ok());
+    }
+
     pub fn probe(_config: &Config) -> Result<Vec<AdapterReport>> {
+        check_dvb_access()?;
         let root = Path::new(DEFAULT_ROOT);
         let mut reports = Vec::new();
         for adapter in sat_linuxdvb::enumerate_adapters(root) {
@@ -271,12 +298,14 @@ mod imp {
     }
 
     pub fn measure(config: &Config) -> Result<LockReport> {
+        check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let frontend = Frontend::open_read_only(&layout.frontend(config.frontend))?;
         frontend.lock_info().map(LockReport::from)
     }
 
     pub fn tune(config: &Config, transponder: &Transponder) -> Result<LockReport> {
+        check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
         tune_for_lock(&mut tuner, transponder).map(LockReport::from)
@@ -305,6 +334,7 @@ mod imp {
     }
 
     pub fn ci_slots(config: &Config) -> Result<Vec<CamReport>> {
+        check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         Ok(layout
             .ci_slots()?
@@ -325,16 +355,40 @@ mod imp {
         database: &mut ChannelDatabase,
     ) -> ScanReport {
         let mut report = ScanReport::default();
+        if let Err(error) = check_dvb_access() {
+            report.errors.push(error.to_string());
+            return report;
+        }
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let now = sat_core::scan::now();
-        for transponder in transponders {
+        let mut pending = std::collections::VecDeque::from(transponders.to_vec());
+        let mut known = transponders
+            .iter()
+            .map(Transponder::key)
+            .collect::<std::collections::HashSet<_>>();
+        let mut scan_options = options.clone();
+        while let Some(transponder) = pending.pop_front() {
             report.scanned_transponders += 1;
-            let outcome = scan_one(config, &layout, transponder, options);
+            let outcome = scan_one(config, &layout, &transponder, &scan_options);
             match outcome {
                 Ok(outcome) => {
                     report.locked_transponders += 1;
                     report.discovered_services += outcome.services.len();
-                    report.discovered_transponders += outcome.discovered_transponders.len();
+                    for discovered in &outcome.discovered_transponders {
+                        if discovered.orbital_position_tenths != transponder.orbital_position_tenths
+                            || !(10_700_000_000..=12_750_000_000).contains(&discovered.frequency_hz)
+                            || !(1_000_000..=45_000_000).contains(&discovered.symbol_rate)
+                            || known.len() >= 256
+                            || !known.insert(discovered.key())
+                        {
+                            continue;
+                        }
+                        pending.push_back(discovered.clone());
+                        report.discovered_transponders += 1;
+                    }
+                    if !outcome.discovered_transponders.is_empty() {
+                        scan_options.collect_nit = false;
+                    }
                     if let Some(name) = &outcome.network_name {
                         if !report.network_names.iter().any(|known| known == name) {
                             report.network_names.push(name.clone());
@@ -370,6 +424,7 @@ mod imp {
         service: &Service,
         sink: &mut StreamSink<'_>,
     ) -> Result<StreamSummary> {
+        check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
         let lock = tune_for_lock(&mut tuner, &service.transponder)?;
@@ -413,6 +468,7 @@ mod imp {
     pub fn epg_for(config: &Config, service: &Service) -> Result<Vec<EpgEntry>> {
         use sat_core::psi;
         use sat_core::tuner::SectionSource;
+        check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
         let lock = tune_for_lock(&mut tuner, &service.transponder)?;
@@ -481,19 +537,24 @@ mod imp {
         service: &Service,
         sink: &mut StreamSink<'_>,
     ) -> Result<StreamSummary> {
+        check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let video_pid = service.video_pid();
         if service
             .streams
             .iter()
-            .any(|stream| Some(stream.pid) == video_pid && stream.stream_type == 0x24)
+            .any(|stream| Some(stream.pid) == video_pid && stream.stream_type != 0x1b)
         {
             return Err(Error::Unsupported(
-                "Dieser Sender liefert HEVC. Wähle „Im externen Player“ für den Originalstream."
+                "Dieser Sender liefert kein H.264-Bild. Wähle „Im externen Player“ für den Originalstream."
                     .into(),
             ));
         }
-        let audio_pid = service.audio_pids().first().copied();
+        let audio = service
+            .streams
+            .iter()
+            .find(|stream| matches!(stream.stream_type, 0x03 | 0x04 | 0x0f));
+        let audio_pid = audio.map(|stream| stream.pid);
         if video_pid.is_none() && audio_pid.is_none() {
             return Err(Error::Tuner(
                 "Für diesen Sender sind weder Video- noch Audio-PIDs bekannt; bitte Sendersuchlauf wiederholen."
@@ -519,6 +580,9 @@ mod imp {
         let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
         let _devices = stream_filters(&layout.demux(config.demux_base), &pids)?;
         let mut remuxer = Remuxer::new(video_pid, audio_pid);
+        if audio.is_some_and(|stream| matches!(stream.stream_type, 0x03 | 0x04)) {
+            remuxer.enable_mpeg_audio()?;
+        }
         let mut buffer = vec![0u8; 188 * 512];
         let mut total = 0u64;
         let mut header_sent = false;

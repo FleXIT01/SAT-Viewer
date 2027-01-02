@@ -123,7 +123,7 @@ Bewusste Entscheidungen:
 - **HTTP-Status erst bei Daten.** Der Header wird erst gesendet, wenn der erste verwertbare Chunk fließt.
   Kommt innerhalb von vier Sekunden nichts (kein Lock, kein Empfang, kein Tuner), antwortet der Server mit
   503 und einer lesbaren Meldung statt mit einer leeren 200-Antwort.
-- **Grenze H.264/AAC.** HEVC, UHD und andere Codecs kann der Remuxer nicht; dort bleibt der externe
+- **H.264 mit AAC oder MP2.** MPEG Layer II wird für die Browserwiedergabe in AAC-LC umgewandelt. HEVC, UHD und andere Codecs kann der Remuxer nicht; dort bleibt der externe
   Player. Die Oberfläche erkennt das und bietet ihn an.
 
 ## Oberfläche, EPG, Timer

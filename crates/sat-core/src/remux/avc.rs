@@ -36,15 +36,25 @@ pub fn nal_unit_type(nal: &[u8]) -> u8 {
 }
 
 pub fn is_keyframe(nal_units: &[&[u8]]) -> bool {
-    nal_units.iter().any(|nal| nal_unit_type(nal) == 5)
+    if nal_units.iter().any(|nal| nal_unit_type(nal) == 5) {
+        return true;
+    }
+    // Some DVB broadcasters send non-IDR intra pictures at the start of a GOP.
+    let mut slices = nal_units.iter().filter(|nal| nal_unit_type(nal) == 1);
+    let mut intra = false;
+    for nal in &mut slices {
+        let mut bits = BitReader::new(&nal[1..]);
+        if bits.read_ue().is_none() || !matches!(bits.read_ue(), Some(2 | 7)) {
+            return false;
+        }
+        intra = true;
+    }
+    intra
 }
 
 pub fn to_avcc_sample(nal_units: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(nal_units.iter().map(|nal| nal.len() + 4).sum::<usize>());
     for nal in nal_units {
-        if nal.len() > 0xFFFF {
-            continue;
-        }
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         out.extend_from_slice(nal);
     }
@@ -81,7 +91,7 @@ impl<'a> BitReader<'a> {
         let mut zeros = 0;
         while self.read_bit()? == 0 {
             zeros += 1;
-            if zeros > 32 {
+            if zeros >= 32 {
                 return None;
             }
         }
@@ -351,6 +361,21 @@ pub mod tests {
         assert_eq!(sample[4], 0x65);
         assert_eq!(&sample[8..12], &[0, 0, 0, 3]);
         assert_eq!(sample[12], 0x41);
+    }
+
+    #[test]
+    fn non_idr_intra_picture_is_a_start_point() {
+        assert!(is_keyframe(&[&[0x41, 0xb8]]));
+        assert!(!is_keyframe(&[&[0x41, 0xb8], &[0x41, 0xc0]]));
+        assert!(!is_keyframe(&[&[0x67, 0x64], &[0x68, 0x80]]));
+    }
+
+    #[test]
+    fn avcc_preserves_large_hd_slices() {
+        let unit = vec![0x65; 100_000];
+        let sample = to_avcc_sample(&[&unit]);
+        assert_eq!(&sample[..4], &100_000u32.to_be_bytes());
+        assert_eq!(&sample[4..], unit);
     }
 
     #[test]

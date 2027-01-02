@@ -132,12 +132,7 @@ impl TsSectionReader {
                 return;
             }
         }
-        let mut payload = &packet[offset..];
-        let mut end = payload.len();
-        while end > 0 && payload[end - 1] == 0xFF {
-            end -= 1;
-        }
-        payload = &payload[..end];
+        let payload = &packet[offset..];
         if payload.is_empty() {
             return;
         }
@@ -268,14 +263,16 @@ mod tests {
     #[test]
     fn duplicate_packet_is_skipped() {
         let mut payload = vec![0x00];
-        let section = sample_section();
-        payload.extend_from_slice(&section[..4]);
+        let section = crate::psi::build_section(0x42, 1, 0, 0, 0, &[0xff; 220]).unwrap();
+        payload.extend_from_slice(&section[..183]);
         let mut reader = TsSectionReader::new([0u16]);
         let first = packet(0, true, 5, &payload);
         let sections_first = reader.feed(&first);
         assert!(sections_first.is_empty());
         let sections_again = reader.feed(&first);
         assert!(sections_again.is_empty());
+        let completed = reader.feed(&packet(0, false, 6, &section[183..]));
+        assert_eq!(completed[0].data, section);
     }
 
     #[test]

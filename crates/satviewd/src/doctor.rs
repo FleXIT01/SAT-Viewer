@@ -265,13 +265,13 @@ pub fn driver_steps(kernel: Option<(u32, u32)>) -> Vec<String> {
     let mut steps = vec![
         "Hostzustand lesen: ./scripts/tbs-test-vm.sh --host-status".to_string(),
         format!("Module für Kernel {version} im Gast ohne USB prüfen: sudo ./scripts/tbs-test-vm.sh --setup"),
-        "Physische USB-Durchreichung nach einem Host-Stillstand ausgesetzt.".to_string(),
+        "Host-Stillstand ungeklärt. USB-Vorprüfung ohne Gerätezugriff mit ./scripts/tbs-test-vm.sh --check --usb-test".to_string(),
     ];
     if kernel.map(kernel_too_new).unwrap_or(false) {
         steps.insert(
             0,
             format!(
-                "Kernel {version} ist neuer als der TBS-Quellstand ({}.{}); der Mini-Build uebersetzt nur den Geraetetreiber und die noetigen Bausteine",
+                "Kernel {version} ist neuer als der TBS-Quellstand ({}.{}); der Gast-Build verwendet ein zusammengehöriges DVB-USB-Modulpaar",
                 TBS_DRIVER_MAX_KERNEL.0, TBS_DRIVER_MAX_KERNEL.1
             ),
         );
@@ -482,10 +482,10 @@ mod collect {
             .unwrap_or_default();
         let tbs_state = module_state(&all_modules, &built, TBS_MODULE);
         checks.push(match tbs_state {
-            ModuleState::Loaded => Check::ok("TBS-Modul", format!("{TBS_MODULE} ist geladen")),
+            ModuleState::Loaded => Check::warn("TBS-Modul", format!("{TBS_MODULE} ist geladen")),
             ModuleState::Built => Check::warn(
                 "TBS-Modul",
-                format!("{TBS_MODULE} liegt im Host-Modulbaum und ist nicht geladen."),
+                format!("{TBS_MODULE} liegt im Host-Modulbaum und ist nicht geladen. Hostbetrieb ausgesetzt."),
             ),
             ModuleState::Missing => Check::fail(
                 "TBS-Modul",
@@ -525,7 +525,9 @@ mod collect {
 
         let root = PathBuf::from(sat_linuxdvb::DEFAULT_ROOT);
         let adapter_list = adapters(&root);
-        if adapter_list.is_empty() {
+        if let Err(error) = crate::backend::check_dvb_access() {
+            checks.push(Check::fail("Gerätedateien", error.to_string()));
+        } else if adapter_list.is_empty() {
             checks.push(Check::fail(
                 "Gerätedateien",
                 format!("kein /dev/dvb/adapter* vorhanden ({})", root.display()),
@@ -591,10 +593,6 @@ mod collect {
                         "Secure Boot",
                         "aktiv – selbst gebaute TBS-Module müssen signiert sein, sonst lädt der Kernel sie nicht",
                     ));
-                    steps.push(
-                        "Secure Boot: Module mit MOK signieren oder im BIOS deaktivieren (mokutil --sb-state zeigt den Zustand)"
-                            .to_string(),
-                    );
                 }
                 Some(false) => checks.push(Check::ok("Secure Boot", "aus, Module werden geladen")),
                 None => checks.push(Check::warn("Secure Boot", "Zustand nicht lesbar")),
@@ -619,15 +617,11 @@ mod collect {
         if needs_driver {
             steps.extend(driver_steps(version));
         }
-        if missing.is_empty() {
-            steps.retain(|step| !step.contains("tbs-tuner-firmwares"));
-        }
-        if box5580.is_none() {
+        if box5580.is_some() {
             steps.insert(
                 0,
-                format!(
-                    "Box am USB-Bus prüfen: lsusb -d {TBS5580_USB_ID} (die TBS5580 meldet sich als {TBS5580_USB_ID}). Steht nichts an: anderes Kabel und einen Port direkt am Mainboard nehmen, Netzteil der Box anschließen, dann satviewd doctor --verbose"
-                ),
+                "TBS5580 erkannt. Host-Treiber gesperrt. Der Einzelgerätetest ist experimentell."
+                    .to_string(),
             );
         }
         (checks, steps, usb)
@@ -818,10 +812,13 @@ mod tests {
             Check::ok("Kernel", "6.14"),
             Check::fail("Firmware", "dvb-usb-id5580.fw fehlt"),
         ];
-        let text = render(&checks, &["sudo modprobe dvb_usb_tbs5580".to_string()]);
+        let text = render(
+            &checks,
+            &["./scripts/tbs-test-vm.sh --host-status".to_string()],
+        );
         assert!(text.contains("Kernel"));
         assert!(text.contains("1 offener Punkt"));
-        assert!(text.contains("1. sudo modprobe dvb_usb_tbs5580"));
+        assert!(text.contains("1. ./scripts/tbs-test-vm.sh --host-status"));
     }
 
     #[test]
@@ -866,9 +863,7 @@ pub fn driver_summary(kernel: Option<(u32, u32)>) -> String {
     ));
     match kernel {
         Some(version) if kernel_too_new(version) => out.push_str(&format!(
-            "Kernel {}.{} ist neuer als der gepflegte TBS-Quellstand ({}.{} bis {}.{}). Der Mini-Build\n\
-             uebersetzt deshalb nur tbs5580.c gegen den laufenden Kernel und laesst dvb-core, V4L2 und\n\
-             media_build weg - genau dort brachen die bisherigen Versuche.\n\n",
+            "Kernel {}.{} ist neuer als der TBS-Quellstand ({}.{} bis {}.{}). Der Gast-Build verwendet tbs5580.c und den dazugehörigen DVB-USB-Kern.\n\n",
             version.0,
             version.1,
             TBS_DRIVER_MIN_KERNEL.0,
@@ -877,7 +872,7 @@ pub fn driver_summary(kernel: Option<(u32, u32)>) -> String {
             TBS_DRIVER_MAX_KERNEL.1
         )),
         Some(version) if kernel_supported(version) => out.push_str(&format!(
-            "Kernel {}.{} liegt im unterstuetzten Bereich, der Mini-Build sollte direkt durchlaufen.\n\n",
+            "Kernel {}.{} liegt im unterstuetzten Bereich des TBS-Quellstands. Der Build ist für den RAM-Gast vorgesehen.\n\n",
             version.0, version.1
         )),
         _ => out.push_str("Kernelversion unbekannt, das Skript prueft Header und Module selbst.\n\n"),
@@ -912,9 +907,11 @@ mod driver_tests {
         assert!(script.contains("--tbs-installer"));
         assert!(script.contains("--load"));
         assert!(script.contains("--remove"));
-        assert!(script.contains("blacklist dvb_usb_tbs5580"));
-        assert!(script.contains("vermagic"));
-        assert!(script.contains("dvb_usb_device_properties"));
+        assert!(script.contains("--build-only="));
+        assert!(!script.contains("modprobe "));
+        assert!(!script.contains("depmod "));
+        assert!(!script.contains("make install"));
+        assert!(!script.contains("/etc/modprobe.d"));
     }
 
     #[test]

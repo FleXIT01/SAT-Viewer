@@ -38,7 +38,7 @@ pub fn parse_adts(data: &[u8]) -> Vec<AdtsFrame<'_>> {
     let mut offset = 0;
     while data.len() >= offset + 7 {
         let frame = &data[offset..];
-        if frame[0] != 0xFF || (frame[1] & 0xF0) != 0xF0 {
+        if frame[0] != 0xFF || (frame[1] & 0xF6) != 0xF0 {
             break;
         }
         let protection_absent = frame[1] & 0x01 != 0;
@@ -93,7 +93,7 @@ pub fn build_adts(
 
 pub fn esds_payload(track_id: u16, asc: [u8; 2], bitrate: u32) -> Vec<u8> {
     let mut decoder_specific = vec![0x05, 0x02, asc[0], asc[1]];
-    let mut decoder_config = vec![0x04, 13];
+    let mut decoder_config = vec![0x04, 13 + decoder_specific.len() as u8];
     decoder_config.push(0x40);
     decoder_config.push(0x15);
     decoder_config.extend_from_slice(&[0x00, 0x00, 0x00]);
@@ -164,6 +164,7 @@ mod tests {
     fn esds_nests_descriptors() {
         let payload = esds_payload(1, [0x11, 0x90], 128_000);
         assert_eq!(payload[0], 0x03);
+        assert_eq!(payload[6] as usize, payload.len() - 7 - 3);
         assert_eq!(payload[1] as usize, payload.len() - 2);
         assert!(payload
             .windows(4)

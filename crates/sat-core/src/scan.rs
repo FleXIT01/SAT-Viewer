@@ -87,6 +87,9 @@ pub struct ScanCollector {
     sdt: BTreeMap<u16, SdtInfo>,
     lcn: BTreeMap<u16, u16>,
     discovered_transponders: Vec<Transponder>,
+    nit_version: Option<(u16, u8)>,
+    nit_sections: HashSet<u8>,
+    nit_last_section: u8,
     epg: Vec<EpgEntry>,
     collect_lcn: bool,
 }
@@ -102,6 +105,9 @@ impl ScanCollector {
             sdt: BTreeMap::new(),
             lcn: BTreeMap::new(),
             discovered_transponders: Vec::new(),
+            nit_version: None,
+            nit_sections: HashSet::new(),
+            nit_last_section: 0,
             epg: Vec::new(),
             collect_lcn: true,
         }
@@ -130,6 +136,11 @@ impl ScanCollector {
                 .programs
                 .iter()
                 .all(|(id, program)| program.pmt_seen && self.sdt.contains_key(id))
+    }
+
+    fn nit_complete(&self) -> bool {
+        !self.discovered_transponders.is_empty()
+            && self.nit_sections.len() == usize::from(self.nit_last_section) + 1
     }
 
     pub fn on_section(&mut self, raw: &RawSection) -> SectionAction {
@@ -203,6 +214,9 @@ impl ScanCollector {
                 }
             }
             psi::TABLE_ID_SDT_ACTUAL => {
+                if let Some(id) = section.payload.get(..2) {
+                    self.original_network_id = u16::from_be_bytes([id[0], id[1]]);
+                }
                 for entry in psi::parse_sdt(section.payload) {
                     let Some(descriptor) = entry.service_descriptor() else {
                         continue;
@@ -236,7 +250,18 @@ impl ScanCollector {
             }
             psi::TABLE_ID_NIT_ACTUAL => {
                 if let Some(nit) = psi::parse_nit(section.payload) {
-                    self.original_network_id = section.table_id_extension;
+                    let version = (section.table_id_extension, section.version);
+                    if self.nit_version != Some(version) {
+                        self.nit_version = Some(version);
+                        self.nit_sections.clear();
+                        self.discovered_transponders.clear();
+                    }
+                    if section.section_number > section.last_section_number
+                        || !self.nit_sections.insert(section.section_number)
+                    {
+                        return action;
+                    }
+                    self.nit_last_section = section.last_section_number;
                     self.network_name = nit
                         .network_descriptors
                         .iter()
@@ -251,11 +276,12 @@ impl ScanCollector {
                                     .unwrap_or(Polarization::Horizontal),
                                 system.symbol_rate,
                             );
-                            transponder.system = if system.modulation_system == 1 {
+                            transponder.system = if system.modulation_system == 0 {
                                 DeliverySystem::DvbS
                             } else {
                                 DeliverySystem::DvbS2
                             };
+                            transponder.diseqc = self.transponder.diseqc;
                             transponder.fec = Fec::from_si_byte(system.fec_inner);
                             transponder.modulation =
                                 Modulation::from_si_byte(system.modulation_type);
@@ -380,7 +406,7 @@ pub fn scan_transponder<T: Tuner, S: SectionSource>(
     let mut requested: HashSet<u16> = HashSet::new();
     let deadline = Instant::now() + options.total_timeout;
     while Instant::now() < deadline {
-        if collector.is_complete() {
+        if collector.is_complete() && (!options.collect_nit || collector.nit_complete()) {
             break;
         }
         let Some(raw) = source.next_section(options.section_timeout)? else {
@@ -499,6 +525,31 @@ mod tests {
             psi::TABLE_ID_BAT as u16,
             build_section(psi::TABLE_ID_BAT, 1, 0, 0, 0, &payload).unwrap(),
         )
+    }
+
+    #[test]
+    fn network_scan_collects_all_sections_and_maps_dvbs2() {
+        let mut collector = ScanCollector::new(transponder());
+        let nit = |section: u8, system: u8| {
+            let payload = [
+                0xf0, 0, 0xf0, 19, 0, 1, 0, 1, 0xf0, 13, 0x43, 11, 0x01, 0x26, 0x92, 0, 0x01, 0x92,
+                system, 0x02, 0x20, 0, 3,
+            ];
+            RawSection::new(
+                psi::PID_NIT,
+                psi::build_section(psi::TABLE_ID_NIT_ACTUAL, 1, 0, section, 1, &payload).unwrap(),
+            )
+        };
+        collector.on_section(&nit(0, 0x86));
+        assert!(!collector.nit_complete());
+        collector.on_section(&nit(0, 0x86));
+        assert!(!collector.nit_complete());
+        collector.on_section(&nit(1, 0xa1));
+        assert!(collector.nit_complete());
+        let found = collector.finish(0).discovered_transponders;
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].system, DeliverySystem::DvbS2);
+        assert_eq!(found[1].system, DeliverySystem::DvbS);
     }
 
     #[test]

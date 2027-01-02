@@ -11,3 +11,6 @@ description = "Plattformunabhängiger Kern von SAT-Viewer: DVB-S2-Modelle, DVB-S
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+symphonia-core = "0.5.5"
+symphonia-bundle-mp3 = { version = "0.5.5", default-features = false, features = ["mp2"] }
+fdk-aac = "0.8"

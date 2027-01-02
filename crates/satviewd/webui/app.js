@@ -305,6 +305,7 @@ async function startPlayback(service) {
   const controller = new AbortController();
   const player = { controller, url: null };
   state.player = player;
+  ui.stop.disabled = false;
   message(`Lade Programm für ${service.name} …`);
   await loadEpg(service, controller.signal);
   if (controller.signal.aborted) return;
@@ -314,30 +315,33 @@ async function startPlayback(service) {
       "Dieser Browser unterstützt Media Source Extensions nicht. Öffne den Stream in mpv oder VLC.",
       "error",
     );
-    ui.overlay.classList.remove("hidden");
+    stopPlayback();
     return;
   }
 
   message(`Verbinde mit ${service.name} …`);
 
-  let response;
   try {
-    response = await fetch(`/mse/${service.id}`, { signal: controller.signal });
+    await playStream(service, player);
   } catch (error) {
-    if (!controller.signal.aborted) message(`Verbindung fehlgeschlagen: ${error}`, "error");
-    return;
+    if (!controller.signal.aborted) message(String(error.message || error), "error");
+  } finally {
+    if (state.player === player) stopPlayback();
   }
-  if (!response.ok) {
-    const text = await response.text();
-    message(text, "error");
-    state.player = null;
-    return;
-  }
-  if (!response.body) {
-    message("Der Browser liefert keinen Streaming-Rumpf.", "error");
-    return;
-  }
+}
 
+async function playStream(service, player) {
+  const { controller } = player;
+  let response;
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    response = await fetch(`/mse/${service.id}`, { signal: controller.signal });
+    if (response.status !== 409 || attempt === 9) break;
+    await response.body?.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    if (controller.signal.aborted) return;
+  }
+  if (!response.ok) throw new Error(await response.text());
+  if (!response.body) throw new Error("Der Browser liefert keinen Streaming-Rumpf.");
   const reader = response.body.getReader();
   let buffer = new Uint8Array(0);
   let header = null;
@@ -345,7 +349,6 @@ async function startPlayback(service) {
     const { value, done } = await reader.read();
     if (done) {
       message("Der Stream endete, bevor der Medienkopf kam.", "error");
-      state.player = null;
       return;
     }
     buffer = concatBytes(buffer, value);
@@ -356,7 +359,6 @@ async function startPlayback(service) {
         header = JSON.parse(text);
       } catch (error) {
         message("Medienkopf nicht lesbar.", "error");
-        state.player = null;
         return;
       }
       buffer = buffer.slice(newline + 1);
@@ -364,14 +366,14 @@ async function startPlayback(service) {
   }
   if (!header.video && !header.audio) {
     message("Der Sender liefert kein auswertbares Bild/Ton (verschlüsselt ohne CAM?).", "error");
-    state.player = null;
     return;
   }
-  if ([header.video, header.audio].some((track) => track && !MediaSource.isTypeSupported(track.mime))) {
-    stopPlayback();
-    message("Dieser Browser unterstützt das Format nicht. Öffne den Stream in mpv oder VLC.", "error");
-    return;
+  if (header.video && !MediaSource.isTypeSupported(header.video.mime)) {
+    throw new Error(`Browser unterstützt ${header.video.mime} nicht. Stream-Adresse für VLC kopieren.`);
   }
+  const unsupportedAudio = header.audio && !MediaSource.isTypeSupported(header.audio.mime);
+  if (unsupportedAudio && !header.video) throw new Error("Browser unterstützt das Audioformat nicht.");
+  if (unsupportedAudio) header.audio = null;
 
   const mediaSource = new MediaSource();
   player.url = URL.createObjectURL(mediaSource);
@@ -397,7 +399,11 @@ async function startPlayback(service) {
   ui.fullscreen.disabled = false;
   const resolution = header.video ? `${header.video.width}×${header.video.height}` : "Radio";
   ui.nowPlaying.textContent = `${service.name} · ${resolution}`;
-  message(`Wiedergabe läuft: ${service.name}`, "ok");
+  if (unsupportedAudio) {
+    message("Bild ohne Ton. Das Audioformat wird vom Browser nicht unterstützt.", "warn");
+  } else {
+    message(`Wiedergabe läuft: ${service.name}`, "ok");
+  }
   // The promise resolves only after appending media below.
   void ui.video.play().catch(() => {
     /* Autoplay kann blockiert sein; der Nutzer startet mit Play. */
@@ -425,19 +431,13 @@ async function startPlayback(service) {
       message(`Wiedergabe unterbrochen: ${error}`, "error");
     }
   }
-  if (state.player === player) {
-    URL.revokeObjectURL(player.url);
-    state.player = null;
-    ui.stop.disabled = true;
-    ui.live.disabled = true;
-  }
 }
 
 async function playExternal() {
   if (!state.current) return;
   const id = state.current.id;
   stopPlayback();
-  if (state.status && !state.status.player) {
+  if (!state.status?.player) {
     const url = new URL(`/stream/${id}`, window.location.href).href;
     try {
       await navigator.clipboard.writeText(url);
@@ -676,6 +676,7 @@ async function loadStatus() {
   try {
     const payload = await getJson("/api/status");
     state.status = payload;
+    if (payload.streaming && !payload.adapters.length) return;
     if (payload.lock) {
       ui.lock.textContent = payload.lock.lock ? "vorhanden" : "kein Lock";
       const snr = payload.lock.snr;
@@ -711,7 +712,8 @@ async function loadStatus() {
 }
 
 async function scan(mode) {
-  message("Sendersuchlauf läuft …");
+  stopPlayback();
+  message(mode === "stored" ? "Netzwerksuchlauf läuft. Das kann mehrere Minuten dauern …" : "Starttransponder werden geprüft …");
   ui.scanStored.disabled = true;
   ui.scanConfig.disabled = true;
   try {
@@ -785,7 +787,10 @@ el("settings-doctor").addEventListener("click", runDoctor);
 ui.scanStored.addEventListener("click", () => scan("stored"));
 ui.scanConfig.addEventListener("click", () => scan("config"));
 ui.video.addEventListener("error", () => {
-  message("Der Browser konnte den Videodatenstrom nicht übernehmen.", "error");
+  if (!state.player) return;
+  const reason = ui.video.error?.message;
+  stopPlayback();
+  message(reason || "Der Browser konnte den Videodatenstrom nicht übernehmen.", "error");
 });
 
 const recordButton = document.createElement("button");
