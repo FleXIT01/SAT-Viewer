@@ -13,6 +13,7 @@ ist.
 - [x] Eine physische TBS5580 hat im RAM-Gast beide Frontends registriert und den CI-Schacht initialisiert.
 - [x] Der VM-Starter startet den Daemon auf dem Satelliten-Frontend, leitet die Weboberfläche an den
   lokalen Browser weiter und speichert Einstellungen, Sender, Timer und Aufnahmen auf dem Host.
+- [x] Livebild, Umschalten und Aufnahme mit der TBS5580 im RAM-Gast kurz geprüft.
 - [ ] Einen gemeldeten Stillstand des Linux-Hosts beim Betrieb mit der echten TBS5580 eingrenzen.
   Der reguläre Start mit physischer USB-Hardware ist bis dahin ausgesetzt.
 - Sendersuchlauf mit der TBS5580 auf Astra 19,2° Ost, Abgleich der gefundenen Sender mit einem bekannten
@@ -61,7 +62,7 @@ ist.
 ## M6 – CI/CAM-Vertiefung
 
 - [x] EN-50221-Session: Ressourcenmanager, Anwendungs-Sessions und CA-PMT für den gewählten Sender.
-- [ ] Abnahme mit echtem Modul und ORF-Karte.
+- [x] ORF 2 HD mit echtem Modul (CA-ID 0x6E2) entschlüsselt, angezeigt und aufgenommen.
 - [ ] Menüführung des Moduls (MMI).
 - Verhalten bei Kartenentnahme, Modultausch und Mehrfach-PMT dokumentieren und testen.
 - Unverändert gilt: keine Software-Entschlüsselung, kein Cardsharing.

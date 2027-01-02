@@ -42,7 +42,7 @@ für den Host verbunden.
 | EPG | implementiert: EIT-Auswertung (Present/Following) für den gewählten Sender, auch während der Wiedergabe |
 | Favoriten und Ausblenden | implementiert: Stern in der Senderliste, ausgeblendete Sender verschwinden |
 | Einstellungen | implementiert: Weboberfläche und `GET`/`PUT /api/config` |
-| CI/CAM (ORF) | implementiert: Modulstatus und Senderauswahl im Modul (EN 50221, CA-PMT) über `/dev/dvb/adapterN/ca0`. Mit echtem Modul noch ungeprüft. |
+| CI/CAM (ORF) | implementiert: Modulstatus und Senderauswahl im Modul (EN 50221, CA-PMT) über `/dev/dvb/adapterN/ca0`. Mit TBS5580, Modul (CA-ID 0x6E2) und ORF 2 HD geprüft. |
 | Weboberfläche + HTTP-API | implementiert: Player, Senderliste, EPG, Timer, Aufnahmen, Einstellungen |
 | Tuner-Anbindung Windows (DirectShow/BDA) | Registrierte BDA-Tuner werden aufgelistet. Tuning und Empfang sind offen. |
 
@@ -182,8 +182,8 @@ Vollständige Beschreibung: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md). Nächste
 ## Grenzen dieses Prototyps
 
 - **Hardware-Stand:** Eine echte TBS5580 hat im VM-Gast den CI-Schacht und das Satelliten-Frontend
-  registriert. Die Prüfung von Sendersuchlauf, Live-Empfang und Betrieb mit einem CAM am Sat-Anschluss
-  steht aus.
+  registriert. Livebild (Das Erste HD, ZDF HD), ORF 2 HD über das CI-Modul und eine kurze Aufnahme
+  davon funktionieren. Die Senderliste enthält 475 Dienste von Astra 19,2° Ost. Dauerbetrieb ist ungeprüft.
 - **Windows:** `sat-bda` listet registrierte BDA-Tuner auf. Das Einstellen und Auslesen eines Senders sind offen.
 - **Browser-Player für H.264 mit AAC oder MP2:** HEVC, UHD und exotische Codecs laufen nicht über den Remuxer;
   dort bleibt der externe Player (mpv/VLC) der Weg. Der Browser entscheidet selbst, ob er den Codec

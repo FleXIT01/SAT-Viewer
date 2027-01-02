@@ -97,7 +97,9 @@ bricht der Test ab. Die Testdaten liegen in `/var/lib/satviewer-vm-usb-test`.
 
 **Risiko bei physischer Hardware.** Der frühere Stillstand ist ungeklärt. Der Host
 bedient weiterhin den USB-Controller. QEMU blockiert Gast-Resets, kann das Gerät aber
-beim Beenden selbst zurücksetzen. Der Empfangstest ist noch unbestätigt.
+beim Beenden selbst zurücksetzen. Empfang, Umschalten, Aufnahme und ORF 2 HD über das
+CI-Modul wurden am 2. Jänner 2027 in der VM kurz bestätigt, ein Dauertest steht aus.
+Solange geschaut oder aufgenommen wird, muss das Terminal mit der VM offen bleiben.
 
 ### Test mit einem dedizierten Controller
 
