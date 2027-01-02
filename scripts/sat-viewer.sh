@@ -3,7 +3,7 @@
 #
 #   ./scripts/sat-viewer.sh              starten und die Oberfläche im Browser öffnen
 #   ./scripts/sat-viewer.sh --stop       beenden
-#   ./scripts/sat-viewer.sh --desktop    ohne Terminal starten, mit Fenstern für Fortschritt und Passwort
+#   ./scripts/sat-viewer.sh --window     ohne Terminal starten, mit Fenstern für Fortschritt und Passwort
 #   ./scripts/sat-viewer.sh --prepare    Werkzeuge installieren, Programm und Treiber vorab bauen
 #   ./scripts/sat-viewer.sh --install    Eintrag im Anwendungsmenü anlegen
 #   ./scripts/sat-viewer.sh --uninstall  Eintrag wieder entfernen
@@ -16,7 +16,7 @@ cargo=cargo
 risk="SAT-Viewer übergibt die TBS5580 an eine virtuelle Maschine.
 Früher ist der Rechner beim Betrieb der Box eingefroren. Die Ursache ist nicht geklärt.
 Speichere vor dem ersten Start offene Arbeit."
-usage="Aufruf: $0 [--stop | --desktop | --prepare | --install | --uninstall | --host-status | --ohne-tuner | --usb-test]"
+usage="Aufruf: $0 [--stop | --window | --prepare | --install | --uninstall | --host-status | --ohne-tuner | --usb-test]"
 desktop_file="${XDG_DATA_HOME:-$HOME/.local/share}/applications/sat-viewer.desktop"
 consent="${XDG_CONFIG_HOME:-$HOME/.config}/satviewer/box-an-vm-uebergeben"
 
@@ -46,7 +46,21 @@ open_browser() {
         (cd /mnt/c 2>/dev/null && explorer.exe "$url/") >/dev/null 2>&1 || true
         return
     fi
-    xdg-open "$url/" >/dev/null 2>&1 || echo "Öffne $url/ im Browser."
+    # A new tab is easy to miss behind other windows, so open a window of its own.
+    case "$(xdg-settings get default-web-browser 2>/dev/null || true)" in
+        *firefox*) set -- firefox --new-window "$url/" ;;
+        google-chrome*) set -- google-chrome "--app=$url/" ;;
+        chromium*) set -- chromium "--app=$url/" ;;
+        brave*) set -- brave-browser "--app=$url/" ;;
+        microsoft-edge*) set -- microsoft-edge "--app=$url/" ;;
+        *) set -- xdg-open "$url/" ;;
+    esac
+    command -v "$1" >/dev/null 2>&1 || set -- xdg-open "$url/"
+    if command -v "$1" >/dev/null 2>&1; then
+        setsid -f "$@" >/dev/null 2>&1 </dev/null
+    else
+        echo "Öffne $url/ im Browser."
+    fi
 }
 
 # Without a terminal, the desktop asks for the password in its own window.
@@ -171,9 +185,10 @@ write_desktop_entry() {
 Type=Application
 Name=SAT-Viewer
 Comment=Satellitenfernsehen mit der TBS5580
-Exec="$program" --desktop
+Exec="$program" --window
 Icon=video-television
 Terminal=$terminal
+StartupNotify=true
 Categories=AudioVideo;Video;TV;
 Actions=stop;
 
@@ -185,10 +200,10 @@ DESKTOP
     update-desktop-database "$(dirname "$desktop_file")" 2>/dev/null || true
 }
 
-# Entries of earlier versions opened a terminal.
+# Entries of earlier versions opened a terminal. GNOME ignores a change of
+# Terminal= alone until the next login, so the new entry has another command.
 renew_desktop_entry() {
-    if can_use_windows && grep -qxF 'Terminal=true' "$desktop_file" 2>/dev/null &&
-        grep -qF "$repo/scripts/sat-viewer.sh" "$desktop_file"; then
+    if can_use_windows && grep -qF "$repo/scripts/sat-viewer.sh\" --desktop" "$desktop_file" 2>/dev/null; then
         write_desktop_entry
     fi
 }
@@ -214,6 +229,7 @@ started() {
 }
 
 start_from_desktop() {
+    renew_desktop_entry
     if request /; then
         open_browser
         exit 0
@@ -275,7 +291,8 @@ updated_from="${SATVIEWER_UPDATED_FROM:-}"
 unset SATVIEWER_UPDATED_FROM
 case "$mode" in
     start|--ohne-tuner|--usb-test|--experimental-vfio=*) ;;
-    --desktop) start_from_desktop ;;
+    # Earlier menu entries use --desktop.
+    --window | --desktop) start_from_desktop ;;
     --prepare) ;;
     --stop)
         if ! request /; then

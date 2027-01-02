@@ -47,7 +47,7 @@ main() {
     echo "Fertig. Du findest SAT-Viewer im Anwendungsmenü."
     if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
         echo "SAT-Viewer startet jetzt. Dieses Terminal kannst du schließen."
-        setsid "$target/scripts/sat-viewer.sh" --desktop >/dev/null 2>&1 </dev/null &
+        setsid "$target/scripts/sat-viewer.sh" --window >/dev/null 2>&1 </dev/null &
     fi
 }
 

@@ -102,7 +102,7 @@ class VmModulePairTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 if option == "--install":
                     text = entry.read_text()
-                    self.assertIn(f'Exec="{VIEWER_SCRIPT}" --desktop\n', text)
+                    self.assertIn(f'Exec="{VIEWER_SCRIPT}" --window\n', text)
                     self.assertIn(f'Exec="{VIEWER_SCRIPT}" --stop\n', text)
             self.assertFalse(entry.exists())
 
