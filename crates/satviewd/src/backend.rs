@@ -37,6 +37,7 @@ pub struct CamReport {
     pub module_present: bool,
     pub module_ready: bool,
     pub slot_type: u32,
+    pub ca_system_ids: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -209,11 +210,21 @@ pub fn media_frame(track: TrackKind, data: &[u8]) -> Vec<u8> {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
+    use sat_core::ci::{CaPmt, ProgramState};
+    use sat_core::psi;
+    use sat_core::tuner::SectionSource;
     use sat_linuxdvb::{
-        AdapterLayout, Demux, Frontend, LinuxDvr, LinuxSectionSource, LinuxTuner, Lnb, DEFAULT_ROOT,
+        AdapterLayout, CamController, Demux, Frontend, LinuxDvr, LinuxSectionSource, LinuxTuner,
+        Lnb, DEFAULT_ROOT,
     };
     use std::io::Write;
     use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Stays connected after the first encrypted service. Starting a module takes
+    /// seconds, and the kernel allows only one open handle per CI device.
+    static CAM: Mutex<Option<CamController>> = Mutex::new(None);
 
     pub fn check_dvb_access() -> Result<()> {
         check_tbs_driver(
@@ -256,17 +267,7 @@ mod imp {
                 let Ok(info) = frontend.info() else {
                     continue;
                 };
-                let cam = layout
-                    .ci_slots()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|slot| CamReport {
-                        slot: slot.num,
-                        module_present: slot.module_present,
-                        module_ready: slot.module_ready,
-                        slot_type: slot.slot_type,
-                    })
-                    .collect::<Vec<CamReport>>();
+                let cam = cam_reports(&layout).unwrap_or_default();
                 let lock = frontend.lock_info().ok().map(LockReport::from);
                 frontends.push(FrontendReport {
                     index,
@@ -336,16 +337,131 @@ mod imp {
     pub fn ci_slots(config: &Config) -> Result<Vec<CamReport>> {
         check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
-        Ok(layout
-            .ci_slots()?
+        cam_reports(&layout)
+    }
+
+    fn cam_reports(layout: &AdapterLayout) -> Result<Vec<CamReport>> {
+        let cam = CAM.lock().unwrap();
+        let (slots, ca_system_ids) = match cam.as_ref().filter(|cam| cam.path() == layout.ca(0)) {
+            Some(cam) => (cam.slots(), cam.ca_system_ids()),
+            None => (layout.ci_slots()?, Vec::new()),
+        };
+        Ok(slots
             .into_iter()
             .map(|slot| CamReport {
                 slot: slot.num,
                 module_present: slot.module_present,
                 module_ready: slot.module_ready,
                 slot_type: slot.slot_type,
+                ca_system_ids: if slot.num == 0 {
+                    ca_system_ids.clone()
+                } else {
+                    Vec::new()
+                },
             })
             .collect())
+    }
+
+    /// Keeps the module informed about the PMT of the service being received.
+    struct CamProgram {
+        source: LinuxSectionSource,
+        program_number: u16,
+        current: CaPmt,
+        next_check: Instant,
+    }
+
+    impl CamProgram {
+        fn read(source: &mut LinuxSectionSource, program_number: u16) -> Result<Option<CaPmt>> {
+            let Some(raw) = source.next_section(Duration::from_millis(1))? else {
+                return Ok(None);
+            };
+            Ok(raw
+                .parse()
+                .and_then(|section| CaPmt::from_section(&section))
+                .filter(|pmt| pmt.program_number == program_number))
+        }
+
+        fn follow(&mut self) {
+            if Instant::now() < self.next_check {
+                return;
+            }
+            self.next_check = Instant::now() + Duration::from_millis(500);
+            if let Ok(Some(pmt)) = Self::read(&mut self.source, self.program_number) {
+                if pmt != self.current {
+                    if let Some(cam) = CAM.lock().unwrap().as_ref() {
+                        cam.set_program(pmt.clone());
+                    }
+                    self.current = pmt;
+                }
+            }
+        }
+    }
+
+    /// Selects an encrypted service in the CI module. Reception continues without
+    /// a usable module, the caller then reports missing media.
+    fn select_in_cam(
+        config: &Config,
+        layout: &AdapterLayout,
+        service: &Service,
+    ) -> Option<CamProgram> {
+        let path = layout.ca(0);
+        if !service.requires_cam() || !path.exists() {
+            return None;
+        }
+        match try_select_in_cam(config, layout, service) {
+            Ok(program) => program,
+            Err(error) => {
+                eprintln!("CI-Modul für {}: {error}", service.display_name());
+                None
+            }
+        }
+    }
+
+    fn try_select_in_cam(
+        config: &Config,
+        layout: &AdapterLayout,
+        service: &Service,
+    ) -> Result<Option<CamProgram>> {
+        let path = layout.ca(0);
+        {
+            let mut cam = CAM.lock().unwrap();
+            if !cam.as_ref().is_some_and(|cam| cam.path() == path) {
+                *cam = None;
+                *cam = CamController::start(&path)?;
+            }
+            if cam.is_none() {
+                return Ok(None);
+            }
+        }
+        let mut source = LinuxSectionSource::open(&layout.demux(config.demux_base))?;
+        source.watch_pid(service.pmt_pid)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let current = loop {
+            if let Some(pmt) = CamProgram::read(&mut source, service.service_id)? {
+                break pmt;
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout("Keine PMT empfangen".into()));
+            }
+        };
+        let cam = CAM.lock().unwrap();
+        if let Some(cam) = cam.as_ref() {
+            cam.set_program(current.clone());
+            match cam.wait_for_program(Duration::from_secs(20)) {
+                ProgramState::Sent => {}
+                ProgramState::Waiting => eprintln!("Das CI-Modul ist nicht bereit."),
+                ProgramState::Unsupported => eprintln!(
+                    "Das CI-Modul unterstützt die Verschlüsselung von {} nicht.",
+                    service.display_name()
+                ),
+            }
+        }
+        Ok(Some(CamProgram {
+            source,
+            program_number: service.service_id,
+            current,
+            next_check: Instant::now(),
+        }))
     }
 
     pub fn scan(
@@ -353,6 +469,7 @@ mod imp {
         transponders: &[Transponder],
         options: &ScanOptions,
         database: &mut ChannelDatabase,
+        should_stop: &dyn Fn() -> bool,
     ) -> ScanReport {
         let mut report = ScanReport::default();
         if let Err(error) = check_dvb_access() {
@@ -368,6 +485,10 @@ mod imp {
             .collect::<std::collections::HashSet<_>>();
         let mut scan_options = options.clone();
         while let Some(transponder) = pending.pop_front() {
+            if should_stop() {
+                report.errors.push("Suchlauf vorzeitig beendet".into());
+                break;
+            }
             report.scanned_transponders += 1;
             let outcome = scan_one(config, &layout, &transponder, &scan_options);
             match outcome {
@@ -436,23 +557,27 @@ mod imp {
             )));
         }
         let pids = stream_pids(service);
+        let mut cam = select_in_cam(config, &layout, service);
         let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
         let _devices = stream_filters(&layout.demux(config.demux_base), &pids)?;
         let mut buffer = vec![0u8; 188 * 512];
         let mut total = 0u64;
-        let mut last_packet = std::time::Instant::now();
+        let mut last_packet = Instant::now();
         loop {
+            if let Some(cam) = &mut cam {
+                cam.follow();
+            }
             let read = {
                 use sat_core::tuner::TransportStream;
                 dvr.read_chunk(&mut buffer)?
             };
             if read == 0 {
-                if last_packet.elapsed() >= std::time::Duration::from_secs(5) {
+                if last_packet.elapsed() >= Duration::from_secs(5) {
                     return Err(Error::Tuner("Keine Transportpakete vom DVB-Gerät".into()));
                 }
                 continue;
             }
-            last_packet = std::time::Instant::now();
+            last_packet = Instant::now();
             total += read as u64;
             if !sink(&buffer[..read])? {
                 break;
@@ -466,8 +591,6 @@ mod imp {
     }
 
     pub fn epg_for(config: &Config, service: &Service) -> Result<Vec<EpgEntry>> {
-        use sat_core::psi;
-        use sat_core::tuner::SectionSource;
         check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
@@ -478,12 +601,19 @@ mod imp {
                 service.transponder.describe()
             )));
         }
+        read_epg(config, service)
+    }
+
+    /// Reads the EPG from the transponder that is already tuned.
+    pub fn read_epg(config: &Config, service: &Service) -> Result<Vec<EpgEntry>> {
+        check_dvb_access()?;
+        let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let mut source = LinuxSectionSource::open(&layout.demux(config.demux_base))?;
         source.watch_pid(psi::PID_EIT)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(6);
         let mut events: Vec<EpgEntry> = Vec::new();
-        while std::time::Instant::now() < deadline {
-            match source.next_section(std::time::Duration::from_millis(300)) {
+        while Instant::now() < deadline {
+            match source.next_section(Duration::from_millis(300)) {
                 Ok(Some(raw)) => {
                     let Some(section) = raw.parse() else {
                         continue;
@@ -577,6 +707,7 @@ mod imp {
         if let Some(pid) = audio_pid {
             pids.push(pid);
         }
+        let mut cam = select_in_cam(config, &layout, service);
         let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
         let _devices = stream_filters(&layout.demux(config.demux_base), &pids)?;
         let mut remuxer = Remuxer::new(video_pid, audio_pid);
@@ -589,17 +720,20 @@ mod imp {
         let mut video_init: Option<Vec<u8>> = None;
         let mut audio_init: Option<Vec<u8>> = None;
         let mut queued: Vec<(TrackKind, Vec<u8>)> = Vec::new();
-        let wait_started = std::time::Instant::now();
+        let wait_started = Instant::now();
         let mut last_media = wait_started;
         let need_video = video_pid.is_some();
         let need_audio = audio_pid.is_some();
         'stream: loop {
-            if header_sent && last_media.elapsed() >= std::time::Duration::from_secs(5) {
+            if let Some(cam) = &mut cam {
+                cam.follow();
+            }
+            if header_sent && last_media.elapsed() >= Duration::from_secs(5) {
                 return Err(Error::Timeout(
                     "Der Sender liefert keine abspielbaren Mediensegmente mehr".into(),
                 ));
             }
-            if !header_sent && wait_started.elapsed() >= std::time::Duration::from_secs(10) {
+            if !header_sent && wait_started.elapsed() >= Duration::from_secs(10) {
                 return Err(Error::Timeout(format!(
                     "Kein abspielbares Bild oder Ton für {}. Prüfe Empfang, Medienformat und bei verschlüsselten Sendern das CI/CAM-Modul.",
                     service.display_name()
@@ -623,7 +757,7 @@ mod imp {
                             if !sink(&media_frame(track, &data))? {
                                 break 'stream;
                             }
-                            last_media = std::time::Instant::now();
+                            last_media = Instant::now();
                         } else if queued.len() < 64 {
                             queued.push((track, data));
                         }
@@ -633,7 +767,7 @@ mod imp {
             if !header_sent && (video_init.is_some() || audio_init.is_some()) {
                 let ready =
                     (!need_video || video_init.is_some()) && (!need_audio || audio_init.is_some());
-                if ready || wait_started.elapsed() > std::time::Duration::from_secs(4) {
+                if ready || wait_started.elapsed() > Duration::from_secs(4) {
                     let header = media_header(
                         remuxer.description(),
                         video_init.as_deref(),
@@ -643,7 +777,7 @@ mod imp {
                         break 'stream;
                     }
                     header_sent = true;
-                    last_media = std::time::Instant::now();
+                    last_media = Instant::now();
                     for (track, data) in queued.drain(..) {
                         if !sink(&media_frame(track, &data))? {
                             break 'stream;
@@ -664,6 +798,7 @@ mod imp {
         service: &Service,
         path: &Path,
         max_seconds: u64,
+        should_stop: &dyn Fn() -> bool,
     ) -> Result<StreamSummary> {
         if let Some(parent) = path
             .parent()
@@ -673,8 +808,11 @@ mod imp {
         }
         let mut output = None;
         stream_service(config, service, &mut |chunk| {
+            if should_stop() {
+                return Ok(false);
+            }
             if output.is_none() {
-                output = Some((std::fs::File::create(path)?, std::time::Instant::now()));
+                output = Some((std::fs::File::create(path)?, Instant::now()));
             }
             let (file, started) = output.as_mut().unwrap();
             file.write_all(chunk)?;
@@ -738,6 +876,7 @@ mod imp {
         transponders: &[Transponder],
         _options: &ScanOptions,
         _database: &mut ChannelDatabase,
+        _should_stop: &dyn Fn() -> bool,
     ) -> ScanReport {
         let mut report = ScanReport::default();
         report.scanned_transponders = transponders.len();
@@ -757,6 +896,10 @@ mod imp {
         Err(Error::Unsupported(MESSAGE.to_string()))
     }
 
+    pub fn read_epg(_config: &Config, _service: &Service) -> Result<Vec<EpgEntry>> {
+        Err(Error::Unsupported(MESSAGE.to_string()))
+    }
+
     pub fn stream_mse(
         _config: &Config,
         _service: &Service,
@@ -770,6 +913,7 @@ mod imp {
         _service: &Service,
         _path: &std::path::Path,
         _max_seconds: u64,
+        _should_stop: &dyn Fn() -> bool,
     ) -> Result<StreamSummary> {
         Err(Error::Unsupported(MESSAGE.to_string()))
     }

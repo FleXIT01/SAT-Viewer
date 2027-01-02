@@ -2,15 +2,17 @@ use crate::backend;
 use crate::config::Config;
 use crate::doctor;
 use crate::player;
-use crate::timers::{TimerStatus, TimerStore};
+use crate::timers::{Timer, TimerStatus, TimerStore};
 use sat_core::channels::ChannelDatabase;
 use sat_core::error::{Error, Result};
+use sat_core::model::Service;
 use sat_core::scan::ScanOptions;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 pub const INDEX_HTML: &str = include_str!("../webui/index.html");
@@ -22,8 +24,28 @@ pub struct ServerState {
     pub config: Mutex<Config>,
     pub config_path: PathBuf,
     pub database: Mutex<ChannelDatabase>,
-    pub streaming: Mutex<()>,
-    pub recording: Mutex<Option<u32>>,
+    streaming: Mutex<()>,
+    /// Key of the transponder in use, so that its EPG can be read meanwhile.
+    tuned: Mutex<Option<String>>,
+    /// Id of the running timer, 0 for a manual recording.
+    recording: Mutex<Option<u32>>,
+    stop_recording: AtomicBool,
+    /// A due timer needs the tuner. Live streams and scans give way.
+    timer_waiting: AtomicBool,
+    /// Held while timers.json is read, changed and written.
+    timers: Mutex<()>,
+}
+
+/// Exclusive use of the tuner.
+struct TunerGuard<'a> {
+    tuned: &'a Mutex<Option<String>>,
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl Drop for TunerGuard<'_> {
+    fn drop(&mut self) {
+        *self.tuned.lock().unwrap() = None;
+    }
 }
 
 impl ServerState {
@@ -33,8 +55,63 @@ impl ServerState {
             config_path,
             database: Mutex::new(database),
             streaming: Mutex::new(()),
+            tuned: Mutex::new(None),
             recording: Mutex::new(None),
+            stop_recording: AtomicBool::new(false),
+            timer_waiting: AtomicBool::new(false),
+            timers: Mutex::new(()),
         }
+    }
+
+    fn lock_tuner(&self, service: Option<&Service>) -> Option<TunerGuard<'_>> {
+        let lock = match self.streaming.try_lock() {
+            Ok(lock) => lock,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        *self.tuned.lock().unwrap() = service.map(|service| service.transponder.key());
+        Some(TunerGuard {
+            tuned: &self.tuned,
+            _lock: lock,
+        })
+    }
+
+    /// Like `lock_tuner`, but leaves the tuner to a due timer.
+    fn use_tuner(&self, service: Option<&Service>) -> Option<TunerGuard<'_>> {
+        if self.timer_waiting() {
+            return None;
+        }
+        self.lock_tuner(service)
+    }
+
+    fn timer_waiting(&self) -> bool {
+        self.timer_waiting.load(Ordering::Relaxed)
+    }
+
+    /// Changes the timer list and saves it if `change` returns a value.
+    fn update_timers<T>(
+        &self,
+        change: impl FnOnce(&mut TimerStore) -> Option<T>,
+    ) -> Result<Option<T>> {
+        let _guard = self.timers.lock().unwrap();
+        let path = self.config().timers_path();
+        let mut store = TimerStore::load(&path)?;
+        let result = change(&mut store);
+        if result.is_some() {
+            store.save(&path)?;
+        }
+        Ok(result)
+    }
+
+    /// Records while the caller holds the tuner.
+    fn record(&self, id: u32, service: &Service, path: &Path, seconds: u64) -> Result<u64> {
+        self.stop_recording.store(false, Ordering::Relaxed);
+        *self.recording.lock().unwrap() = Some(id);
+        let result = backend::record_service(&self.config(), service, path, seconds, &|| {
+            self.stop_recording.load(Ordering::Relaxed)
+        });
+        *self.recording.lock().unwrap() = None;
+        result.map(|summary| summary.bytes)
     }
 
     fn config(&self) -> Config {
@@ -52,6 +129,44 @@ pub struct Request {
     pub path: String,
     pub query: String,
     pub body: String,
+    host: Option<String>,
+    origin: Option<String>,
+    fetch_site: Option<String>,
+}
+
+impl Request {
+    /// Browsers let any website send requests to local servers. Only the own
+    /// interface and programs without browser headers may use the API.
+    fn is_trusted(&self, bind: &str) -> bool {
+        if let Some(host) = &self.host {
+            if !is_local_host(host, bind) {
+                return false;
+            }
+        }
+        if let Some(origin) = &self.origin {
+            let own = origin
+                .strip_prefix("http://")
+                .or(origin.strip_prefix("https://"));
+            if own.is_none() || own != self.host.as_deref() {
+                return false;
+            }
+        }
+        !matches!(self.fetch_site.as_deref(), Some("cross-site" | "same-site"))
+    }
+}
+
+/// Public domain names could point to this machine through DNS rebinding.
+fn is_local_host(host: &str, bind: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    name == bind
+        || name.parse::<IpAddr>().is_ok()
+        || (!name.is_empty() && !name.contains('.'))
+        || [".localhost", ".local", ".lan", ".home.arpa"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
 }
 
 pub fn serve(state: Arc<ServerState>) -> Result<()> {
@@ -87,6 +202,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
         return Ok(None);
     }
     let mut content_length = 0usize;
+    let (mut host, mut origin, mut fetch_site) = (None, None, None);
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
@@ -96,8 +212,13 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
             break;
         }
         if let Some((name, value)) = header.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
+            let value = value.trim();
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = value.parse().unwrap_or(0),
+                "host" => host = Some(value.to_ascii_lowercase()),
+                "origin" => origin = Some(value.to_ascii_lowercase()),
+                "sec-fetch-site" => fetch_site = Some(value.to_ascii_lowercase()),
+                _ => {}
             }
         }
     }
@@ -117,6 +238,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
         path,
         query,
         body: String::from_utf8_lossy(&body).into_owned(),
+        host,
+        origin,
+        fetch_site,
     }))
 }
 
@@ -126,6 +250,17 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
         return Ok(());
     };
     let method = request.method.as_str();
+    let is_page = matches!(
+        request.path.as_str(),
+        "/" | "/index.html" | "/app.js" | "/style.css"
+    );
+    if !is_page && !request.is_trusted(&state.config().http.bind) {
+        return send_text(
+            &mut stream,
+            403,
+            "Zugriff von einer fremden Webseite abgelehnt",
+        );
+    }
     match request.path.as_str() {
         "/" | "/index.html" => send_bytes(
             &mut stream,
@@ -177,7 +312,10 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             send_json(&mut stream, 200, &json!({ "ok": true }))
         }
         "/api/scan" => {
-            let Ok(_guard) = state.streaming.try_lock() else {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let Some(_guard) = state.use_tuner(None) else {
                 return send_json(
                     &mut stream,
                     409,
@@ -195,7 +333,13 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 collect_nit: mode != "config",
                 ..ScanOptions::default()
             };
-            let report = backend::scan(&config, &transponders, &options, &mut scanned_database);
+            let report = backend::scan(
+                &config,
+                &transponders,
+                &options,
+                &mut scanned_database,
+                &|| state.timer_waiting(),
+            );
             let mut database = state.database.lock().unwrap();
             for service in &database.services {
                 scanned_database.set_flags(
@@ -224,15 +368,24 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                     match service {
                         Some(service) => {
                             let config = state.config();
-                            let guard = state.streaming.try_lock();
-                            if guard.is_err() {
+                            let guard = state.use_tuner(Some(&service));
+                            let tuned = guard.is_none()
+                                && state.tuned.lock().unwrap().as_ref()
+                                    == Some(&service.transponder.key());
+                            if guard.is_none() && !tuned {
                                 return send_json(
                                     &mut stream,
                                     409,
                                     &json!({ "ok": false, "error": "Tuner ist belegt (Wiedergabe oder Aufnahme läuft)" }),
                                 );
                             }
-                            match backend::epg_for(&config, &service) {
+                            let events = if tuned {
+                                backend::read_epg(&config, &service)
+                            } else {
+                                backend::epg_for(&config, &service)
+                            };
+                            drop(guard);
+                            match events {
                                 Ok(events) => send_json(
                                     &mut stream,
                                     200,
@@ -383,7 +536,8 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                             "start_unix": timer.start_unix,
                             "duration_seconds": timer.duration_seconds,
                             "status": timer.status,
-                            "file": timer.file
+                            "file": timer.file,
+                            "note": timer.note
                         })
                     })
                     .collect();
@@ -400,7 +554,6 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 let (Some(id), Some(start)) = (id, start) else {
                     return send_text(&mut stream, 400, "Parameter id und start fehlen");
                 };
-                let config = state.config();
                 let service = {
                     let database = state.database.lock().unwrap();
                     database.by_id(id).cloned()
@@ -412,22 +565,21 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                         &json!({ "ok": false, "error": "Sender unbekannt" }),
                     );
                 };
-                let path = config.timers_path();
-                let mut store = TimerStore::load(&path).unwrap_or_default();
-                let timer = store.add(id, &service.display_name(), start, duration);
-                let timer_id = timer.id;
-                if let Err(error) = store.save(&path) {
-                    return send_json(
+                let added = state.update_timers(|store| {
+                    Some(store.add(id, &service.display_name(), start, duration).id)
+                });
+                match added {
+                    Ok(timer_id) => send_json(
+                        &mut stream,
+                        200,
+                        &json!({ "ok": true, "timer_id": timer_id }),
+                    ),
+                    Err(error) => send_json(
                         &mut stream,
                         500,
                         &json!({ "ok": false, "error": error.to_string() }),
-                    );
+                    ),
                 }
-                send_json(
-                    &mut stream,
-                    200,
-                    &json!({ "ok": true, "timer_id": timer_id }),
-                )
             }
             _ => send_text(&mut stream, 405, "Nur GET oder POST"),
         },
@@ -440,11 +592,19 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             else {
                 return send_text(&mut stream, 400, "Parameter timer fehlt");
             };
-            let path = state.config().timers_path();
-            let mut store = TimerStore::load(&path).unwrap_or_default();
-            let removed = store.remove(timer_id);
-            let _ = store.save(&path);
-            send_json(&mut stream, 200, &json!({ "ok": removed }))
+            match state.update_timers(|store| store.remove(timer_id).then_some(())) {
+                Ok(removed) => {
+                    if *state.recording.lock().unwrap() == Some(timer_id) {
+                        state.stop_recording.store(true, Ordering::Relaxed);
+                    }
+                    send_json(&mut stream, 200, &json!({ "ok": removed.is_some() }))
+                }
+                Err(error) => send_json(
+                    &mut stream,
+                    500,
+                    &json!({ "ok": false, "error": error.to_string() }),
+                ),
+            }
         }
         "/api/record" => {
             if method != "POST" {
@@ -479,20 +639,14 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             let log_name = name.clone();
             let (started, ready) = std::sync::mpsc::sync_channel(0);
             std::thread::spawn(move || {
-                let Ok(_guard) = state_clone.streaming.try_lock() else {
+                let Some(_guard) = state_clone.use_tuner(Some(&service)) else {
                     return;
                 };
-                *state_clone.recording.lock().unwrap() = Some(0);
                 if started.send(()).is_err() {
-                    *state_clone.recording.lock().unwrap() = None;
                     return;
                 }
-                let result = backend::record_service(&config, &service, &path, seconds);
-                *state_clone.recording.lock().unwrap() = None;
-                match result {
-                    Ok(summary) => {
-                        println!("Aufnahme beendet: {log_name} ({} Bytes)", summary.bytes)
-                    }
+                match state_clone.record(0, &service, &path, seconds) {
+                    Ok(bytes) => println!("Aufnahme beendet: {log_name} ({bytes} Bytes)"),
                     Err(error) => eprintln!("Aufnahme fehlgeschlagen: {error}"),
                 }
             });
@@ -504,6 +658,22 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 );
             }
             send_json(&mut stream, 200, &json!({ "ok": true, "file": name }))
+        }
+        "/api/record/stop" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let recording = state.recording.lock().unwrap();
+            if recording.is_none() {
+                return send_json(
+                    &mut stream,
+                    409,
+                    &json!({ "ok": false, "error": "Es läuft keine Aufnahme" }),
+                );
+            }
+            state.stop_recording.store(true, Ordering::Relaxed);
+            drop(recording);
+            send_json(&mut stream, 200, &json!({ "ok": true }))
         }
         "/api/recordings" => {
             let config = state.config();
@@ -584,21 +754,21 @@ fn stream_ts(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resul
     let Some(service) = service else {
         return send_text(stream, 404, "Sender unbekannt");
     };
-    let guard = match state.streaming.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return send_text(
-                stream,
-                409,
-                "Der Tuner ist noch belegt. Beende die laufende Wiedergabe oder Aufnahme.",
-            )
-        }
+    let Some(guard) = state.use_tuner(Some(&service)) else {
+        return send_text(
+            stream,
+            409,
+            "Der Tuner ist noch belegt. Beende die laufende Wiedergabe oder Aufnahme.",
+        );
     };
     let config = state.config();
     let mut started = false;
     let mut failure = None;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let result = backend::stream_service(&config, &service, &mut |chunk| {
+        if state.timer_waiting() {
+            return Ok(false);
+        }
         if !started {
             if stream
                 .write_all(
@@ -634,21 +804,21 @@ fn stream_mse(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resu
     let Some(service) = service else {
         return send_text(stream, 404, "Sender unbekannt");
     };
-    let guard = match state.streaming.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return send_text(
-                stream,
-                409,
-                "Der Tuner ist noch belegt. Beende die laufende Wiedergabe oder Aufnahme.",
-            )
-        }
+    let Some(guard) = state.use_tuner(Some(&service)) else {
+        return send_text(
+            stream,
+            409,
+            "Der Tuner ist noch belegt. Beende die laufende Wiedergabe oder Aufnahme.",
+        );
     };
     let config = state.config();
     let mut started = false;
     let mut failure = None;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let result = backend::stream_mse(&config, &service, &mut |chunk| {
+        if state.timer_waiting() {
+            return Ok(false);
+        }
         if !started {
             if stream
                 .write_all(
@@ -680,68 +850,88 @@ fn stream_mse(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resu
 }
 
 fn spawn_timer_worker(state: Arc<ServerState>) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(15));
-        let Ok(_guard) = state.streaming.try_lock() else {
-            continue;
-        };
-        let config = state.config();
-        let path = config.timers_path();
-        let Ok(mut store) = TimerStore::load(&path) else {
-            continue;
-        };
-        let due = store.due(sat_core::scan::now());
-        let Some(timer) = due.first().cloned() else {
-            continue;
-        };
-        let service = {
-            let database = state.database.lock().unwrap();
-            database.by_id(timer.service_id).cloned()
-        };
-        let Some(service) = service else {
-            if let Some(entry) = store.get_mut(timer.id) {
-                entry.status = TimerStatus::Failed;
-                entry.note = Some("Sender unbekannt".to_string());
-            }
-            let _ = store.save(&path);
-            continue;
-        };
-        let name = format!(
-            "{}-{}.ts",
-            backend::sanitize(&service.display_name()),
-            timer.start_unix
-        );
-        let file_path = config.recordings_dir().join(&name);
-        if let Some(entry) = store.get_mut(timer.id) {
-            entry.status = TimerStatus::Running;
-            entry.file = Some(name.clone());
+    std::thread::spawn(move || {
+        let resumed = state.update_timers(|store| {
+            store.resume_interrupted();
+            Some(())
+        });
+        if let Err(error) = resumed {
+            eprintln!("Timer nicht lesbar: {error}");
         }
-        let _ = store.save(&path);
-        *state.recording.lock().unwrap() = Some(timer.id);
-        let result = backend::record_service(&config, &service, &file_path, timer.duration_seconds);
-        if let Ok(mut store) = TimerStore::load(&path) {
-            if let Some(entry) = store.get_mut(timer.id) {
-                match &result {
-                    Ok(_) => entry.status = TimerStatus::Done,
-                    Err(error) => {
-                        entry.status = TimerStatus::Failed;
-                        entry.note = Some(error.to_string());
-                    }
-                }
+        loop {
+            std::thread::sleep(Duration::from_secs(15));
+            if let Err(error) = run_due_timer(&state) {
+                eprintln!("Timer-Aufnahme fehlgeschlagen: {error}");
             }
-            let _ = store.save(&path);
-        }
-        *state.recording.lock().unwrap() = None;
-        if let Err(error) = result {
-            eprintln!("Timer-Aufnahme fehlgeschlagen: {error}");
         }
     });
 }
 
+fn run_due_timer(state: &ServerState) -> Result<()> {
+    let now = sat_core::scan::now;
+    let due = {
+        let mut due = None;
+        state.update_timers(|store| {
+            let changed = store.expire(now());
+            due = store.due(now()).cloned();
+            changed.then_some(())
+        })?;
+        due
+    };
+    let Some(timer) = due else {
+        return Ok(());
+    };
+    let finish = |change: &dyn Fn(&mut Timer)| {
+        state.update_timers(|store| store.get_mut(timer.id).map(change))
+    };
+    let service = {
+        let database = state.database.lock().unwrap();
+        database.by_id(timer.service_id).cloned()
+    };
+    let Some(service) = service else {
+        finish(&|timer| timer.fail("Sender unbekannt"))?;
+        return Ok(());
+    };
+    // Live streams and scans stop now. A manual recording keeps the tuner.
+    state.timer_waiting.store(true, Ordering::Relaxed);
+    let guard = loop {
+        let guard = state.lock_tuner(Some(&service));
+        if guard.is_some() || timer.remaining(now()).is_none() {
+            break guard;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    state.timer_waiting.store(false, Ordering::Relaxed);
+    let (Some(_guard), Some(seconds)) = (guard, timer.remaining(now())) else {
+        finish(&|timer| timer.fail("Verpasst, der Tuner war belegt"))?;
+        return Ok(());
+    };
+    let name = format!(
+        "{}-{}.ts",
+        backend::sanitize(&service.display_name()),
+        now()
+    );
+    let started = finish(&|timer| {
+        timer.status = TimerStatus::Running;
+        timer.file = Some(name.clone());
+    })?;
+    if started.is_none() {
+        // Deleted while waiting for the tuner.
+        return Ok(());
+    }
+    let path = state.config().recordings_dir().join(&name);
+    let result = state.record(timer.id, &service, &path, seconds);
+    finish(&|timer| match &result {
+        Ok(_) => timer.status = TimerStatus::Done,
+        Err(error) => timer.fail(&error.to_string()),
+    })?;
+    result.map(|_| ())
+}
+
 fn status_json(state: &Arc<ServerState>) -> Value {
     let config = state.config();
-    let guard = state.streaming.try_lock();
-    let (adapters, cam, lock) = if guard.is_ok() {
+    let guard = state.lock_tuner(None);
+    let (adapters, cam, lock) = if guard.is_some() {
         (
             backend::probe(&config).unwrap_or_default(),
             backend::ci_slots(&config).unwrap_or_default(),
@@ -750,7 +940,7 @@ fn status_json(state: &Arc<ServerState>) -> Value {
     } else {
         (Vec::new(), Vec::new(), None)
     };
-    let streaming = guard.is_err();
+    let streaming = guard.is_none();
     drop(guard);
     let player = player::detect_player(&config);
     let database = state.database.lock().unwrap();
@@ -845,6 +1035,7 @@ fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
@@ -920,6 +1111,152 @@ mod tests {
         assert!(!recording_name("Test.json"));
     }
 
+    fn browser_request(host: &str, origin: Option<&str>, fetch_site: Option<&str>) -> Request {
+        Request {
+            method: "POST".into(),
+            path: "/api/config".into(),
+            query: String::new(),
+            body: String::new(),
+            host: Some(host.into()),
+            origin: origin.map(Into::into),
+            fetch_site: fetch_site.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn foreign_websites_are_rejected() {
+        let trusted =
+            |host, origin, site| browser_request(host, origin, site).is_trusted("127.0.0.1");
+        let own = "127.0.0.1:8230";
+        assert!(trusted(own, None, None));
+        assert!(trusted(
+            own,
+            Some("http://127.0.0.1:8230"),
+            Some("same-origin")
+        ));
+        assert!(trusted("[::1]:8230", Some("http://[::1]:8230"), None));
+        assert!(trusted("wohnzimmer:8230", None, Some("none")));
+        assert!(trusted("sat.lan", None, None));
+        assert!(!trusted(own, Some("https://example.com"), None));
+        assert!(!trusted(own, Some("http://127.0.0.1:3000"), None));
+        assert!(!trusted(own, Some("null"), None));
+        assert!(!trusted(own, None, Some("cross-site")));
+        assert!(!trusted(
+            "example.com:8230",
+            Some("http://example.com:8230"),
+            Some("same-origin")
+        ));
+    }
+
+    fn timer_state(name: &str) -> (Arc<ServerState>, PathBuf) {
+        let directory =
+            std::env::temp_dir().join(format!("satviewer-{name}-{}", std::process::id()));
+        let config = Config {
+            data_dir: directory.clone(),
+            // Keeps the test away from real tuners.
+            adapter: 999,
+            ..Config::default()
+        };
+        let state = ServerState::new(
+            config,
+            ChannelDatabase::default(),
+            directory.join("config.json"),
+        );
+        (Arc::new(state), directory)
+    }
+
+    fn sample_service() -> Service {
+        Service {
+            id: 1,
+            name: "ORF 1".to_string(),
+            provider: "ORF".to_string(),
+            service_id: 0x132F,
+            transport_stream_id: 1,
+            original_network_id: 1,
+            pmt_pid: 0x64,
+            pcr_pid: Some(0x65),
+            service_type: 0x19,
+            scrambled: true,
+            ca_system_ids: vec![0x0D95],
+            lcn: Some(2),
+            transponder: sat_core::model::Transponder::new(
+                12_692_000_000,
+                sat_core::model::Polarization::Horizontal,
+                22_000_000,
+            ),
+            streams: Vec::new(),
+            last_seen_unix: 0,
+            favorite: true,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn due_timer_takes_the_tuner_from_a_live_stream() {
+        let (state, directory) = timer_state("timer-live");
+        state
+            .database
+            .lock()
+            .unwrap()
+            .services
+            .push(sample_service());
+        let now = sat_core::scan::now();
+        state
+            .update_timers(|store| Some(store.add(1, "ORF 1", now, 3_600).id))
+            .unwrap();
+        let live = state.use_tuner(None).unwrap();
+        let worker = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || run_due_timer(&state))
+        };
+        while !state.timer_waiting() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.use_tuner(None).is_none());
+        drop(live);
+        // The recording itself fails because the adapter does not exist.
+        assert!(worker.join().unwrap().is_err());
+        assert!(!state.timer_waiting());
+        assert!(state.recording.lock().unwrap().is_none());
+        let store = TimerStore::load(&state.config().timers_path()).unwrap();
+        assert_eq!(store.timers[0].status, TimerStatus::Failed);
+        assert!(store.timers[0].file.is_some());
+        assert!(state.use_tuner(None).is_some());
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn missed_timer_does_not_record() {
+        let (state, directory) = timer_state("timer-missed");
+        state
+            .database
+            .lock()
+            .unwrap()
+            .services
+            .push(sample_service());
+        state
+            .update_timers(|store| Some(store.add(1, "ORF 1", 1_000, 60).id))
+            .unwrap();
+        run_due_timer(&state).unwrap();
+        let store = TimerStore::load(&state.config().timers_path()).unwrap();
+        assert_eq!(store.timers[0].status, TimerStatus::Failed);
+        assert!(store.timers[0].file.is_none());
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn tuner_remembers_its_transponder_until_released() {
+        let (state, _) = timer_state("tuned");
+        let service = sample_service();
+        let guard = state.use_tuner(Some(&service)).unwrap();
+        assert_eq!(
+            *state.tuned.lock().unwrap(),
+            Some(service.transponder.key())
+        );
+        drop(guard);
+        assert!(state.tuned.lock().unwrap().is_none());
+    }
+
     #[test]
     fn booleans_are_parsed() {
         assert_eq!(parse_bool("true".to_string()), Some(true));
@@ -967,29 +1304,7 @@ mod tests {
     #[test]
     fn services_json_marks_favorites() {
         let mut database = ChannelDatabase::default();
-        let mut service = sat_core::model::Service {
-            id: 1,
-            name: "ORF 1".to_string(),
-            provider: "ORF".to_string(),
-            service_id: 0x132F,
-            transport_stream_id: 1,
-            original_network_id: 1,
-            pmt_pid: 0x64,
-            pcr_pid: Some(0x65),
-            service_type: 0x19,
-            scrambled: true,
-            ca_system_ids: vec![0x0D95],
-            lcn: Some(2),
-            transponder: sat_core::model::Transponder::new(
-                12_692_000_000,
-                sat_core::model::Polarization::Horizontal,
-                22_000_000,
-            ),
-            streams: Vec::new(),
-            last_seen_unix: 0,
-            favorite: true,
-            hidden: false,
-        };
+        let mut service = sample_service();
         database.services.push(service.clone());
         service.id = 2;
         service.name = "versteckt".to_string();

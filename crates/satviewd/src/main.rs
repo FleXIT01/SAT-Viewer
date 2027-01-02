@@ -321,7 +321,7 @@ fn command_scan(config: &Config, database: &mut ChannelDatabase, options: &Optio
         collect_nit: mode != "config",
         ..ScanOptions::default()
     };
-    let report = backend::scan(config, &transponders, &options, database);
+    let report = backend::scan(config, &transponders, &options, database, &|| false);
     database.save(&config.database_path())?;
     println!(
         "Transponder mit Lock: {}/{}",
@@ -495,7 +495,7 @@ fn command_record(config: &Config, database: &ChannelDatabase, options: &Options
             seconds.to_string()
         }
     );
-    let summary = backend::record_service(config, service, &path, seconds)?;
+    let summary = backend::record_service(config, service, &path, seconds, &|| false)?;
     println!("Fertig: {} Bytes geschrieben", summary.bytes);
     Ok(())
 }
@@ -522,6 +522,14 @@ fn command_ci(config: &Config) {
                     },
                     slot.slot_type
                 );
+                if !slot.ca_system_ids.is_empty() {
+                    let ids: Vec<String> = slot
+                        .ca_system_ids
+                        .iter()
+                        .map(|id| format!("{id:04X}"))
+                        .collect();
+                    println!("  CA-Systeme: {}", ids.join(", "));
+                }
             }
             println!(
                 "Entschlüsselung erfolgt ausschließlich über das gesteckte CAM-Modul mit gültiger Karte."

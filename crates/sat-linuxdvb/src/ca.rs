@@ -3,6 +3,7 @@ use crate::ioctl;
 use sat_core::error::{Error, Result};
 use sat_core::tuner::CaSlot;
 use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -82,34 +83,30 @@ impl CaDevice {
             .map_err(|err| Error::Cam(format!("CA_RESET fehlgeschlagen: {err}")))
     }
 
-    pub fn send(&self, index: u8, data: &[u8]) -> Result<()> {
-        if data.len() > 256 {
-            return Err(Error::Cam("CAM-Nachricht länger als 256 Bytes".into()));
-        }
-        let mut message = CaMsg {
-            index: index as u32,
-            length: data.len() as u32,
-            ..Default::default()
-        };
-        message.msg[..data.len()].copy_from_slice(data);
-        ioctl::write_from(self.fd(), ioctl::iow::<CaMsg>(b'o', 133), &message)
-            .map_err(|err| Error::Cam(format!("CA_SEND_MSG fehlgeschlagen: {err}")))
+    /// Writes one TPDU. The kernel expects slot and connection in front of it.
+    pub fn send(&self, slot: u8, connection: u8, tpdu: &[u8]) -> Result<()> {
+        let mut message = vec![slot, connection];
+        message.extend_from_slice(tpdu);
+        (&self.file)
+            .write_all(&message)
+            .map_err(|err| Error::Cam(format!("Schreiben an das CI-Modul fehlgeschlagen: {err}")))
     }
 
-    pub fn receive(&self, index: u8, timeout_ms: u64) -> Result<Option<Vec<u8>>> {
+    /// Returns slot, connection and TPDU of the next message.
+    pub fn receive(&self, timeout_ms: u64) -> Result<Option<(u8, u8, Vec<u8>)>> {
         if !ioctl::poll_readable(self.fd(), timeout_ms)
             .map_err(|err| Error::Cam(format!("poll auf CI-Gerät fehlgeschlagen: {err}")))?
         {
             return Ok(None);
         }
-        let mut message = CaMsg {
-            index: index as u32,
-            ..Default::default()
-        };
-        ioctl::read_into(self.fd(), ioctl::ior::<CaMsg>(b'o', 132), &mut message)
-            .map_err(|err| Error::Cam(format!("CA_GET_MSG fehlgeschlagen: {err}")))?;
-        let length = (message.length as usize).min(message.msg.len());
-        Ok(Some(message.msg[..length].to_vec()))
+        let mut buffer = vec![0u8; 64 * 1024];
+        let read = (&self.file)
+            .read(&mut buffer)
+            .map_err(|err| Error::Cam(format!("Lesen vom CI-Modul fehlgeschlagen: {err}")))?;
+        if read < 2 {
+            return Ok(None);
+        }
+        Ok(Some((buffer[0], buffer[1], buffer[2..read].to_vec())))
     }
 }
 
@@ -128,18 +125,5 @@ mod tests {
         assert!(info.flags & CA_CI_MODULE_READY != 0);
         let empty = CaSlotInfo::default();
         assert!(!(empty.flags & CA_CI_MODULE_PRESENT != 0));
-    }
-
-    #[test]
-    fn cam_message_payload_is_copied() {
-        let payload = [0x00, 0x01, 0xA0, 0x04, 0x9F, 0x80, 0x30, 0x00];
-        let mut message = CaMsg {
-            index: 0,
-            length: payload.len() as u32,
-            ..Default::default()
-        };
-        message.msg[..payload.len()].copy_from_slice(&payload);
-        assert_eq!(message.length, 8);
-        assert_eq!(&message.msg[..4], &payload[..4]);
     }
 }

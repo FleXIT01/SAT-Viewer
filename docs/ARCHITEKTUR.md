@@ -53,7 +53,7 @@ getrennt.
 - `channels`: Senderdatenbank als JSON, Zusammenführung über `(Transponder, service_id)`; LCN bleibt
   erhalten, wenn ein erneuter Scan keine mitbringt.
 - `remux`: MPEG-TS → fragmented MP4 für den Browser (siehe unten).
-- `ci`: EN-50221-Codec (TPDU, Session-Layer, APDU-Tags, CICAM-PMT) als reine Datenstrukturen.
+- `ci`: Host-Seite von EN 50221 als Zustandsautomat ohne Hardwarezugriff (`CamSession`, `CaPmt`).
 - `tuner`: Traits `Tuner`, `SectionSource`, `TransportStream`, `AdapterInfo`, `CaSlot`; dazu
   `lock_with_retries`.
 
@@ -70,7 +70,7 @@ getrennt.
   Modulation, 13/18 V nach Polarisation, 22 kHz nach Band, bei DVB-S2 zusätzlich Pilot und Rolloff,
   optional Stream-ID, zuletzt `DTV_TUNE`.
 - `demux`/`dvr`/`ca`: Section- und PES-Filter, DVR-Stream, CI-Gerät (`CA_GET_CAP`, `CA_GET_SLOT_INFO`,
-  `CA_GET_DESCR_INFO`, `CA_SEND_MSG`/`CA_GET_MSG`, `CA_RESET`).
+  `CA_GET_DESCR_INFO`, `CA_RESET`, TPDUs über `read`/`write`).
 - `adapter`: Aufzählung von `/dev/dvb/adapterN` und Implementierung der Core-Traits.
 
 ## Streaming-Pipeline
@@ -121,7 +121,7 @@ Bewusste Entscheidungen:
   `[u8 Track][u32 Länge][Nutzlast]` (Track 0 = Video, 1 = Audio). Kein Container, kein Multiplexing –
   der Client schiebt jede Nutzlast in den `SourceBuffer` des passenden Tracks.
 - **HTTP-Status erst bei Daten.** Der Header wird erst gesendet, wenn der erste verwertbare Chunk fließt.
-  Kommt innerhalb von vier Sekunden nichts (kein Lock, kein Empfang, kein Tuner), antwortet der Server mit
+  Kommt innerhalb von zehn Sekunden nichts (kein Lock, kein Empfang, kein Tuner), antwortet der Server mit
   503 und einer lesbaren Meldung statt mit einer leeren 200-Antwort.
 - **H.264 mit AAC oder MP2.** MPEG Layer II wird für die Browserwiedergabe in AAC-LC umgewandelt. HEVC, UHD und andere Codecs kann der Remuxer nicht; dort bleibt der externe
   Player. Die Oberfläche erkennt das und bietet ihn an.
@@ -133,19 +133,26 @@ Bewusste Entscheidungen:
   kein Framework.
 - `GET /api/epg?id=` fährt den Sender für rund sechs Sekunden an und liest EIT (Present/Following,
   Table-IDs 0x4E–0x6F). Weil das den Tuner belegt, läuft es unter demselben `Mutex` wie Wiedergabe und
-  Aufnahme: ist der Tuner belegt, antwortet die Route mit 409.
+  Aufnahme. Läuft bereits ein Sender desselben Transponders, liest die Route dessen EIT parallel mit,
+  sonst antwortet sie bei belegtem Tuner mit 409. Die Oberfläche lädt das EPG nach dem Bild.
 - Timer liegen als JSON in `timers.json`; ein Thread prüft alle 15 Sekunden, startet fällige Aufnahmen und
   schreibt den Status zurück (`geplant`, `läuft`, `fertig`, `fehler`).
+- Ein fälliger Timer beendet Livestreams und Suchläufe. Eine manuelle Aufnahme behält den Tuner, der Timer
+  nimmt danach den Rest der Sendung auf oder gilt als verpasst. Nach einem Neustart wird eine unterbrochene
+  Timer-Aufnahme in einer neuen Datei fortgesetzt.
 - Favoriten und Ausblenden sind Flags am `Service` in der Senderdatenbank; `channels::visible` und
   `channels::favorites` filtern, ein erneuter Scan behält die Flags.
 
 ## CI/CAM und ORF
 
 Der CI-Slot wird über `/dev/dvb/adapterN/ca0` angesprochen. Ausgelesen werden Fähigkeiten des Geräts,
-Slots und Modulzustand (`CA_CI_MODULE_PRESENT`, `CA_CI_MODULE_READY`). Der EN-50221-Codec in `sat-core`
-kann TPDUs, Sessions und APDUs (CA_INFO, CA_APP_INFO, CICAM-PMT) kodieren und dekodieren; die PMT wird
-nach dem in CI-Implementierungen üblichen Aufbau geschrieben (`capmt_cmd_id`, Programmnummer, Version,
-Programm-Deskriptoren, je Stream Typ/PID/Deskriptoren).
+Slots und Modulzustand (`CA_CI_MODULE_PRESENT`, `CA_CI_MODULE_READY`).
+
+Beim ersten verschlüsselten Sender startet `cam::CamController` einen Thread, der das Modul im ersten Slot
+zurücksetzt und danach verbunden bleibt, denn der Modulstart dauert mehrere Sekunden. Der Kernel erlaubt
+nur einen Zugriff auf `ca0`, deshalb liefert der Thread auch den Slot-Status. `satviewd` liest die PMT des
+Senders und übergibt sie als CA-PMT, beschränkt auf die CA-Systeme, die das Modul meldet. Ändert sich die
+PMT während des Empfangs, bekommt das Modul die neue Fassung. Menüs des Moduls (MMI) werden abgelehnt.
 
 **Bewusste Grenze:** Es gibt keine Software-Entschlüsselung, keine Schlüsselverwaltung und kein
 Cardsharing. Verschlüsselte Sender funktionieren nur, wenn ein Modul mit gültiger Karte gesteckt ist und

@@ -5,6 +5,8 @@ const state = {
   status: null,
   current: null,
   player: null,
+  epg: null,
+  recording: false,
   panel: "epg",
 };
 
@@ -306,9 +308,14 @@ async function startPlayback(service) {
   const player = { controller, url: null };
   state.player = player;
   ui.stop.disabled = false;
-  message(`Lade Programm für ${service.name} …`);
-  await loadEpg(service, controller.signal);
-  if (controller.signal.aborted) return;
+  player.loadEpg = () => {
+    player.loadEpg = () => {};
+    void loadEpg(service);
+  };
+  state.epg?.abort();
+  ui.epgTitle.textContent = `Programm – ${service.name}`;
+  ui.epgHint.textContent = "Das Programm folgt nach dem Bild.";
+  ui.epgList.innerHTML = "";
 
   if (!window.MediaSource) {
     message(
@@ -316,6 +323,7 @@ async function startPlayback(service) {
       "error",
     );
     stopPlayback();
+    player.loadEpg();
     return;
   }
 
@@ -326,20 +334,27 @@ async function startPlayback(service) {
   } catch (error) {
     if (!controller.signal.aborted) message(String(error.message || error), "error");
   } finally {
-    if (state.player === player) stopPlayback();
+    if (state.player === player) {
+      stopPlayback();
+      player.loadEpg();
+    }
+  }
+}
+
+// The server notices a closed stream or a finished EPG query with a delay.
+async function fetchWhenTunerIsFree(url, options) {
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await fetch(url, options);
+    if (response.status !== 409 || attempt === 40) return response;
+    await response.body?.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    options.signal?.throwIfAborted();
   }
 }
 
 async function playStream(service, player) {
   const { controller } = player;
-  let response;
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    response = await fetch(`/mse/${service.id}`, { signal: controller.signal });
-    if (response.status !== 409 || attempt === 9) break;
-    await response.body?.cancel();
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    if (controller.signal.aborted) return;
-  }
+  const response = await fetchWhenTunerIsFree(`/mse/${service.id}`, { signal: controller.signal });
   if (!response.ok) throw new Error(await response.text());
   if (!response.body) throw new Error("Der Browser liefert keinen Streaming-Rumpf.");
   const reader = response.body.getReader();
@@ -404,6 +419,7 @@ async function playStream(service, player) {
   } else {
     message(`Wiedergabe läuft: ${service.name}`, "ok");
   }
+  player.loadEpg();
   // The promise resolves only after appending media below.
   void ui.video.play().catch(() => {
     /* Autoplay kann blockiert sein; der Nutzer startet mit Play. */
@@ -423,7 +439,10 @@ async function playStream(service, player) {
         if (target) target(payload);
       }
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        message("Der Stream wurde beendet. Kein Empfang mehr oder eine geplante Aufnahme beginnt.", "warn");
+        break;
+      }
       pending = concatBytes(pending, value);
     }
   } catch (error) {
@@ -459,14 +478,52 @@ async function playExternal() {
   }
 }
 
-async function recordCurrent() {
-  if (!state.current) return;
+const MAX_RECORDING_SECONDS = 4 * 3600;
+
+function showRecording(active) {
+  recordButton.textContent = active ? "Aufnahme stoppen" : "Aufnehmen";
+  if (active && !state.recording) message("Aufnahme läuft", "warn");
+  if (!active && state.recording) {
+    message("Aufnahme beendet", "ok");
+    void loadRecordings();
+  }
+  state.recording = active;
+}
+
+async function toggleRecording() {
+  recordButton.disabled = true;
   try {
-    const payload = await getJson(`/api/record?id=${state.current.id}&seconds=600`, {
-      method: "POST",
-    });
+    if (state.recording) {
+      await getJson("/api/record/stop", { method: "POST" });
+      message("Aufnahme wird beendet …");
+    } else {
+      await recordCurrent();
+    }
+  } catch (error) {
+    message(`Aufnahme: ${error.message || error}`, "error");
+  } finally {
+    recordButton.disabled = false;
+    void loadStatus();
+  }
+}
+
+async function recordCurrent() {
+  if (!state.current) {
+    message("Wähle zuerst einen Sender.", "warn");
+    return;
+  }
+  const { id } = state.current;
+  stopPlayback();
+  message("Starte Aufnahme …");
+  try {
+    const response = await fetchWhenTunerIsFree(
+      `/api/record?id=${id}&seconds=${MAX_RECORDING_SECONDS}`,
+      { method: "POST" },
+    );
+    const payload = await response.json();
     if (payload.ok) {
-      message(`Aufnahme läuft: ${payload.file}`, "ok");
+      showRecording(true);
+      message(`Aufnahme läuft, höchstens vier Stunden: ${payload.file}`, "ok");
       await loadRecordings();
     } else {
       message(payload.error || "Aufnahme nicht gestartet", "error");
@@ -476,7 +533,10 @@ async function recordCurrent() {
   }
 }
 
-async function loadEpg(service, signal) {
+async function loadEpg(service) {
+  state.epg?.abort();
+  state.epg = new AbortController();
+  const { signal } = state.epg;
   ui.epgTitle.textContent = `Programm – ${service.name}`;
   ui.epgHint.textContent = "Lade Programm …";
   ui.epgList.innerHTML = "";
@@ -537,6 +597,14 @@ async function addTimer(service, event) {
   }
 }
 
+const TIMER_STATUS = {
+  planned: "geplant",
+  running: "läuft",
+  done: "fertig",
+  failed: "fehlgeschlagen",
+  cancelled: "abgebrochen",
+};
+
 async function loadTimers() {
   try {
     const payload = await getJson("/api/timers");
@@ -557,7 +625,8 @@ async function loadTimers() {
       name.textContent = `${timer.name || "Sender"} – ${timer.service || timer.service_id}`;
       const status = document.createElement("span");
       status.className = "epg-duration";
-      status.textContent = timer.status;
+      status.textContent = TIMER_STATUS[timer.status] || timer.status;
+      if (timer.note) status.title = timer.note;
       const remove = document.createElement("button");
       remove.className = "button ghost small";
       remove.textContent = "Löschen";
@@ -676,6 +745,7 @@ async function loadStatus() {
   try {
     const payload = await getJson("/api/status");
     state.status = payload;
+    showRecording(payload.recording);
     if (payload.streaming && !payload.adapters.length) return;
     if (payload.lock) {
       ui.lock.textContent = payload.lock.lock ? "vorhanden" : "kein Lock";
@@ -703,9 +773,6 @@ async function loadStatus() {
       : "kein CI-Slot";
     ui.playerInfo.textContent = payload.player || "nicht gefunden";
     ui.external.textContent = payload.player ? "Im externen Player" : "Stream-Adresse kopieren";
-    if (payload.recording) {
-      message("Aufnahme läuft", "warn");
-    }
   } catch (error) {
     /* Statusabfrage ist unkritisch */
   }
@@ -717,7 +784,7 @@ async function scan(mode) {
   ui.scanStored.disabled = true;
   ui.scanConfig.disabled = true;
   try {
-    const payload = await getJson(`/api/scan?mode=${mode}`);
+    const payload = await getJson(`/api/scan?mode=${mode}`, { method: "POST" });
     const report = payload.report || {};
     const errors = (report.errors || []).length;
     message(
@@ -796,7 +863,7 @@ ui.video.addEventListener("error", () => {
 const recordButton = document.createElement("button");
 recordButton.className = "button ghost";
 recordButton.textContent = "Aufnehmen";
-recordButton.addEventListener("click", recordCurrent);
+recordButton.addEventListener("click", toggleRecording);
 document.querySelector(".player-controls").appendChild(recordButton);
 
 if (location.hash.replace("#", "") === "einstellungen") {

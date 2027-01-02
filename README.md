@@ -37,12 +37,12 @@ für den Host verbunden.
 | Live-Streaming | implementiert: PID-Filter → DVR → HTTP (`/stream/<id>`, MPEG-TS) |
 | Videobild im Browser | implementiert: Remuxer MPEG-TS → fragmented MP4 (`/mse/<id>`), Wiedergabe über MSE |
 | Zeitversetzte Browser-Wiedergabe | Pause, Zurückspulen im Live-Puffer und Rückkehr zum Live-Bild. Bis zu rund einer Minute, abhängig vom verfügbaren Browserspeicher. |
-| Aufnahme | implementiert: `.ts` auf Platte, zeitbegrenzt oder bis Abbruch, Start/Stopp per Weboberfläche |
-| Timer | implementiert: Anlegen aus der Senderliste oder aus dem EPG, Hintergrundprüfung alle 15 s |
-| EPG | implementiert: EIT-Auswertung (Present/Following) für den gewählten Sender |
+| Aufnahme | implementiert: `.ts` auf Platte, Start und Stopp per Weboberfläche, dort höchstens vier Stunden |
+| Timer | implementiert: Anlegen aus der Senderliste oder aus dem EPG, Hintergrundprüfung alle 15 s. Ein fälliger Timer beendet Livebild und Suchlauf. |
+| EPG | implementiert: EIT-Auswertung (Present/Following) für den gewählten Sender, auch während der Wiedergabe |
 | Favoriten und Ausblenden | implementiert: Stern in der Senderliste, ausgeblendete Sender verschwinden |
 | Einstellungen | implementiert: Weboberfläche und `GET`/`PUT /api/config` |
-| CI/CAM (ORF) | implementiert: CI-Slot- und Modulstatus über `/dev/dvb/adapterN/ca0`, EN-50221-Codec |
+| CI/CAM (ORF) | implementiert: Modulstatus und Senderauswahl im Modul (EN 50221, CA-PMT) über `/dev/dvb/adapterN/ca0`. Mit echtem Modul noch ungeprüft. |
 | Weboberfläche + HTTP-API | implementiert: Player, Senderliste, EPG, Timer, Aufnahmen, Einstellungen |
 | Tuner-Anbindung Windows (DirectShow/BDA) | Registrierte BDA-Tuner werden aufgelistet. Tuning und Empfang sind offen. |
 
@@ -121,7 +121,7 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 | `GET /api/doctor` | Umgebungsprüfung als Textbericht (Treiber, Firmware, Geräte, Rechte) |
 | `GET /api/services?all=1` | Senderliste als JSON; ohne `all` ohne ausgeblendete Sender |
 | `POST /api/service?id=<id>&favorite=0\|1&hidden=0\|1` | Favorit/Ausblenden setzen |
-| `GET /api/scan?mode=stored\|config` | Sendersuchlauf auslösen und Ergebnis zurückgeben |
+| `POST /api/scan?mode=stored\|config` | Sendersuchlauf auslösen und Ergebnis zurückgeben |
 | `GET /api/epg?id=<id>` | Programminformationen des Senders (Live-Abfrage über EIT, ca. 6 s) |
 | `POST /api/play?id=<id>` | Wiedergabe im externen Player starten |
 | `GET /api/config` | Konfiguration, Pfade |
@@ -130,10 +130,14 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 | `POST /api/timers?id=<id>&start=<unix>&duration=<sek>` | Timer anlegen |
 | `POST /api/timers/delete?timer=<id>` | Timer löschen |
 | `POST /api/record?id=<id>&seconds=<sek>` | Aufnahme starten (Datei landet im Aufnahmeverzeichnis) |
+| `POST /api/record/stop` | Laufende Aufnahme beenden |
 | `GET /api/recordings` | Aufnahmen im Verzeichnis mit Größe |
 | `GET /api/recordings/download?file=<name>` | Aufnahme als TS-Datei herunterladen |
 | `GET /stream/<id>` | MPEG-TS-Livestream (für mpv, VLC, jeden TS-Player) |
 | `GET /mse/<id>` | fragmented MP4 für den Browser-Player (siehe unten) |
+
+Die API beantwortet nur Anfragen der eigenen Oberfläche und von Programmen wie mpv oder curl. Anfragen
+fremder Webseiten und öffentlicher Domainnamen lehnt der Server mit HTTP 403 ab.
 
 Der TS-Stream funktioniert mit jedem Player, der MPEG-TS über HTTP versteht:
 
@@ -153,7 +157,7 @@ Base64-Init-Segmente je Track), danach Frames im Format `[Track 0=Video, 1=Audio
 - Unterstützt werden **H.264**, **AAC-LC** und **MPEG Layer II**. Der Daemon wandelt MP2 für den Browser in AAC-LC um.
 - **HEVC/H.265 und UHD** kann der Remuxer nicht, dort meldet die Oberfläche das und bietet den
   externen Player an.
-- Kommt innerhalb von vier Sekunden kein verwertbarer Datenstrom (kein Lock, kein Empfang), antwortet
+- Kommt innerhalb von zehn Sekunden kein verwertbarer Datenstrom (kein Lock, kein Empfang), antwortet
   der Server mit HTTP 503 und einer lesbaren Meldung statt mit einer leeren 200-Antwort.
 
 ## Architektur in einem Absatz
@@ -185,7 +189,7 @@ Vollständige Beschreibung: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md). Nächste
   dort bleibt der externe Player (mpv/VLC) der Weg. Der Browser entscheidet selbst, ob er den Codec
   dekodieren kann – die Oberfläche zeigt es an.
 - **Ein Tuner gleichzeitig:** Wiedergabe, Aufnahme und EPG-Abfrage teilen sich den Tuner; läuft etwas,
-  antworten die anderen Routen mit HTTP 409.
+  antworten die anderen Routen mit HTTP 409. Das EPG des eingestellten Transponders bleibt abrufbar.
 - **ISO 6937 teilweise:** Die DVB-Zeichentabelle ist für westeuropäische Texte (inkl. Umlauten über
   kombinierende Akzente) umgesetzt; seltene Zeichen außerhalb dieses Bereichs werden ersatzweise
   abgebildet.

@@ -212,8 +212,8 @@ Der VM-Test benötigt alle drei Dateien im selben Verzeichnis.
 
 ## LNB und DiSEqC
 
-Standardwerte: unteres Band 9,75 GHz, oberes Band 10,6 GHz, Umschaltung bei 11,7 GHz, 13 V für horizontal,
-18 V für vertikal. Unicable und Multischalter mit anderen Grenzen lassen sich in der Konfiguration ändern:
+Standardwerte: unteres Band 9,75 GHz, oberes Band 10,6 GHz, Umschaltung bei 11,7 GHz, 13 V für vertikal,
+18 V für horizontal. Unicable und Multischalter mit anderen Grenzen lassen sich in der Konfiguration ändern:
 
 ```json
 {

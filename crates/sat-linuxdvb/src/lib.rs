@@ -3,6 +3,7 @@
 pub mod abi;
 pub mod adapter;
 pub mod ca;
+pub mod cam;
 pub mod demux;
 pub mod dvr;
 pub mod frontend;
@@ -13,6 +14,7 @@ pub use adapter::{
     DEFAULT_ROOT,
 };
 pub use ca::CaDevice;
+pub use cam::CamController;
 pub use demux::Demux;
 pub use dvr::DvrStream;
 pub use frontend::{build_tune_properties, Frontend, FrontendInfo, Lnb};

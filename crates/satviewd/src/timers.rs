@@ -30,6 +30,24 @@ pub struct Timer {
     pub note: Option<String>,
 }
 
+impl Timer {
+    /// Seconds left to record, 0 for an open end, `None` once the timer is over.
+    pub fn remaining(&self, now_unix: u64) -> Option<u64> {
+        if self.duration_seconds == 0 {
+            return Some(0);
+        }
+        self.start_unix
+            .saturating_add(self.duration_seconds)
+            .checked_sub(now_unix)
+            .filter(|seconds| *seconds > 0)
+    }
+
+    pub fn fail(&mut self, note: &str) {
+        self.status = TimerStatus::Failed;
+        self.note = Some(note.to_string());
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TimerStore {
     #[serde(default)]
@@ -88,12 +106,34 @@ impl TimerStore {
         self.timers.iter_mut().find(|timer| timer.id == id)
     }
 
-    pub fn due(&self, now_unix: u64) -> Vec<Timer> {
-        self.timers
-            .iter()
-            .filter(|timer| timer.status == TimerStatus::Planned && timer.start_unix <= now_unix)
-            .cloned()
-            .collect()
+    /// Returns the earliest timer to record now.
+    pub fn due(&self, now_unix: u64) -> Option<&Timer> {
+        self.sorted().into_iter().find(|timer| {
+            timer.status == TimerStatus::Planned
+                && timer.start_unix <= now_unix
+                && timer.remaining(now_unix).is_some()
+        })
+    }
+
+    /// Marks planned timers whose end has passed. Returns whether any changed.
+    pub fn expire(&mut self, now_unix: u64) -> bool {
+        let mut changed = false;
+        for timer in &mut self.timers {
+            if timer.status == TimerStatus::Planned && timer.remaining(now_unix).is_none() {
+                timer.fail("Verpasst, der Tuner war belegt oder der Daemon lief nicht");
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Plans recordings again that a previous run of the daemon left unfinished.
+    pub fn resume_interrupted(&mut self) {
+        for timer in &mut self.timers {
+            if timer.status == TimerStatus::Running {
+                timer.status = TimerStatus::Planned;
+            }
+        }
     }
 
     pub fn sorted(&self) -> Vec<&Timer> {
@@ -128,9 +168,31 @@ mod tests {
         store.add(1, "B", 5_000, 60);
         let running = store.add(1, "C", 50, 60).id;
         store.get_mut(running).unwrap().status = TimerStatus::Running;
-        let due = store.due(1_000);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].name, "A");
+        assert!(store.due(99).is_none());
+        assert_eq!(store.due(159).unwrap().name, "A");
+        assert!(store.due(160).is_none());
+    }
+
+    #[test]
+    fn late_timers_record_the_rest_or_are_marked_as_missed() {
+        let mut store = TimerStore::default();
+        store.add(1, "A", 100, 60);
+        store.add(1, "offen", 200, 0);
+        assert_eq!(store.timers[0].remaining(130), Some(30));
+        assert_eq!(store.timers[1].remaining(9_000), Some(0));
+        assert!(!store.expire(159));
+        assert!(store.expire(160));
+        assert_eq!(store.timers[0].status, TimerStatus::Failed);
+        assert_eq!(store.timers[1].status, TimerStatus::Planned);
+    }
+
+    #[test]
+    fn interrupted_recordings_are_planned_again() {
+        let mut store = TimerStore::default();
+        let id = store.add(1, "A", 100, 60).id;
+        store.get_mut(id).unwrap().status = TimerStatus::Running;
+        store.resume_interrupted();
+        assert_eq!(store.due(120).unwrap().id, id);
     }
 
     #[test]

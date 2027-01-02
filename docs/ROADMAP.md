@@ -28,7 +28,7 @@ ist.
 - [x] Videobild ohne externen Player: der Daemon packt MPEG-TS in fragmented MP4 um, der Browser spielt es
   über Media Source Extensions. Funktioniert auf Linux und Windows gleich, ohne FFmpeg/GStreamer.
 - [x] Vollbild und Ton in der Weboberfläche; Aufnahme starten/stoppen aus dem Player.
-- [ ] **HEVC/H.265 und UHD** – der Remuxer kann nur H.264 und AAC. Nötig für UHD-Sender; braucht einen
+- [ ] **HEVC/H.265 und UHD** – der Remuxer kann nur H.264 mit AAC oder MP2. Nötig für UHD-Sender; braucht einen
   `hvcC`-Pfad und einen Browser, der HEVC in MSE unterstützt (heute nur teilweise der Fall).
 - [ ] Umschalten der Audiospur, Teletext, Untertitel.
 - [ ] Eigenes Frontend (Qt, Slint oder natives Fenster) statt der Weboberfläche, falls das im Alltag
@@ -60,8 +60,9 @@ ist.
 
 ## M6 – CI/CAM-Vertiefung
 
-- Vollständige EN-50221-Session: Ressourcenmanager, Anwendungs-Sessions, CA-PMT-Aushandlung,
-  Menüführung des Moduls.
+- [x] EN-50221-Session: Ressourcenmanager, Anwendungs-Sessions und CA-PMT für den gewählten Sender.
+- [ ] Abnahme mit echtem Modul und ORF-Karte.
+- [ ] Menüführung des Moduls (MMI).
 - Verhalten bei Kartenentnahme, Modultausch und Mehrfach-PMT dokumentieren und testen.
 - Unverändert gilt: keine Software-Entschlüsselung, kein Cardsharing.
 
