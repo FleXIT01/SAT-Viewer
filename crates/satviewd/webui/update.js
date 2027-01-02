@@ -63,6 +63,10 @@ async function update() {
       message("SAT-Viewer ist aktuell.", "ok");
       return;
     }
+    if (state.status.autostarted) {
+      message("Neue Version verfügbar. Klicke im Anwendungsmenü mit rechts auf SAT-Viewer und wähle „Aktualisieren“.", "warn");
+      return;
+    }
     if (!canUpdate) {
       message(`Neue Version verfügbar: https://github.com/${REPOSITORY}`, "warn");
       return;
@@ -71,7 +75,7 @@ async function update() {
       "Neue Version laden?",
       "SAT-Viewer startet neu und fragt dabei nach deinem Passwort. Meist dauert das etwa eine Minute.",
     ];
-    if (state.recording) question.push("ACHTUNG: Die laufende Aufnahme wird dabei beendet.");
+    if (state.recording) question.push("ACHTUNG: Die laufende Aufnahme wird unterbrochen und geht danach in einer neuen Datei weiter.");
     if (!window.confirm(question.join("\n\n"))) return;
     stopPlayback();
     await getJson("/api/update", { method: "POST" });

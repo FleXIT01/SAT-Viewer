@@ -1,4 +1,5 @@
 import http.server
+import os
 import signal
 import subprocess
 import sys
@@ -75,6 +76,84 @@ class VmRunnerTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join()
+
+    def run_viewer(self, source, status, environment=None, body=None):
+        """Runs a guest that is a Python program. `status` answers /api/status."""
+        class Viewer(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/":
+                    answer = b"<title>SAT-Viewer</title>"
+                else:
+                    answer = status()
+                    if answer is None:
+                        return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def log_message(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as work, \
+                http.server.ThreadingHTTPServer(("127.0.0.1", 0), Viewer) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(RUNNER), "--http-port", str(server.server_port),
+                     str(Path(work) / "vm.log"), "5", sys.executable, "-c",
+                     textwrap.dedent(source), work],
+                    capture_output=True, text=True, timeout=40,
+                    env={**os.environ, "SATVIEWER_CHECK_SECONDS": "0.1", **(environment or {})},
+                )
+                return result, sorted(path.name for path in Path(work).iterdir())
+            finally:
+                server.shutdown()
+
+    # Ends properly only from the second start on.
+    SECOND_START = """
+        import pathlib, sys, time
+        first = pathlib.Path(sys.argv[1]) / "first"
+        print("SATVIEWER-VM: viewer-ready", flush=True)
+        if first.exists():
+            time.sleep(0.5)
+            print("SATVIEWER-VM: passed", flush=True)
+            sys.exit()
+        first.touch()
+    """
+
+    def test_crashed_guest_starts_again(self):
+        result, files = self.run_viewer(self.SECOND_START, lambda: b"{}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("abgestürzt und startet neu", result.stderr)
+        self.assertIn("vm.log.1", files)
+
+    def test_hanging_viewer_starts_again(self):
+        source = self.SECOND_START + "    time.sleep(60)\n"
+        result, _ = self.run_viewer(source, lambda: None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("antwortet nicht mehr", result.stderr)
+
+    def test_recording_keeps_pc_awake_and_sets_alarm(self):
+        with tempfile.TemporaryDirectory() as tools:
+            tool = Path(tools) / "systemd-inhibit"
+            tool.write_text(f'#!/bin/sh\necho "$@" > {tools}/call\nexec sleep 60\n')
+            tool.chmod(0o755)
+            alarm = Path(tools) / "alarm"
+            alarm.write_text("")
+            start = int(time.time()) + 7200
+            status = b'{"awake": {"needed": true, "wake_unix": %d}}' % start
+            source = """
+                import time
+                print("SATVIEWER-VM: viewer-ready", flush=True)
+                time.sleep(1.5)
+                print("SATVIEWER-VM: passed", flush=True)
+            """
+            result, _ = self.run_viewer(source, lambda: status, {
+                "PATH": f"{tools}:{os.environ['PATH']}", "SATVIEWER_WAKE_ALARM": str(alarm),
+            })
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--what=sleep:idle", (Path(tools) / "call").read_text())
+            self.assertEqual(alarm.read_text(), str(start - 180))
 
     def check_viewer_lifecycle(self, port, number):
         source = textwrap.dedent(r"""

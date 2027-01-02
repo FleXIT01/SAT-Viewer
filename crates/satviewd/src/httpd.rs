@@ -3,13 +3,15 @@ use crate::config::{Config, RecordingFormat};
 use crate::conversion::{self, Job, Queue};
 use crate::doctor;
 use crate::epg::{self, EpgStore};
+use crate::library::{Info, Library};
 use crate::playback::{self, Playback, StartAt};
 use crate::player;
 use crate::timers::{Broadcast, Repeat, Series, Timer, TimerStatus, TimerStore};
 use sat_core::channels::ChannelDatabase;
 use sat_core::error::{Error, Result};
 use sat_core::model::{Service, Transponder};
-use sat_core::scan::ScanOptions;
+use sat_core::scan::{EpgEntry, ScanOptions};
+use sat_core::ts::StreamCheck;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -59,6 +61,7 @@ pub struct ServerState {
     /// Why the last recording ended early.
     recording_problem: Mutex<Option<String>>,
     conversions: Queue,
+    library: Library,
     /// A due timer needs the tuner. Live streams and scans give way.
     timer_waiting: AtomicBool,
     /// Held while timers.json is read, changed and written.
@@ -74,6 +77,15 @@ struct Recording {
     file: String,
     since_unix: u64,
     until_unix: u64,
+}
+
+/// Saved while it runs.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct ManualRecording {
+    service_id: u32,
+    title: String,
+    text: String,
+    end_unix: u64,
 }
 
 /// Lets others see the recording as long as it runs.
@@ -121,6 +133,7 @@ impl Drop for BackgroundGuard<'_> {
 impl ServerState {
     pub fn new(config: Config, database: ChannelDatabase, config_path: PathBuf) -> Self {
         let epg = EpgStore::load(&config.epg_path());
+        let library = Library::load(config.library_path());
         let conversions = Queue::load(config.conversions_path());
         ServerState {
             config: Mutex::new(config),
@@ -144,6 +157,7 @@ impl ServerState {
             stop_recording: AtomicBool::new(false),
             recording_problem: Mutex::new(None),
             conversions,
+            library,
             timer_waiting: AtomicBool::new(false),
             timers: Mutex::new(()),
         }
@@ -256,14 +270,49 @@ impl ServerState {
         self.stop_recording.load(Ordering::Relaxed) || self.shutting_down()
     }
 
+    fn check_space(&self) -> Result<()> {
+        let directory = self.config().recordings_dir();
+        std::fs::create_dir_all(&directory)?;
+        // Leave room for a few minutes at least.
+        match backend::free_bytes(&directory) {
+            Some(free) if free < 2 * backend::MIN_FREE_BYTES => {
+                Err(Error::Unsupported(backend::DISK_FULL.into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The event that is on air.
+    fn current_event(&self, service: &Service) -> Option<EpgEntry> {
+        let now = sat_core::scan::now() as i64;
+        let epg = self.epg.lock().unwrap();
+        epg.events(service, now, now + 1).first().copied().cloned()
+    }
+
     /// Records while the caller holds the tuner.
-    fn record(&self, service: &Service, name: &str, seconds: u64) -> Result<u64> {
+    fn record(&self, service: &Service, name: &str, seconds: u64, info: Info) -> Result<u64> {
+        self.check_space()?;
         let config = self.config();
         let path = config.recordings_dir().join(name);
-        let result = backend::record_service(&config, service, &path, seconds, &|| {
-            self.must_stop_recording()
-        });
-        if config.recording.format == RecordingFormat::Mp4 && path.exists() {
+        self.library.change(name, |entry| *entry = info)?;
+        let mut check = StreamCheck::default();
+        let result = backend::record_service(
+            &config,
+            service,
+            &path,
+            seconds,
+            &|| self.must_stop_recording(),
+            &mut check,
+        );
+        if !path.exists() {
+            self.library.remove(name)?;
+            return result.map(|summary| summary.bytes);
+        }
+        self.library.change(name, |entry| {
+            entry.disturbed_seconds = Some(check.disturbed_seconds);
+            entry.scrambled_seconds = check.scrambled_seconds;
+        })?;
+        if config.recording.format == RecordingFormat::Mp4 {
             self.conversions.add(Job {
                 file: name.to_string(),
                 keep_original: false,
@@ -274,35 +323,52 @@ impl ServerState {
 
     /// Records until the time is over or the user stops. After an interruption
     /// it goes on in a new file.
-    fn record_manually(&self, service: &Service, title: &str, mut name: String, seconds: u64) {
-        let end = Instant::now() + Duration::from_secs(seconds);
+    fn record_manually(&self, service: &Service, plan: &ManualRecording, mut name: String) {
+        let saved = self.config().manual_recording_path();
+        if let Err(error) = sat_core::channels::save_json(&saved, plan) {
+            eprintln!("Aufnahme nicht vorgemerkt: {error}");
+        }
+        let now = sat_core::scan::now;
         let mut interruptions = 0;
         loop {
-            let left = end.saturating_duration_since(Instant::now()).as_secs();
+            let left = plan.end_unix.saturating_sub(now()).max(1);
             let recording = self.announce_recording(0, service, &name, left);
-            let result = self.record(service, &name, left.max(1));
+            let info = Info {
+                title: plan.title.clone(),
+                channel: service.display_name(),
+                text: plan.text.clone(),
+                ..Info::default()
+            };
+            let result = self.record(service, &name, left, info);
+            if self.shutting_down() {
+                // The next start records the rest, if it comes in time.
+                return;
+            }
             let received = self.config().recordings_dir().join(&name).exists();
             let problem = match result {
                 Ok(bytes) => {
                     println!("Aufnahme beendet: {name} ({bytes} Bytes)");
-                    return;
+                    break;
                 }
                 Err(error) => error.to_string(),
             };
             eprintln!("Aufnahme unterbrochen: {problem}");
             interruptions += u32::from(received);
             // Without any reception at the start, trying again is no use.
-            let give_up = interruptions == 0 || interruptions > MAX_INTERRUPTIONS;
+            let give_up = interruptions == 0
+                || interruptions > MAX_INTERRUPTIONS
+                || self.check_space().is_err();
             if !give_up {
                 std::thread::sleep(Duration::from_secs(3));
             }
-            if give_up || self.must_stop_recording() || Instant::now() >= end {
+            if give_up || self.must_stop_recording() || now() >= plan.end_unix {
                 *self.recording_problem.lock().unwrap() = Some(problem);
-                return;
+                break;
             }
-            name = recording_file_name(title, service);
+            name = recording_file_name(&plan.title, service);
             drop(recording);
         }
+        std::fs::remove_file(saved).ok();
     }
 
     fn running_recording(&self) -> Option<Recording> {
@@ -386,6 +452,8 @@ pub fn serve(state: Arc<ServerState>) -> Result<()> {
     spawn_timer_worker(Arc::clone(&state));
     spawn_epg_worker(Arc::clone(&state));
     spawn_conversion_worker(Arc::clone(&state));
+    resume_manual_recording(Arc::clone(&state));
+    spawn_box_watch(Arc::clone(&state));
     for connection in listener.incoming() {
         match connection {
             Ok(stream) => {
@@ -704,6 +772,8 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             send_json(&mut stream, 200, &json!({ "ok": true }))?;
             drop(stream);
             shut_down(state);
+            // The user wants no more recordings. Updates and crashes resume them.
+            std::fs::remove_file(state.config().manual_recording_path()).ok();
             std::process::exit(0);
         }
         "/api/update" => {
@@ -977,15 +1047,23 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                     &json!({ "ok": false, "error": "Sender unbekannt" }),
                 );
             };
-            let now = sat_core::scan::now();
-            let event = {
-                let epg = state.epg.lock().unwrap();
-                epg.events(&service, now as i64, now as i64 + 1)
-                    .first()
-                    .map(|event| event.name.clone())
-            };
-            let title = event.unwrap_or_default();
+            if let Err(error) = state.check_space() {
+                return send_json(
+                    &mut stream,
+                    507,
+                    &json!({ "ok": false, "error": error.to_string() }),
+                );
+            }
+            let event = state.current_event(&service);
+            let (title, text) =
+                event.map_or_else(Default::default, |event| (event.name, event.text));
             let name = recording_file_name(&title, &service);
+            let plan = ManualRecording {
+                service_id: id,
+                title,
+                text,
+                end_unix: sat_core::scan::now() + seconds,
+            };
             let state_clone = Arc::clone(state);
             let log_name = name.clone();
             let (started, ready) = std::sync::mpsc::sync_channel(0);
@@ -999,7 +1077,7 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                     return;
                 }
                 drop(recording);
-                state_clone.record_manually(&service, &title, log_name, seconds);
+                state_clone.record_manually(&service, &plan, log_name);
             });
             if ready.recv().is_err() {
                 return send_json(
@@ -1056,12 +1134,18 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                         "interlaced": playback::read_mp4(&entry.path())
                             .is_some_and(|info| info.interlaced),
                         "converting": state.conversions.progress(name),
+                        "info": state.library.get(name),
                         "running": state.is_recording_to(name),
                     }));
                 }
             }
             files.sort_by_key(|file| std::cmp::Reverse(file["modified_unix"].as_u64()));
-            send_json(&mut stream, 200, &json!({ "recordings": files }))
+            let free = backend::free_bytes(&directory);
+            send_json(
+                &mut stream,
+                200,
+                &json!({ "recordings": files, "free_bytes": free }),
+            )
         }
         "/api/recordings/delete" => {
             if method != "POST" {
@@ -1075,10 +1159,48 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             if let Some(reason) = in_use(state, &name) {
                 return send_text(&mut stream, 409, reason);
             }
-            match std::fs::remove_file(state.config().recordings_dir().join(name)) {
-                Ok(()) => send_json(&mut stream, 200, &json!({ "ok": true })),
+            let directory = state.config().recordings_dir();
+            match std::fs::remove_file(directory.join(&name)) {
+                Ok(()) => {
+                    let other = Path::new(&name);
+                    if !["ts", "mp4"]
+                        .iter()
+                        .any(|format| directory.join(other.with_extension(format)).exists())
+                    {
+                        state.library.remove(&name)?;
+                    }
+                    send_json(&mut stream, 200, &json!({ "ok": true }))
+                }
                 Err(error) => send_text(&mut stream, 500, &format!("Nicht gelöscht: {error}")),
             }
+        }
+        "/api/recordings/preview" => {
+            let Some(name) = query_param(&request.query, "file")
+                .filter(|name| recording_name(name) && name.ends_with(".ts"))
+            else {
+                return send_text(&mut stream, 400, "Ungültiger Aufnahmename");
+            };
+            match playback::preview(&state.config().recordings_dir().join(name)) {
+                Ok(data) => send_bytes(&mut stream, 200, "video/mp4", &data),
+                Err(error) => send_text(&mut stream, 404, &error.to_string()),
+            }
+        }
+        "/api/recordings/position" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let file = query_param(&request.query, "file").filter(|name| recording_name(name));
+            let second = query_param(&request.query, "second")
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|second| second.is_finite() && *second >= 0.0);
+            let (Some(file), Some(second)) = (file, second) else {
+                return send_text(&mut stream, 400, "Aufnahme oder Stelle fehlt");
+            };
+            if !state.config().recordings_dir().join(&file).is_file() {
+                return send_text(&mut stream, 404, "Aufnahme nicht gefunden");
+            }
+            state.library.change(&file, |info| info.position = second)?;
+            send_json(&mut stream, 200, &json!({ "ok": true }))
         }
         "/api/recordings/convert" => {
             if method != "POST" {
@@ -1127,7 +1249,13 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 return send_text(&mut stream, 409, "Diesen Namen gibt es schon");
             }
             match std::fs::rename(directory.join(&name), directory.join(&renamed)) {
-                Ok(()) => send_json(&mut stream, 200, &json!({ "ok": true, "file": renamed })),
+                Ok(()) => {
+                    state.library.copy(&name, &renamed)?;
+                    state
+                        .library
+                        .change(&renamed, |info| info.title = title.trim().to_string())?;
+                    send_json(&mut stream, 200, &json!({ "ok": true, "file": renamed }))
+                }
                 Err(error) => send_text(&mut stream, 500, &format!("Nicht umbenannt: {error}")),
             }
         }
@@ -1602,7 +1730,20 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
     }
     state.stop_recording.store(false, Ordering::Relaxed);
     let recording = state.announce_recording(timer.id, &service, &name, seconds);
-    let result = state.record(&service, &name, seconds);
+    let info = Info {
+        title: timer.name.clone(),
+        channel: service.display_name(),
+        text: if timer.episode.is_empty() {
+            state
+                .current_event(&service)
+                .map(|event| event.text)
+                .unwrap_or_default()
+        } else {
+            timer.episode.clone()
+        },
+        ..Info::default()
+    };
+    let result = state.record(&service, &name, seconds, info);
     drop(recording);
     if state.shutting_down() {
         // Keep it as running, so that the next start records the rest.
@@ -1621,6 +1762,47 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
         Err(error) => timer.fail(&error.to_string()),
     })?;
     result.map(|_| ())
+}
+
+/// The start script connects a hanging box again.
+fn spawn_box_watch(state: Arc<ServerState>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        if backend::box_hangs() && (updater_available() || autostarted()) {
+            eprintln!("Die Box liefert trotz Signal keine Daten. Neustart.");
+            shut_down(&state);
+            std::process::exit(EXIT_FOR_RESTART);
+        }
+    });
+}
+
+/// Goes on with a manual recording that a crash or an update has interrupted.
+fn resume_manual_recording(state: Arc<ServerState>) {
+    let path = state.config().manual_recording_path();
+    let Some(plan) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<ManualRecording>(&text).ok())
+    else {
+        return;
+    };
+    let service = state
+        .database
+        .lock()
+        .unwrap()
+        .by_id(plan.service_id)
+        .cloned();
+    let Some(service) = service.filter(|_| plan.end_unix > sat_core::scan::now() + 10) else {
+        std::fs::remove_file(path).ok();
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Some(_guard) = state.use_tuner(Some(&service)) {
+            println!("Aufnahme von {} geht weiter.", service.display_name());
+            state.stop_recording.store(false, Ordering::Relaxed);
+            let name = recording_file_name(&plan.title, &service);
+            state.record_manually(&service, &plan, name);
+        }
+    });
 }
 
 fn spawn_conversion_worker(state: Arc<ServerState>) {
@@ -1834,9 +2016,15 @@ impl ServiceUpdate {
 
 /// Asks scripts/sat-viewer.sh to load the new version and start again.
 const EXIT_FOR_UPDATE: i32 = 10;
+const EXIT_FOR_RESTART: i32 = 11;
 
 fn updater_available() -> bool {
     std::env::var_os("SATVIEWER_UPDATER").is_some()
+}
+
+/// Whether SAT-Viewer started together with the PC.
+fn autostarted() -> bool {
+    std::env::var_os("SATVIEWER_AUTOSTARTED").is_some()
 }
 
 /// Ends streams and recordings and waits until the files are complete.
@@ -1872,6 +2060,27 @@ fn hardware_json(state: &ServerState, config: &Config) -> Value {
     hardware
 }
 
+/// Tells the start script when the PC must not sleep and when to wake it.
+fn awake_json(state: &ServerState, config: &Config) -> Value {
+    let now = sat_core::scan::now();
+    let next = TimerStore::load(&config.timers_path())
+        .ok()
+        .and_then(|store| {
+            store
+                .sorted()
+                .iter()
+                .find(|timer| {
+                    timer.status == TimerStatus::Planned && timer.remaining(now).is_some()
+                })
+                .map(|timer| timer.start_unix)
+        });
+    let soon = next.is_some_and(|start| start < now + 600);
+    json!({
+        "needed": soon || state.running_recording().is_some() || state.conversions.first().is_some(),
+        "wake_unix": next.filter(|_| config.recording.wake),
+    })
+}
+
 fn status_json(state: &Arc<ServerState>) -> Value {
     let config = state.config();
     let hardware = hardware_json(state, &config);
@@ -1886,6 +2095,7 @@ fn status_json(state: &Arc<ServerState>) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "commit": env!("SATVIEWER_COMMIT"),
         "can_update": updater_available(),
+        "autostarted": autostarted(),
         "adapters": hardware["adapters"],
         "cam": hardware["cam"],
         "lock": lock,
@@ -1898,6 +2108,7 @@ fn status_json(state: &Arc<ServerState>) -> Value {
         "updated_unix": database.updated_unix,
         "recording": recording.is_some(),
         "recording_now": recording,
+        "awake": awake_json(state, &config),
         "recording_problem": *state.recording_problem.lock().unwrap(),
         "conversion_problem": state.conversions.problem(),
         "scan": *state.scan.lock().unwrap(),
@@ -1984,6 +2195,7 @@ fn status_text(status: u16) -> &'static str {
         409 => "Conflict",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "OK",
     }
 }

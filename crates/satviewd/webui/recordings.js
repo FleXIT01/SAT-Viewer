@@ -7,6 +7,7 @@ const BEHIND_SECONDS = 60;
 const recordButton = el("record");
 const recordLength = el("record-length");
 const recordingFormat = el("recording-format");
+const recordingWake = el("recording-wake");
 // Recording goes on a little, because programmes often end late.
 const AFTER_EVENT_SECONDS = 300;
 
@@ -120,10 +121,26 @@ function fileSize(bytes) {
 
 let progressTimer = 0;
 
+// An hour in HD needs about 4 GB.
+function showFreeSpace(bytes) {
+  if (bytes === null || bytes === undefined) return;
+  const space = el("recording-space");
+  const hours = Math.floor(bytes / 4e9);
+  space.textContent = `Frei: ${fileSize(bytes)}, das reicht für etwa ${hours} Stunden in HD.`;
+  space.classList.toggle("warn", hours < 5);
+}
+
+let shownRecordings = "";
+
 async function loadRecordings() {
   try {
     const payload = await getJson("/api/recordings");
     const files = payload.recordings || [];
+    showFreeSpace(payload.free_bytes);
+    // Drawing the list again would load all preview pictures again.
+    const shown = JSON.stringify(files);
+    if (shown === shownRecordings && ui.recordingList.children.length) return;
+    shownRecordings = shown;
     ui.recordingList.innerHTML = "";
     if (files.length === 0) {
       ui.recordingList.innerHTML = '<div class="empty">Noch keine Aufnahmen.</div>';
@@ -142,13 +159,70 @@ async function loadRecordings() {
   }
 }
 
+function clockTime(seconds) {
+  const parts = [Math.floor(seconds / 60) % 60, Math.floor(seconds) % 60];
+  if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600));
+  return parts.map((part, index) => (index ? String(part).padStart(2, "0") : part)).join(":");
+}
+
+function recordingProblem(file) {
+  const { disturbed_seconds: disturbed, scrambled_seconds: scrambled } = file.info;
+  // The module needs a moment at the start.
+  if (scrambled > 10) return `⚠ ${playingTime(scrambled)} verschlüsselt. Prüfe CI-Modul und Karte.`;
+  if (disturbed > 2) return `⚠ Empfang an ${disturbed} Sekunden gestört`;
+  return "";
+}
+
+const previewObserver = new IntersectionObserver((entries) => {
+  for (const { isIntersecting, target } of entries) {
+    if (!isIntersecting) continue;
+    previewObserver.unobserve(target);
+    target.src = target.dataset.src;
+  }
+});
+
+// A short silent piece of the recording serves as its picture.
+function recordingPreview(file) {
+  const video = document.createElement("video");
+  video.className = "recording-preview";
+  video.muted = true;
+  video.preload = "auto";
+  video.tabIndex = -1;
+  if (file.running) return video;
+  const name = encodeURIComponent(file.name);
+  if (file.name.endsWith(".mp4")) {
+    video.preload = "metadata";
+    const second = Math.min(900, (file.duration_seconds || 0) * 0.3);
+    video.dataset.src = `/api/recordings/download?file=${name}#t=${second.toFixed(1)}`;
+  } else {
+    video.dataset.src = `/api/recordings/preview?file=${name}`;
+  }
+  previewObserver.observe(video);
+  return video;
+}
+
 function recordingRow(file, names) {
   const row = document.createElement("div");
   row.className = "row epg-row recording-row";
   const name = document.createElement("span");
   name.className = "epg-name";
-  name.textContent = recordingTitle(file.name);
+  name.textContent = file.info.title || recordingTitle(file.name);
   name.title = file.name;
+  const text = [file.info.channel, file.info.text].filter(Boolean).join(" · ");
+  if (text) {
+    const details = document.createElement("span");
+    details.className = "recording-text";
+    details.textContent = text;
+    details.title = text;
+    name.append(details);
+  }
+  const problem = recordingProblem(file);
+  if (problem) {
+    const warning = document.createElement("span");
+    warning.className = "recording-text recording-problem";
+    warning.textContent = problem;
+    name.append(warning);
+  }
   const time = document.createElement("span");
   time.className = "epg-time";
   time.textContent = formatTime(recordingStart(file));
@@ -165,7 +239,8 @@ function recordingRow(file, names) {
     .join(" · ");
   const play = document.createElement("button");
   play.className = "button small";
-  play.textContent = "Ansehen";
+  const seen = file.info.position;
+  play.textContent = seen > 0 ? `Weiter ab ${clockTime(seen)}` : "Ansehen";
   play.addEventListener("click", () => playRecording(file));
   const download = document.createElement("a");
   download.className = "button ghost small";
@@ -187,7 +262,7 @@ function recordingRow(file, names) {
     addAction("Umbenennen", renameRecording);
     addAction("Löschen", deleteRecording);
   }
-  row.append(time, name, size, actions);
+  row.append(recordingPreview(file), time, name, size, actions);
   return row;
 }
 
@@ -218,25 +293,34 @@ async function renameRecording(name) {
   await changeRecording("rename", name, `&title=${encodeURIComponent(title)}`);
 }
 
-async function loadRecordingFormat() {
+async function loadRecordingSettings() {
   const { config } = await getJson("/api/config");
   recordingFormat.value = config.recording.format;
+  recordingWake.checked = config.recording.wake;
 }
 
-async function saveRecordingFormat() {
+async function saveRecordingSettings() {
   try {
     const { config } = await getJson("/api/config");
+    const formatChanged = config.recording.format !== recordingFormat.value;
     config.recording.format = recordingFormat.value;
+    config.recording.wake = recordingWake.checked;
     await getJson("/api/config", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(config),
     });
     if (state.configPayload) state.configPayload.config.recording = config.recording;
-    message(`Neue Aufnahmen werden als ${recordingFormat.value.toUpperCase()} gespeichert.`, "ok");
+    if (formatChanged) {
+      message(`Neue Aufnahmen werden als ${recordingFormat.value.toUpperCase()} gespeichert.`, "ok");
+    } else if (recordingWake.checked) {
+      message("Der PC wacht für geplante Aufnahmen auf, wenn er im Standby ist. Ganz ausgeschaltet geht das nicht.", "ok");
+    } else {
+      message("Der PC wird nicht mehr aufgeweckt.", "ok");
+    }
   } catch (error) {
-    message(`Format nicht gespeichert: ${error.message || error}`, "error");
-    void loadRecordingFormat().catch(() => {});
+    message(`Nicht gespeichert: ${error.message || error}`, "error");
+    void loadRecordingSettings().catch(() => {});
   }
 }
 
@@ -290,6 +374,7 @@ function playMp4(file, player) {
     "loadedmetadata",
     () => {
       startPicture(ui.video, el("picture"), file.interlaced);
+      if (player.from) ui.video.currentTime = player.from;
       showPlaying(player);
     },
     { once: true, signal },
@@ -305,11 +390,37 @@ function playMp4(file, player) {
   ui.video.src = `/api/recordings/download?file=${encodeURIComponent(file.name)}`;
 }
 
+// Saves the place, so that watching can go on there later.
+function rememberPosition(player) {
+  const { signal } = player.controller;
+  let saved = player.from || 0;
+  const save = (second) => {
+    saved = second;
+    const query = `file=${encodeURIComponent(player.recording)}&second=${second.toFixed(1)}`;
+    void fetch(`/api/recordings/position?${query}`, { method: "POST", keepalive: true }).catch(() => {});
+  };
+  const current = () => {
+    const { currentTime, duration } = ui.video;
+    // The beginning and the credits are not worth going on from.
+    return currentTime < 30 || currentTime > duration * 0.97 ? 0 : currentTime;
+  };
+  ui.video.addEventListener(
+    "timeupdate",
+    () => {
+      if (Math.abs(ui.video.currentTime - saved) > 15) save(current());
+    },
+    { signal },
+  );
+  ui.video.addEventListener("pause", () => save(current()), { signal });
+  ui.video.addEventListener("ended", () => save(0), { signal });
+}
+
 function showPlaying(player) {
   ui.overlay.classList.add("hidden");
   ui.fullscreen.disabled = false;
   ui.nowPlaying.textContent = `Aufnahme: ${recordingTitle(player.recording)}`;
   message("Aufnahme wird abgespielt. Mit der Leiste im Bild kannst du spulen.", "ok");
+  rememberPosition(player);
   void ui.video.play().catch(() => {});
 }
 
@@ -319,7 +430,8 @@ async function playRecording(file) {
   state.current = null;
   renderServices();
   const title = recordingTitle(name);
-  const player = { controller: new AbortController(), url: null, recording: name, tracks: {} };
+  const from = file.info?.position || 0;
+  const player = { controller: new AbortController(), url: null, recording: name, tracks: {}, from };
   state.player = player;
   ui.stop.disabled = false;
   message(`Lade ${title} …`);
@@ -368,7 +480,7 @@ async function playRecording(file) {
     clearTimeout(seekTimer);
     loading?.abort();
   });
-  if (!player.controller.signal.aborted) load(0);
+  if (!player.controller.signal.aborted) load(player.from);
 }
 
 async function loadRecordingFrom(time, player, mediaSource, signal) {
@@ -430,5 +542,6 @@ async function loadRecordingFrom(time, player, mediaSource, signal) {
 recordButton.addEventListener("click", toggleRecording);
 recordLength.value = localStorage.getItem("record-length") || "open";
 recordLength.addEventListener("change", () => localStorage.setItem("record-length", recordLength.value));
-recordingFormat.addEventListener("change", saveRecordingFormat);
-void loadRecordingFormat().catch(() => {});
+recordingFormat.addEventListener("change", saveRecordingSettings);
+recordingWake.addEventListener("change", saveRecordingSettings);
+void loadRecordingSettings().catch(() => {});

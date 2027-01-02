@@ -174,6 +174,61 @@ impl TsSectionReader {
     }
 }
 
+/// Finds lost, damaged and encrypted packets in a received stream.
+#[derive(Debug, Default)]
+pub struct StreamCheck {
+    counters: HashMap<u16, u8>,
+    rest: Vec<u8>,
+    /// Number of seconds with lost or damaged packets.
+    pub disturbed_seconds: u64,
+    pub scrambled_seconds: u64,
+    last_disturbed: Option<u64>,
+    last_scrambled: Option<u64>,
+}
+
+impl StreamCheck {
+    /// `second` tells when the data arrived.
+    pub fn feed(&mut self, data: &[u8], second: u64) {
+        self.rest.extend_from_slice(data);
+        let buffer = std::mem::take(&mut self.rest);
+        let mut position = 0;
+        while position + TS_PACKET_SIZE <= buffer.len() {
+            if buffer[position] != TS_SYNC_BYTE {
+                position += 1;
+                continue;
+            }
+            self.packet(&buffer[position..position + TS_PACKET_SIZE], second);
+            position += TS_PACKET_SIZE;
+        }
+        self.rest = buffer[position..].to_vec();
+    }
+
+    fn packet(&mut self, packet: &[u8], second: u64) {
+        let pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
+        if pid == 0x1fff {
+            return;
+        }
+        if packet[3] & 0xc0 != 0 && self.last_scrambled != Some(second) {
+            self.last_scrambled = Some(second);
+            self.scrambled_seconds += 1;
+        }
+        let (has_field, has_payload) = (packet[3] & 0x20 != 0, packet[3] & 0x10 != 0);
+        let announced = has_field && packet[4] > 0 && packet[5] & 0x80 != 0;
+        let mut damaged = packet[1] & 0x80 != 0;
+        if has_payload {
+            let counter = packet[3] & 0x0f;
+            if let Some(last) = self.counters.insert(pid, counter) {
+                // A packet may be sent twice.
+                damaged |= !announced && counter != last && counter != (last + 1) & 0x0f;
+            }
+        }
+        if damaged && self.last_disturbed != Some(second) {
+            self.last_disturbed = Some(second);
+            self.disturbed_seconds += 1;
+        }
+    }
+}
+
 pub fn sync_offset(data: &[u8]) -> Option<usize> {
     if data.len() < TS_PACKET_SIZE {
         return None;
@@ -280,5 +335,25 @@ mod tests {
         let mut data = vec![0xAA, 0xBB, 0xCC];
         data.extend_from_slice(&packet(0, true, 0, &[]));
         assert_eq!(sync_offset(&data), Some(3));
+    }
+
+    #[test]
+    fn stream_check_counts_seconds_with_gaps() {
+        let packet = |counter: u8, flags: u8| {
+            let mut packet = vec![TS_SYNC_BYTE, 0x01, 0x00, 0x10 | flags | (counter & 0x0f)];
+            packet.resize(TS_PACKET_SIZE, 0);
+            packet
+        };
+        let mut check = StreamCheck::default();
+        let good: Vec<u8> = (0..40).flat_map(|counter| packet(counter, 0)).collect();
+        // Reads need not end at a packet.
+        check.feed(&good[..1000], 0);
+        check.feed(&good[1000..], 0);
+        check.feed(&packet(39, 0), 1);
+        assert_eq!((check.disturbed_seconds, check.scrambled_seconds), (0, 0));
+        check.feed(&packet(45, 0), 2);
+        check.feed(&packet(49, 0), 2);
+        check.feed(&packet(50, 0xc0), 3);
+        assert_eq!((check.disturbed_seconds, check.scrambled_seconds), (1, 1));
     }
 }

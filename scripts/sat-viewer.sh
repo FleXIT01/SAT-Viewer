@@ -7,6 +7,8 @@
 #   ./scripts/sat-viewer.sh --prepare    Werkzeuge installieren, Programm und Treiber vorab bauen
 #   ./scripts/sat-viewer.sh --install    Eintrag im Anwendungsmenü anlegen
 #   ./scripts/sat-viewer.sh --uninstall  Eintrag wieder entfernen
+#   ./scripts/sat-viewer.sh --autostart  mit dem PC starten, ohne Passwort (--no-autostart beendet das)
+#   ./scripts/sat-viewer.sh --update     neue Version laden, wenn SAT-Viewer mit dem PC startet
 #   ./scripts/sat-viewer.sh --host-status | --ohne-tuner | --usb-test
 set -eu
 
@@ -16,7 +18,7 @@ cargo=cargo
 risk="SAT-Viewer übergibt die TBS5580 an eine virtuelle Maschine.
 Früher ist der Rechner beim Betrieb der Box eingefroren. Die Ursache ist nicht geklärt.
 Speichere vor dem ersten Start offene Arbeit."
-usage="Aufruf: $0 [--stop | --window | --prepare | --install | --uninstall | --host-status | --ohne-tuner | --usb-test]"
+usage="Aufruf: $0 [--stop | --window | --prepare | --install | --uninstall | --autostart | --no-autostart | --update | --host-status | --ohne-tuner | --usb-test]"
 desktop_file="${XDG_DATA_HOME:-$HOME/.local/share}/applications/sat-viewer.desktop"
 consent="${XDG_CONFIG_HOME:-$HOME/.config}/satviewer/box-an-vm-uebergeben"
 
@@ -190,22 +192,100 @@ Icon=video-television
 Terminal=$terminal
 StartupNotify=true
 Categories=AudioVideo;Video;TV;
-Actions=stop;
+Actions=stop;update;autostart;no-autostart;
 
 [Desktop Action stop]
 Name=Beenden
 Exec="$program" --stop
+
+[Desktop Action update]
+Name=Aktualisieren
+Exec="$program" --update
+
+[Desktop Action autostart]
+Name=Mit dem PC starten
+Exec="$program" --autostart
+
+[Desktop Action no-autostart]
+Name=Nicht mehr mit dem PC starten
+Exec="$program" --no-autostart
 DESKTOP
     # Show the entry without a new login.
     update-desktop-database "$(dirname "$desktop_file")" 2>/dev/null || true
 }
 
-# Entries of earlier versions opened a terminal. GNOME ignores a change of
+# Entries of earlier versions lack actions or opened a terminal. GNOME ignores a change of
 # Terminal= alone until the next login, so the new entry has another command.
 renew_desktop_entry() {
-    if can_use_windows && grep -qF "$repo/scripts/sat-viewer.sh\" --desktop" "$desktop_file" 2>/dev/null; then
+    if can_use_windows && grep -qF "$repo/scripts/sat-viewer.sh" "$desktop_file" 2>/dev/null &&
+        ! grep -q '^Exec=.* --no-autostart$' "$desktop_file"; then
         write_desktop_entry
     fi
+}
+
+service=/etc/systemd/system/satviewer.service
+
+tell() {
+    if [ -t 1 ] || ! can_use_windows; then
+        echo "$1"
+    else
+        zenity --info "--title=SAT-Viewer" --width=420 --text="$1" || true
+    fi
+}
+
+# Without a terminal, the desktop asks for the password.
+use_windows_without_terminal() {
+    if [ ! -t 0 ] && can_use_windows; then
+        SATVIEWER_GUI=1
+        export SATVIEWER_GUI
+    fi
+}
+
+# Waits for the service, which may be building the driver for a new kernel.
+wait_for_service() {
+    window=""
+    if [ -n "${SATVIEWER_GUI:-}" ] && ! request /; then
+        sleep 900 | zenity --progress "--title=SAT-Viewer" --width=420 --pulsate --no-cancel \
+            --text="SAT-Viewer startet …" >/dev/null 2>&1 &
+        window=$!
+    fi
+    result=0
+    until_service_answers || result=$?
+    [ -z "$window" ] || kill "$window" 2>/dev/null || true
+    return "$result"
+}
+
+until_service_answers() {
+    attempts=0
+    until request /; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 600 ] || ! systemctl is-active --quiet satviewer.service; then
+            if [ "$attempts" -ge 600 ] || [ "$(systemctl show -P SubState satviewer.service)" != auto-restart ]; then
+                tell "SAT-Viewer startet nicht. Ist die TBS-Box angesteckt und eingeschaltet? Mehr steht in: journalctl -u satviewer"
+                return 1
+            fi
+        fi
+        sleep 1
+    done
+}
+
+start_service() {
+    use_windows_without_terminal
+    case "$(systemctl show -P SubState satviewer.service)" in
+        running | start*) ;;
+        *) as_root "$repo/scripts/autostart.sh" start ;;
+    esac
+    wait_for_service && open_browser
+}
+
+find_recordings_dir() {
+    videos="$(xdg-user-dir VIDEOS 2>/dev/null || true)"
+    # Without a configured folder, xdg-user-dir prints the home directory.
+    if [ -z "$videos" ] || [ "${videos%/}" = "${HOME%/}" ]; then
+        videos="$HOME/Videos"
+    fi
+    recordings="$videos/SAT-Viewer"
+    mkdir -p "$recordings"
 }
 
 title="--title=SAT-Viewer"
@@ -250,6 +330,10 @@ start_from_desktop() {
     renew_desktop_entry
     if request /; then
         open_browser
+        exit 0
+    fi
+    if [ -f "$service" ]; then
+        start_service
         exit 0
     fi
     if ! can_use_windows; then
@@ -308,7 +392,14 @@ case "$mode" in
     start|--ohne-tuner|--usb-test|--experimental-vfio=*) ;;
     # Earlier menu entries use --desktop.
     --window | --desktop) start_from_desktop ;;
-    --prepare) ;;
+    --prepare | --autostart | --update) ;;
+    --no-autostart)
+        use_windows_without_terminal
+        if [ -f "$service" ]; then
+            as_root "$repo/scripts/autostart.sh" disable
+        fi
+        tell "SAT-Viewer startet nicht mehr mit dem PC."
+        exit 0 ;;
     --stop)
         if ! request /; then
             echo "SAT-Viewer läuft nicht."
@@ -356,6 +447,49 @@ update() {
     exec "$repo/scripts/sat-viewer.sh" "$mode"
 }
 
+set_up_autostart() {
+    use_windows_without_terminal
+    if [ ! -d /run/systemd/system ]; then
+        tell "Der automatische Start braucht systemd."
+        return 1
+    fi
+    if [ ! -f "$consent" ]; then
+        tell "Starte SAT-Viewer zuerst einmal normal und prüfe, ob alles läuft."
+        return 1
+    fi
+    if request / && ! [ -f "$service" ]; then
+        tell "Beende SAT-Viewer zuerst und wähle dann noch einmal „Mit dem PC starten“."
+        return 1
+    fi
+    find_rust
+    (cd "$repo" && build)
+    find_recordings_dir
+    as_root "$repo/scripts/autostart.sh" enable "$repo/target/release/satviewd" "$recordings"
+    wait_for_service && tell "SAT-Viewer startet jetzt mit dem PC. Ein Passwort ist dafür nicht mehr nötig."
+}
+
+update_service() {
+    if [ ! -f "$service" ]; then
+        tell "Klicke in SAT-Viewer auf „Nach Updates suchen“."
+        return 0
+    fi
+    use_windows_without_terminal
+    before="$(git -C "$repo" rev-parse HEAD)"
+    if ! git -C "$repo" pull --ff-only origin main; then
+        tell "Aktualisieren nicht möglich. Besteht eine Internetverbindung?"
+        return 1
+    fi
+    find_rust
+    if ! (cd "$repo" && build); then
+        git -C "$repo" reset --keep "$before"
+        tell "Die neue Version lässt sich nicht bauen. Die bisherige läuft weiter."
+        return 1
+    fi
+    as_root "$repo/scripts/autostart.sh" update "$repo/target/release/satviewd"
+    renew_desktop_entry
+    wait_for_service && tell "SAT-Viewer ist auf dem neuesten Stand."
+}
+
 run() {
     if [ "$(id -u)" = 0 ]; then
         echo "Starte $0 als normaler Benutzer. Das Skript fragt bei Bedarf nach sudo." >&2
@@ -367,19 +501,17 @@ run() {
         open_browser
         return 0
     fi
+    if [ "$mode" = start ] && [ -f "$service" ]; then
+        start_service
+        return
+    fi
     install_build_tools
     case "$mode" in
         start)
             wait_for_box
             "$repo/scripts/tbs-test-vm.sh" --check --usb-test
             ask_once
-            videos="$(xdg-user-dir VIDEOS 2>/dev/null || true)"
-            # Without a configured folder, xdg-user-dir prints the home directory.
-            if [ -z "$videos" ] || [ "${videos%/}" = "${HOME%/}" ]; then
-                videos="$HOME/Videos"
-            fi
-            recordings="$videos/SAT-Viewer"
-            mkdir -p "$recordings"
+            find_recordings_dir
             echo "Aufnahmen: $recordings"
             set -- --usb-confirmed --state-dir=/var/lib/satviewer-vm-usb-test --recordings-dir="$recordings" ;;
         --prepare) ;;
@@ -420,4 +552,8 @@ run() {
     return "$status"
 }
 
-run
+case "$mode" in
+    --autostart) set_up_autostart ;;
+    --update) update_service ;;
+    *) run ;;
+esac

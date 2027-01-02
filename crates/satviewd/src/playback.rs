@@ -6,7 +6,7 @@ use sat_core::psi;
 use sat_core::remux::Mp4File;
 use sat_core::ts::{TsSectionReader, TS_PACKET_SIZE, TS_SYNC_BYTE};
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -215,6 +215,29 @@ pub fn read_mp4(path: &Path) -> Option<Mp4Info> {
         }
         position += size;
     }
+}
+
+/// Cuts a few pictures out of a recording for a preview.
+pub fn preview(path: &Path) -> Result<Vec<u8>> {
+    let length = duration(path).unwrap_or(0.0);
+    // The first minutes often belong to the previous programme.
+    let from = StartAt::Second((length * 0.3).min(900.0));
+    let mut playback = Playback::open(path, from, &|| false)?;
+    let video = playback.recording.program.video;
+    if video.map(|(_, stream_type)| stream_type) != Some(0x1b) {
+        return Err(Error::Unsupported("Kein H.264-Bild".into()));
+    }
+    let bytes = playback.recording.file.metadata()?.len() as f64;
+    // Two seconds contain at least one complete picture.
+    let wanted = (bytes / length.max(1.0) * 2.5) as usize;
+    let mut mp4 = Mp4File::new(new_remuxer(video, None)?, Cursor::new(Vec::new()))?;
+    let mut read = 0;
+    playback.packets(&|| false, &mut |data| {
+        mp4.push_ts(data)?;
+        read += data.len();
+        Ok(read < wanted.clamp(400_000, 12_000_000))
+    })?;
+    Ok(mp4.finish()?.into_inner())
 }
 
 /// Writes a recording as MP4 without changing the picture. `go_on` gets the

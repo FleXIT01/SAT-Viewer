@@ -4,6 +4,7 @@ mod conversion;
 mod doctor;
 mod epg;
 mod httpd;
+mod library;
 mod playback;
 mod player;
 mod timers;
@@ -507,7 +508,14 @@ fn command_record(config: &Config, database: &ChannelDatabase, options: &Options
             seconds.to_string()
         }
     );
-    let summary = backend::record_service(config, service, &path, seconds, &|| false)?;
+    let summary = backend::record_service(
+        config,
+        service,
+        &path,
+        seconds,
+        &|| false,
+        &mut Default::default(),
+    )?;
     println!("Fertig: {} Bytes geschrieben", summary.bytes);
     Ok(())
 }

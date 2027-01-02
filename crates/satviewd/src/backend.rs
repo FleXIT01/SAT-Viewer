@@ -4,7 +4,9 @@ use sat_core::error::{Error, Result};
 use sat_core::model::{LockInfo, Service, Transponder};
 use sat_core::remux::{Output, Remuxer, StreamDescription, TrackKind};
 use sat_core::scan::{scan_transponder, ScanOptions, ScanOutcome};
+use sat_core::ts::StreamCheck;
 use serde::Serialize;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LockReport {
@@ -206,6 +208,18 @@ pub fn media_frame(track: TrackKind, data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(data);
     out
 }
+
+/// How often in a row the locked tuner delivered no data at all.
+static STALLS: AtomicU32 = AtomicU32::new(0);
+
+/// A box in this state works again after it was connected anew.
+pub fn box_hangs() -> bool {
+    STALLS.load(Ordering::Relaxed) >= 3
+}
+
+/// A recording ends before the disk is completely full.
+pub const MIN_FREE_BYTES: u64 = 1_000_000_000;
+pub const DISK_FULL: &str = "Die Festplatte ist fast voll. Lösche alte Aufnahmen.";
 
 /// Converts a transport stream for the browser player: one header line, then
 /// the media segments.
@@ -706,11 +720,13 @@ mod imp {
             };
             if read == 0 {
                 if last_packet.elapsed() >= Duration::from_secs(5) {
+                    STALLS.fetch_add(1, Ordering::Relaxed);
                     return Err(Error::Tuner("Keine Transportpakete vom DVB-Gerät".into()));
                 }
                 continue;
             }
             last_packet = Instant::now();
+            STALLS.store(0, Ordering::Relaxed);
             total += read as u64;
             if !sink(&buffer[..read])? {
                 break;
@@ -811,6 +827,15 @@ mod imp {
                 dvr.read_chunk(&mut buffer)?
             };
             total += read as u64;
+            if read > 0 {
+                STALLS.store(0, Ordering::Relaxed);
+            } else if total == 0
+                && !media.header_sent
+                && wait_started.elapsed() > Duration::from_secs(9)
+            {
+                STALLS.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::Tuner("Keine Transportpakete vom DVB-Gerät".into()));
+            }
             let one_track_is_enough = wait_started.elapsed() > Duration::from_secs(4);
             if !media.push(&buffer[..read], one_track_is_enough, sink)? {
                 break;
@@ -833,6 +858,7 @@ mod imp {
         path: &Path,
         max_seconds: u64,
         should_stop: &dyn Fn() -> bool,
+        check: &mut StreamCheck,
     ) -> Result<StreamSummary> {
         if let Some(parent) = path
             .parent()
@@ -841,6 +867,7 @@ mod imp {
             std::fs::create_dir_all(parent)?;
         }
         let mut output = None;
+        let mut next_space_check = 0;
         stream_service(config, service, &mut |chunk| {
             if should_stop() {
                 return Ok(false);
@@ -850,6 +877,14 @@ mod imp {
             }
             let (file, started) = output.as_mut().unwrap();
             file.write_all(chunk)?;
+            let second = started.elapsed().as_secs();
+            check.feed(chunk, second);
+            if second >= next_space_check {
+                next_space_check = second + 5;
+                if free_bytes(path).is_some_and(|free| free < MIN_FREE_BYTES) {
+                    return Err(Error::Unsupported(DISK_FULL.into()));
+                }
+            }
             Ok(max_seconds == 0 || started.elapsed().as_secs() < max_seconds)
         })
     }
@@ -860,6 +895,10 @@ mod imp {
             high_local_oscillator_hz: config.lnb.high_band_hz,
             band_threshold_hz: config.lnb.switch_hz,
         }
+    }
+
+    pub fn free_bytes(path: &Path) -> Option<u64> {
+        sat_linuxdvb::free_bytes(path)
     }
 
     pub fn platform() -> &'static str {
@@ -950,8 +989,13 @@ mod imp {
         _path: &std::path::Path,
         _max_seconds: u64,
         _should_stop: &dyn Fn() -> bool,
+        _check: &mut StreamCheck,
     ) -> Result<StreamSummary> {
         Err(Error::Unsupported(MESSAGE.to_string()))
+    }
+
+    pub fn free_bytes(_path: &std::path::Path) -> Option<u64> {
+        None
     }
 
     pub fn platform() -> &'static str {

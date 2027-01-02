@@ -29,6 +29,7 @@ USB_TEST=0
 USB_CONFIRMED=0
 RECORDINGS_DIR=""
 UPDATER=""
+AUTOSTARTED=""
 CACHE_ROOT=/var/cache/satviewer
 VFIO_CONTROLLER=""
 KEEP=0
@@ -120,6 +121,8 @@ for argument in "$@"; do
         --state-dir=*) STATE_DIR="${argument#*=}" ;;
         # The caller loads a new version when this script exits with status 10.
         --updater) UPDATER=1 ;;
+        # Runs as a service, which cannot load a new version.
+        --autostarted) AUTOSTARTED=1 ;;
         --recordings-dir=*) RECORDINGS_DIR="${argument#*=}" ;;
         --web-port=*) WEB_PORT="${argument#*=}" ;;
         --timeout=*) RUN_TIMEOUT="${argument#*=}" ;;
@@ -371,6 +374,7 @@ setup_and_test() {
             set -- "$@" --recordings-dir="$RECORDINGS_DIR"
         fi
         [ -z "$UPDATER" ] || set -- "$@" --updater
+        [ -z "$AUTOSTARTED" ] || set -- "$@" --autostarted
     fi
     if [ -n "$VFIO_CONTROLLER" ]; then
         sh "$0" "$@" --experimental-vfio="$VFIO_CONTROLLER"
@@ -641,8 +645,8 @@ depmod -b "$stage" "$RELEASE"
 [ -r "$stage/lib/modules/$RELEASE/modules.dep.bin" ] || fail "Modulindex für den Gast konnte nicht erzeugt werden."
 
 {
-    printf '#!/bin/sh\nexpected_release=%s\nmodules="%s"\nhas_tuner=%s\nviewer=%s\nrecordings=%s\nupdater=%s\n' \
-        "$RELEASE" "$modules" "$has_tuner" "$viewer_mode" "${RECORDINGS_DIR:+1}" "$UPDATER"
+    printf '#!/bin/sh\nexpected_release=%s\nmodules="%s"\nhas_tuner=%s\nviewer=%s\nrecordings=%s\nupdater=%s\nautostarted=%s\n' \
+        "$RELEASE" "$modules" "$has_tuner" "$viewer_mode" "${RECORDINGS_DIR:+1}" "$UPDATER" "$AUTOSTARTED"
     cat <<'GUEST'
 export PATH=/bin
 report() {
@@ -695,6 +699,7 @@ serve_viewer() {
     ip link set lo up && ip addr add 10.0.2.15/24 dev eth0 && ip link set eth0 up || return 1
     export XDG_CONFIG_HOME=/state/config XDG_DATA_HOME=/state/data
     [ -z "$updater" ] || export SATVIEWER_UPDATER=1
+    [ -z "$autostarted" ] || export SATVIEWER_AUTOSTARTED=1
     if [ -n "$recordings" ]; then
         mkdir -p /state/data/satviewer/recordings &&
             mount -t 9p -o trans=virtio,version=9p2000.L sat-recordings /state/data/satviewer/recordings || return 1
@@ -736,6 +741,10 @@ serve_viewer() {
     umount /state || return 1
     if [ "$viewer_status" = 10 ]; then
         report update-requested
+        return 0
+    fi
+    if [ "$viewer_status" = 11 ]; then
+        report restart-requested
         return 0
     fi
     [ "$viewer_status" = 0 ] || [ -f /viewer-stopping ]

@@ -55,6 +55,9 @@ pub enum RecordingFormat {
 pub struct RecordingConfig {
     #[serde(default)]
     pub format: RecordingFormat,
+    /// Wake a sleeping PC for planned recordings.
+    #[serde(default)]
+    pub wake: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,11 +152,7 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        sat_core::channels::save_json(path, self)
     }
 
     pub fn database_path(&self) -> PathBuf {
@@ -166,6 +165,15 @@ impl Config {
 
     pub fn epg_path(&self) -> PathBuf {
         self.data_dir.join("epg.json")
+    }
+
+    pub fn library_path(&self) -> PathBuf {
+        self.data_dir.join("library.json")
+    }
+
+    /// The running manual recording, so that it goes on after a crash.
+    pub fn manual_recording_path(&self) -> PathBuf {
+        self.data_dir.join("recording.json")
     }
 
     pub fn conversions_path(&self) -> PathBuf {

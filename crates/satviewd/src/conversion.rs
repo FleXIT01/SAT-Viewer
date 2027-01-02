@@ -1,5 +1,6 @@
 //! Converts finished recordings to MP4, one after the other.
 
+use sat_core::channels::save_json;
 use sat_core::error::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -37,11 +38,7 @@ impl Queue {
     fn change(&self, change: impl FnOnce(&mut Vec<Job>)) -> Result<()> {
         let mut jobs = self.jobs.lock().unwrap();
         change(&mut jobs);
-        if let Some(directory) = self.path.parent() {
-            std::fs::create_dir_all(directory)?;
-        }
-        std::fs::write(&self.path, serde_json::to_string(&*jobs)?)?;
-        Ok(())
+        save_json(&self.path, &*jobs)
     }
 
     pub fn add(&self, job: Job) -> Result<()> {
