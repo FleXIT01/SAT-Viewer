@@ -126,10 +126,7 @@ pub fn scan_sources(config: &Config, database: &ChannelDatabase) -> Vec<Transpon
     // Older configuration files lack later additions to the start list.
     let start_list = sat_core::presets::startup_transponders();
     for transponder in config.transponders.iter().chain(&start_list) {
-        if transponders
-            .iter()
-            .all(|known| known.key() != transponder.key())
-        {
+        if transponders.iter().all(|known| !known.is_near(transponder)) {
             transponders.push(transponder.clone());
         }
     }
@@ -332,9 +329,9 @@ mod imp {
         layout: &AdapterLayout,
         transponder: &Transponder,
     ) -> Result<LinuxTuner> {
-        for _ in 0..2 {
+        for candidate in [transponder, transponder, &transponder.shifted()] {
             let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
-            if tune_for_lock(&mut tuner, transponder)?.lock {
+            if tune_for_lock(&mut tuner, candidate)?.lock {
                 return Ok(tuner);
             }
         }
@@ -447,7 +444,10 @@ mod imp {
         let path = layout.ca(0);
         {
             let mut cam = CAM.lock().unwrap();
-            if !cam.as_ref().is_some_and(|cam| cam.path() == path) {
+            if !cam
+                .as_ref()
+                .is_some_and(|cam| cam.path() == path && cam.is_alive())
+            {
                 *cam = None;
                 *cam = CamController::start(&path)?;
             }
@@ -492,6 +492,7 @@ mod imp {
         options: &ScanOptions,
         database: &mut ChannelDatabase,
         should_stop: &dyn Fn() -> bool,
+        on_progress: &mut dyn FnMut(&ScanReport, usize),
     ) -> ScanReport {
         let mut report = ScanReport::default();
         if let Err(error) = check_dvb_access() {
@@ -501,19 +502,17 @@ mod imp {
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let now = sat_core::scan::now();
         let mut pending = std::collections::VecDeque::from(transponders.to_vec());
-        let mut known = transponders
-            .iter()
-            .map(Transponder::key)
-            .collect::<std::collections::HashSet<_>>();
+        let mut known = transponders.to_vec();
         let mut scan_options = options.clone();
         while let Some(transponder) = pending.pop_front() {
             if should_stop() {
                 report.errors.push("Suchlauf vorzeitig beendet".into());
                 break;
             }
+            on_progress(&report, report.scanned_transponders + pending.len() + 1);
             report.scanned_transponders += 1;
-            // The tuner sometimes misses the first attempt.
             let outcome = scan_one(config, &layout, &transponder, &scan_options)
+                .or_else(|_| scan_one(config, &layout, &transponder.shifted(), &scan_options))
                 .or_else(|_| scan_one(config, &layout, &transponder, &scan_options));
             match outcome {
                 Ok(outcome) => {
@@ -524,10 +523,11 @@ mod imp {
                             || !(10_700_000_000..=12_750_000_000).contains(&discovered.frequency_hz)
                             || !(1_000_000..=45_000_000).contains(&discovered.symbol_rate)
                             || known.len() >= 256
-                            || !known.insert(discovered.key())
+                            || known.iter().any(|known| known.is_near(discovered))
                         {
                             continue;
                         }
+                        known.push(discovered.clone());
                         pending.push_back(discovered.clone());
                         report.discovered_transponders += 1;
                     }
@@ -852,6 +852,7 @@ mod imp {
         _options: &ScanOptions,
         _database: &mut ChannelDatabase,
         _should_stop: &dyn Fn() -> bool,
+        _on_progress: &mut dyn FnMut(&ScanReport, usize),
     ) -> ScanReport {
         let mut report = ScanReport::default();
         report.scanned_transponders = transponders.len();

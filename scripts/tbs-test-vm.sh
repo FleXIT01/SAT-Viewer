@@ -33,7 +33,7 @@ CACHE_ROOT=/var/cache/satviewer
 VFIO_CONTROLLER=""
 KEEP=0
 KERNEL=""
-RELEASE="$(uname -r)"
+RELEASE=""
 MODULE_ROOT=/
 FIRMWARE_ROOT=""
 CMDLINE=""
@@ -155,9 +155,6 @@ if [ -n "$VFIO_CONTROLLER" ]; then
     KVM=1
 fi
 
-case "$RELEASE" in
-    ''|*[!0-9A-Za-z._+-]*) fail "Ungültige Kernelversion: $RELEASE" ;;
-esac
 case "$RUN_TIMEOUT" in
     ''|*[!0-9]*) fail "--timeout erwartet eine positive Anzahl Sekunden." ;;
 esac
@@ -386,6 +383,55 @@ setup_and_test() {
     fi
 }
 
+# Kernels for WSL and cloud machines lack an image or the DVB modules.
+usable_release() {
+    [ -e "/boot/vmlinuz-$1" ] || return 1
+    ! command -v modinfo >/dev/null 2>&1 || modinfo -k "$1" -F filename dvb_usb >/dev/null 2>&1
+}
+
+# Prints the newest installed kernel that the guest can boot.
+installed_release() {
+    for image in /boot/vmlinuz-*-generic /boot/vmlinuz-*-amd64; do
+        usable_release "${image#/boot/vmlinuz-}" || continue
+        printf '%s\n' "${image#/boot/vmlinuz-}"
+    done | sort -V | tail -n 1
+}
+
+# The package linux-image-generic would also install hundreds of megabytes of
+# firmware. The packages it refers to are enough for the guest.
+install_guest_kernel() {
+    command -v apt-get >/dev/null 2>&1 || fail "Kein Kernel für den Gast in /boot gefunden."
+    [ "$(id -u)" = 0 ] || fail "Für den Gast fehlt ein Kernel. Starte den Setup-Befehl mit sudo."
+    apt-get update
+    APT_UPDATED=1
+    for package in linux-image-generic linux-image-amd64; do
+        version="$(apt-cache depends "$package" 2>/dev/null |
+            sed -n 's/^ *Depends: linux-image-\([0-9].*\)$/\1/p' | head -n 1)"
+        [ -z "$version" ] || break
+    done
+    [ -n "$version" ] || fail "Die Paketquellen enthalten keinen passenden Kernel."
+    set -- "linux-image-$version" "linux-headers-$version"
+    # Ubuntu ships the DVB modules separately.
+    if apt-cache show "linux-modules-extra-$version" >/dev/null 2>&1; then
+        set -- "$@" "linux-modules-extra-$version"
+    fi
+    install_packages "$@"
+}
+
+if [ -z "$RELEASE" ]; then
+    RELEASE="$(uname -r)"
+    if [ -z "$KERNEL" ] && ! usable_release "$RELEASE"; then
+        found="$(installed_release)"
+        if [ -z "$found" ] && [ "$SETUP" = 1 ]; then
+            install_guest_kernel
+            found="$(installed_release)"
+        fi
+        RELEASE="${found:-$RELEASE}"
+    fi
+fi
+case "$RELEASE" in
+    *[!0-9A-Za-z._+-]*) fail "Ungültige Kernelversion: $RELEASE" ;;
+esac
 KERNEL="${KERNEL:-/boot/vmlinuz-$RELEASE}"
 MODULE_ROOT="$(cd "$MODULE_ROOT" && pwd -P)" || fail "Modulwurzel nicht zugänglich."
 MODULES_DIR="${MODULE_ROOT%/}/lib/modules/$RELEASE"
@@ -456,8 +502,10 @@ set -- qemu-system-x86_64 -no-user-config -nodefaults -accel "$accel" -cpu "$cpu
 if [ -n "$VFIO_CONTROLLER" ]; then
     set -- "$@" -machine q35 -device "vfio-pci,host=$VFIO_CONTROLLER"
 elif [ "$USB_TEST" = 1 ]; then
+    # Matching by ID works on every port. QEMU attaches the box again after it
+    # was moved to another one.
     set -- "$@" -device qemu-xhci,id=sat-usb \
-        -device "usb-host,bus=sat-usb.0,hostdevice=$usb_node,guest-reset=off,guest-resets-all=off"
+        -device "usb-host,bus=sat-usb.0,vendorid=0x734c,productid=0x5580,guest-reset=off,guest-resets-all=off"
 fi
 if [ "$viewer_mode" = 1 ]; then
     if [ "$MODE" = run ]; then
@@ -607,7 +655,9 @@ test_modules() {
 
     for module in $modules; do
         report "loading $module"
-        if modprobe "$module"; then
+        # Without the path, some BusyBox builds run their own modprobe, which
+        # cannot read compressed modules.
+        if /bin/modprobe "$module"; then
             report "module $module ok"
         else
             report "module $module fehler"

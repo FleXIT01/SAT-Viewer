@@ -37,8 +37,10 @@
         <button id="guide-evening" class="button ghost">20:15</button>
         <button id="guide-refresh" class="button ghost">Alles laden</button>
         <button class="button new-timer">Aufnahme programmieren</button>
+        <input id="guide-search" type="search" placeholder="Sendung suchen" aria-label="Sendung suchen" autocomplete="off" />
       </div>
       <div class="hint" id="guide-hint"></div>
+      <div class="list" id="guide-results" hidden></div>
       <div class="guide-grid" id="guide-grid"></div>
     </section>
 
@@ -51,17 +53,31 @@
         <span class="spacer"></span>
         <button id="scan-stored" class="button ghost">Sendersuchlauf</button>
         <button id="scan-config" class="button ghost">Kurzer Suchlauf</button>
+        <button id="scan-stop" class="button ghost" hidden>Suchlauf abbrechen</button>
       </div>
+      <progress id="scan-progress" hidden></progress>
       <div class="hint">
         <span class="count" id="channel-count">0</span> Sender. Zieh sie mit der Maus, nutze die Pfeile oder tippe den Platz ein.
       </div>
       <div class="hint" id="channel-hint" role="status"></div>
+      <div class="toolbar">
+        <label><input type="checkbox" id="select-all" /> Alle auswählen</label>
+        <span class="hint" id="selection-count"></span>
+        <span class="selection-actions" id="selection-actions" hidden>
+          <button id="selection-favorite" class="button ghost small">Zu Favoriten</button>
+          <button id="selection-unfavorite" class="button ghost small">Aus Favoriten</button>
+          <button id="selection-hide" class="button ghost small">Ausblenden</button>
+          <button id="selection-show" class="button ghost small">Einblenden</button>
+          <button id="selection-move" class="button ghost small">Verschieben …</button>
+        </span>
+      </div>
       <div id="channel-list"></div>
     </section>
 
     <main id="view-live">
       <section class="player-column">
         <div class="player-frame">
+          <div class="number-entry" id="number-entry" role="status" hidden></div>
           <video id="video" playsinline controls controlslist="nofullscreen"></video>
           <canvas id="picture" class="hidden"></canvas>
           <div class="player-overlay" id="player-overlay">
@@ -98,6 +114,10 @@
           <div class="subpanel hidden" id="panel-timers">
             <div class="panel-title">Timer</div>
             <div class="list compact" id="timer-list"></div>
+            <div id="series-section" hidden>
+              <div class="panel-title">Serien</div>
+              <div class="list compact" id="series-list"></div>
+            </div>
             <div class="hint" id="timer-hint">SAT-Viewer muss zur Aufnahmezeit laufen. Eine geplante Aufnahme beendet das Livebild.</div>
             <button class="button small new-timer">Aufnahme programmieren</button>
           </div>
@@ -160,6 +180,7 @@
       <p class="event-text" id="event-text"></p>
       <form method="dialog" class="dialog-actions">
         <button type="button" id="event-record" class="button"></button>
+        <button type="button" id="event-series" class="button ghost">Alle Folgen aufnehmen</button>
         <button type="button" id="event-watch" class="button ghost">Jetzt ansehen</button>
         <button class="button ghost">Schließen</button>
       </form>
@@ -173,6 +194,14 @@
         <label>Datum <input name="date" type="date" required /></label>
         <label>Beginn <input name="start" type="time" required /></label>
         <label>Ende <input name="end" type="time" required /></label>
+        <label class="wide">Wiederholen
+          <select name="repeat">
+            <option value="once">Nur einmal</option>
+            <option value="daily">Täglich</option>
+            <option value="weekdays">Montag bis Freitag</option>
+            <option value="weekly">Jede Woche</option>
+          </select>
+        </label>
         <label>Minuten davor <input name="before" type="number" min="0" max="120" required /></label>
         <label>Minuten danach <input name="after" type="number" min="0" max="240" required /></label>
         <div class="settings-actions">
@@ -181,6 +210,22 @@
         </div>
       </form>
       <p class="hint" data-kind="error" id="timer-error" role="alert"></p>
+    </dialog>
+
+    <dialog id="series-dialog">
+      <h2>Alle Folgen aufnehmen</h2>
+      <p class="hint" id="series-text"></p>
+      <form class="settings" id="series-form">
+        <label class="wide">Titel beginnt mit <input name="title" type="text" required /></label>
+        <label>Minuten davor <input name="before" type="number" min="0" max="120" required /></label>
+        <label>Minuten danach <input name="after" type="number" min="0" max="240" required /></label>
+        <label class="wide check"><input name="skip_repeats" type="checkbox" checked /> Folgen mit gleicher Beschreibung nur einmal aufnehmen</label>
+        <div class="settings-actions">
+          <button type="submit" class="button">Speichern</button>
+          <button type="button" id="series-cancel" class="button ghost">Abbrechen</button>
+        </div>
+      </form>
+      <p class="hint" data-kind="error" id="series-error" role="alert"></p>
     </dialog>
 
     <script src="/guide.js"></script>

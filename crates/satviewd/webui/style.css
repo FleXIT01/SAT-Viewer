@@ -624,7 +624,7 @@ button.guide-channel {
 
 .channel-row {
   display: grid;
-  grid-template-columns: 70px minmax(120px, 1fr) minmax(0, 1.4fr) repeat(5, auto);
+  grid-template-columns: auto 70px minmax(120px, 1fr) minmax(0, 1.4fr) repeat(5, auto);
   gap: 8px;
   align-items: center;
   padding: 5px 8px;
@@ -657,7 +657,7 @@ button.guide-channel {
   font-size: 12px;
 }
 
-.channel-row input,
+.channel-row input[type="number"],
 .settings select {
   width: 100%;
   padding: 5px 8px;
@@ -670,11 +670,11 @@ button.guide-channel {
 
 @media (max-width: 800px) {
   .channel-row {
-    grid-template-columns: 60px repeat(5, auto);
+    grid-template-columns: auto 60px repeat(5, auto);
   }
 
   .channel-row .name {
-    grid-column: 2 / -1;
+    grid-column: 3 / -1;
   }
 
   .channel-info {
@@ -739,4 +739,72 @@ dialog .settings {
 
 .link:hover {
   color: var(--accent);
+}
+
+.number-entry {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 3;
+  padding: 8px 14px;
+  background: rgba(0, 0, 0, 0.75);
+  color: #fff;
+  border-radius: 6px;
+  font-size: 22px;
+}
+
+#scan-progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.selection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#guide-search {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 320px;
+  padding: 7px 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.series-row {
+  grid-template-columns: minmax(120px, 1fr) auto auto;
+}
+
+.search-row {
+  grid-template-columns: 130px minmax(80px, 160px) minmax(0, 1fr);
+  width: 100%;
+  background: none;
+  color: inherit;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  font: inherit;
+  text-align: left;
+}
+
+.search-channel {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+dialog .check {
+  display: flex;
+  flex-direction: row;
+  gap: 8px;
+  align-items: center;
+}
+
+dialog .check input {
+  width: auto;
 }

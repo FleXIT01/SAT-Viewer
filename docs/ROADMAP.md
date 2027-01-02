@@ -37,6 +37,7 @@ ist.
 
 ## M3 – Windows-Tuneranbindung (BDA)
 
+- [ ] Den Weg über WSL 2 und usbipd-win (`install.ps1`) mit einer echten Box prüfen.
 - Geräteaufzählung über `ICreateDevEnum`/BDA Source Filters, Netzwerkprovider DVB-S.
 - Filtergraph aufbauen, `ITuneRequest` setzen, Samples über Sample Grabber in die Streaming-Pipeline
   einspeisen, sodass `/stream/<id>` unter Windows genauso funktioniert.
@@ -48,7 +49,7 @@ ist.
 - [x] Einmalige Aufnahme-Timer mit Aufnahmeverzeichnis und Namensschema (`Sender-Zeitstempel.ts`), Status
   in `timers.json`, Prüfung alle 15 Sekunden.
 - [x] Favoriten und Ausblenden von Sendern (Flags in der Senderdatenbank, bleiben beim erneuten Scan).
-- [ ] Wiederkehrende Timer (täglich/wöchentlich) und Serienaufnahmen.
+- [x] Wiederkehrende Timer und Serienaufnahmen, Suche im TV-Programm.
 - [x] EPG über mehrere Tage (EIT schedule) als Tabelle, im Hintergrund gesammelt und gespeichert.
 - [x] Sender umbenennen, eigene Reihenfolge.
 - [ ] Sortierung nach Bouquet.

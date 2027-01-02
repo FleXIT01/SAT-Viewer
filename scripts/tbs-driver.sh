@@ -596,6 +596,11 @@ else
     echo "si2183: Anpassung liess sich nicht anwenden (TBS-Quellen geaendert?)" >&2
     exit 1
 fi
+# Kernels before 6.10 expect an I2C class as fourth argument.
+sed -i '/^#include <linux\/i2c-mux.h>/a\
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)\
+#define i2c_mux_add_adapter(muxc, nr, id) (i2c_mux_add_adapter)(muxc, nr, id, 0)\
+#endif' si2183.c
 echo "obj-m += si2183.o" >> Makefile
 MODULES="$MODULES si2183"
 

@@ -83,6 +83,42 @@ impl EpgStore {
         self.collected.clear();
     }
 
+    /// Coming events that contain all words. Matches in the title come first.
+    pub fn search<'a>(
+        &'a self,
+        services: &[&Service],
+        query: &str,
+        now: i64,
+        limit: usize,
+    ) -> Vec<(u32, &'a EpgEntry)> {
+        let query = query.to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        for service in services {
+            for event in self.events(service, now, i64::MAX) {
+                let title = event.name.to_lowercase();
+                let in_title = words.iter().all(|word| title.contains(word));
+                if in_title || {
+                    let text = event.text.to_lowercase();
+                    words
+                        .iter()
+                        .all(|word| title.contains(word) || text.contains(word))
+                } {
+                    found.push((!in_title, event.start_unix, service.id, event));
+                }
+            }
+        }
+        found.sort_by_key(|entry| (entry.0, entry.1));
+        found.truncate(limit);
+        found
+            .into_iter()
+            .map(|(_, _, service, event)| (service, event))
+            .collect()
+    }
+
     /// Events of a service that overlap the given period.
     pub fn events(&self, service: &Service, from: i64, until: i64) -> Vec<&EpgEntry> {
         self.services

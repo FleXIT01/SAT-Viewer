@@ -2,6 +2,7 @@ use crate::ca::CaDevice;
 use sat_core::ci::{CaPmt, CamSession, ProgramState, CONNECTION_ID};
 use sat_core::error::Result;
 use sat_core::tuner::CaSlot;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,21 +22,46 @@ trait CaLink {
     fn receive(&self, timeout_ms: u64) -> Result<Option<Vec<u8>>>;
 }
 
-impl CaLink for CaDevice {
+struct DeviceLink {
+    device: CaDevice,
+    path: PathBuf,
+    inode: u64,
+}
+
+impl DeviceLink {
+    fn open(path: &Path) -> Result<Self> {
+        Ok(DeviceLink {
+            device: CaDevice::open(path)?,
+            path: path.to_path_buf(),
+            inode: std::fs::metadata(path)?.ino(),
+        })
+    }
+}
+
+impl CaLink for DeviceLink {
     fn slots(&self) -> Result<Vec<CaSlot>> {
-        CaDevice::slots(self)
+        // An open handle of an unplugged box only reports an empty slot. The
+        // box gets a new device file when it returns.
+        if std::fs::metadata(&self.path)?.ino() != self.inode {
+            return Err(sat_core::error::Error::Tuner(
+                "Das CI-Gerät wurde getrennt".into(),
+            ));
+        }
+        self.device.slots()
     }
 
     fn reset(&self) -> Result<()> {
-        CaDevice::reset(self)
+        self.device.reset()
     }
 
     fn send(&self, tpdu: &[u8]) -> Result<()> {
-        CaDevice::send(self, SLOT, CONNECTION_ID, tpdu)
+        self.device.send(SLOT, CONNECTION_ID, tpdu)
     }
 
     fn receive(&self, timeout_ms: u64) -> Result<Option<Vec<u8>>> {
-        Ok(CaDevice::receive(self, timeout_ms)?
+        Ok(self
+            .device
+            .receive(timeout_ms)?
             .filter(|(slot, connection, _)| (*slot, *connection) == (SLOT, CONNECTION_ID))
             .map(|(_, _, tpdu)| tpdu))
     }
@@ -62,7 +88,7 @@ pub struct CamController {
 impl CamController {
     /// Returns `None` without a module in the first slot.
     pub fn start(path: &Path) -> Result<Option<Self>> {
-        let device = CaDevice::open(path)?;
+        let device = DeviceLink::open(path)?;
         let slots = device.slots()?;
         let usable = slots.iter().any(|slot| {
             slot.num == SLOT
@@ -93,6 +119,13 @@ impl CamController {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// False after the device has disappeared.
+    pub fn is_alive(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
     }
 
     pub fn slots(&self) -> Vec<CaSlot> {
@@ -156,7 +189,14 @@ fn drive(link: &impl CaLink, state: &Mutex<State>, stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() >= next_slot_check {
             next_slot_check = Instant::now() + SLOT_INTERVAL;
-            let slots = link.slots().unwrap_or_default();
+            let Ok(slots) = link.slots() else {
+                // The box was unplugged. A new controller opens the new device.
+                let mut state = state.lock().unwrap();
+                state.slots.clear();
+                state.ca_system_ids.clear();
+                state.program_state = ProgramState::Waiting;
+                return;
+            };
             let ready = slots
                 .iter()
                 .any(|slot| slot.num == SLOT && slot.module_ready);
@@ -239,10 +279,14 @@ mod tests {
         programs: Mutex<Vec<Vec<u8>>>,
         resets: Mutex<u32>,
         silent: AtomicBool,
+        unplugged: AtomicBool,
     }
 
     impl CaLink for FakeModule {
         fn slots(&self) -> Result<Vec<CaSlot>> {
+            if self.unplugged.load(Ordering::Relaxed) {
+                return Err(sat_core::error::Error::Tuner("weg".into()));
+            }
             Ok(vec![CaSlot {
                 num: 0,
                 slot_type: 2,
@@ -314,6 +358,17 @@ mod tests {
         ];
         let data = build_section(TABLE_ID_PMT, number, 0, 0, 0, &payload).unwrap();
         CaPmt::from_section(&Section::parse(0x64, &data).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn worker_ends_when_the_box_is_unplugged() {
+        let module = FakeModule::default();
+        module.unplugged.store(true, Ordering::Relaxed);
+        drive(
+            &module,
+            &Mutex::new(State::default()),
+            &AtomicBool::new(false),
+        );
     }
 
     #[test]

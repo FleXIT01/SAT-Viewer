@@ -322,7 +322,16 @@ fn command_scan(config: &Config, database: &mut ChannelDatabase, options: &Optio
         collect_nit: mode != "config",
         ..ScanOptions::default()
     };
-    let report = backend::scan(config, &transponders, &options, database, &|| false);
+    let report = backend::scan(
+        config,
+        &transponders,
+        &options,
+        database,
+        &|| false,
+        &mut |report, total| {
+            eprintln!("{} von {total} Transpondern", report.scanned_transponders);
+        },
+    );
     database.save(&config.database_path())?;
     println!(
         "Transponder mit Lock: {}/{}",

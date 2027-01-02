@@ -92,7 +92,7 @@ die USB-Seite, die VM-Voraussetzungen prüft das Setup.
 
 `./scripts/sat-viewer.sh --usb-test` baut den Gast und startet zunächst den Test ohne USB.
 Der zweite Start erfordert ein interaktives Terminal und die Eingabe von `TEST`. Das Skript
-prüft die Geräteadresse erneut und übergibt nur diesen USB-Geräteknoten an QEMU.
+prüft das Gerät erneut und übergibt es anhand der Kennung `734c:5580` an QEMU, unabhängig vom Anschluss.
 Bei mehreren Boxen, einer gebundenen Schnittstelle oder einem geladenen Host-Treiber
 bricht der Test ab. Die Testdaten liegen in `/var/lib/satviewer-vm-usb-test`.
 

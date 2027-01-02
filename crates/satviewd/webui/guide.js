@@ -91,7 +91,7 @@ async function loadGuide(scrollTarget) {
 
 function renderGuideStatus() {
   const epg = state.status?.epg;
-  if (!epg) return;
+  if (!epg || Date.now() < (guide.noticeUntil || 0)) return;
   const hint = el("guide-hint");
   if (epg.running) {
     hint.textContent = `Programmdaten werden empfangen, noch ${epg.pending} Frequenzen …`;
@@ -227,7 +227,132 @@ function openEvent(service, event) {
     if (timer) await deleteTimer(timer);
     else openTimerDialog(service, event);
   };
+  const series = (state.series || []).some(
+    (entry) => entry.service_id === service.id && belongsToSeries(event.name, entry.title),
+  );
+  const seriesButton = el("event-series");
+  seriesButton.hidden = !event.name || series;
+  seriesButton.onclick = () => {
+    el("event-dialog").close();
+    openSeriesDialog(service, event);
+  };
   el("event-dialog").showModal();
+}
+
+// Same rule as in timers.rs.
+function belongsToSeries(title, series) {
+  const name = title.trim().toLowerCase();
+  const start = series.trim().toLowerCase();
+  return name.startsWith(start) && !/^[\p{L}\p{N}]/u.test(name.slice(start.length));
+}
+
+// Many channels append the title or number of the episode.
+function seriesTitle(name) {
+  return name.split(/: | [-–] |\s*\([\d/]+\)/)[0].trim() || name;
+}
+
+function openSeriesDialog(service, event) {
+  const form = el("series-form");
+  el("series-text").textContent =
+    `SAT-Viewer nimmt jede passende Sendung auf ${service.name} auf, sobald sie im TV-Programm steht.`;
+  form.title.value = seriesTitle(event.name);
+  form.before.value = localStorage.getItem("timer-before") ?? 5;
+  form.after.value = localStorage.getItem("timer-after") ?? 10;
+  el("series-error").textContent = "";
+  form.onsubmit = (submit) => {
+    submit.preventDefault();
+    void saveSeries(service, form);
+  };
+  el("series-dialog").showModal();
+}
+
+async function saveSeries(service, form) {
+  const params = new URLSearchParams({
+    id: service.id,
+    title: form.title.value,
+    before: String(Number(form.before.value) * 60),
+    after: String(Number(form.after.value) * 60),
+    skip_repeats: form.skip_repeats.checked ? "1" : "0",
+  });
+  try {
+    const payload = await getJson(`/api/series?${params}`, { method: "POST" });
+    el("series-dialog").close();
+    await loadTimers();
+    const dates = payload.planned === 1 ? "1 Aufnahme" : `${payload.planned} Aufnahmen`;
+    const conflicts = state.timers.filter(
+      (timer) => timer.series === payload.series_id && timer.conflicts.length,
+    ).length;
+    notice(
+      `Serie gespeichert: ${form.title.value}. ${dates} geplant.` +
+        (conflicts ? ` ${conflicts} davon überschneiden sich mit anderen, siehe „Timer“.` : ""),
+      conflicts ? "warn" : "ok",
+    );
+    if (state.view === "guide") renderGuide();
+  } catch (error) {
+    el("series-error").textContent = `Nicht gespeichert: ${error.message || error}`;
+  }
+}
+
+async function deleteSeries(series) {
+  if (!window.confirm(`Serie „${series.title}“ und ihre geplanten Aufnahmen löschen? Fertige Aufnahmen bleiben.`)) return;
+  try {
+    await getJson(`/api/series/delete?series=${series.id}`, { method: "POST" });
+    await loadTimers();
+    if (state.view === "guide") renderGuide();
+  } catch (error) {
+    notice(`Löschen fehlgeschlagen: ${error.message || error}`, "error");
+  }
+}
+
+// Shows a message in the view that the user is looking at.
+function notice(text, kind) {
+  message(text, kind);
+  if (state.view === "guide") {
+    el("guide-hint").textContent = text;
+    guide.noticeUntil = Date.now() + 15000;
+  }
+}
+
+async function searchGuide() {
+  const query = el("guide-search").value.trim();
+  const results = el("guide-results");
+  const request = (guide.search = (guide.search || 0) + 1);
+  const active = query.length >= 2;
+  results.hidden = !active;
+  el("guide-grid").hidden = active;
+  if (!active) return;
+  try {
+    const payload = await getJson(`/api/search?q=${encodeURIComponent(query)}`);
+    if (request !== guide.search) return;
+    const services = new Map(state.services.map((service) => [service.id, service]));
+    results.innerHTML = "";
+    for (const { id, event } of payload.results) {
+      const service = services.get(id);
+      if (!service) continue;
+      const row = document.createElement("button");
+      row.className = "row search-row";
+      const time = document.createElement("span");
+      time.className = "epg-time";
+      time.textContent = formatTime(event.start_unix);
+      const channel = document.createElement("span");
+      channel.className = "search-channel";
+      channel.textContent = service.name;
+      const title = document.createElement("span");
+      title.className = "epg-name";
+      title.textContent = `${timerFor(service, event) ? "● " : ""}${event.name || "(ohne Titel)"}`;
+      row.append(time, channel, title);
+      row.addEventListener("click", () => openEvent(service, event));
+      results.appendChild(row);
+    }
+    if (!results.childElementCount) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "Keine kommende Sendung gefunden.";
+      results.appendChild(empty);
+    }
+  } catch (error) {
+    results.textContent = `Suche fehlgeschlagen: ${error.message || error}`;
+  }
 }
 
 function localDate(unix) {
@@ -251,6 +376,7 @@ function openTimerDialog(service, event) {
   form.date.value = localDate(start);
   form.start.value = clock(start);
   form.end.value = clock(end);
+  form.repeat.value = "once";
   form.before.value = event ? (localStorage.getItem("timer-before") ?? 5) : 0;
   form.after.value = event ? (localStorage.getItem("timer-after") ?? 10) : 0;
   // Programme data has exact times that the minute fields would lose.
@@ -283,6 +409,7 @@ async function saveTimer(submit) {
     start: String(start),
     duration: String(end - start),
     title: form.title.value,
+    repeat: form.repeat.value,
   });
   try {
     const response = await fetch(`/api/timers?${params}`, { method: "POST" });
@@ -291,9 +418,9 @@ async function saveTimer(submit) {
     el("timer-dialog").close();
     const name = form.title.value || form.service.selectedOptions[0].text;
     if (payload.conflicts.length) {
-      message(`„${name}“ überschneidet sich mit: ${payload.conflicts.join(", ")}. Die Box kann nur eine Sendung auf einmal aufnehmen.`, "warn");
+      notice(`„${name}“ überschneidet sich mit: ${payload.conflicts.join(", ")}. Die Box kann nur eine Sendung auf einmal aufnehmen.`, "warn");
     } else {
-      message(`Aufnahme programmiert: ${name}, ${formatTime(start)}`, "ok");
+      notice(`Aufnahme programmiert: ${name}, ${formatTime(start)}`, "ok");
     }
     await loadTimers();
     if (state.view === "guide") renderGuide();
@@ -304,11 +431,12 @@ async function saveTimer(submit) {
 
 async function deleteTimer(timer) {
   if (timer.status === "running" && !window.confirm("Diese Aufnahme läuft gerade. Jetzt beenden?")) return;
+  if (timer.status === "planned" && timer.repeat !== "once" && !window.confirm(`Alle Wiederholungen von „${timer.name}“ löschen?`)) return;
   try {
     await getJson(`/api/timers/delete?timer=${timer.id}`, { method: "POST" });
     await loadTimers();
     if (state.view === "guide") renderGuide();
   } catch (error) {
-    message(`Löschen fehlgeschlagen: ${error.message || error}`, "error");
+    notice(`Löschen fehlgeschlagen: ${error.message || error}`, "error");
   }
 }

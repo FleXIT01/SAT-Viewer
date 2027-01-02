@@ -33,6 +33,8 @@ impl Default for ScanOptions {
     }
 }
 
+const QUIET_TIME: Duration = Duration::from_secs(4);
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SectionAction {
     pub request_pmts: Vec<u16>,
@@ -163,6 +165,21 @@ impl ScanCollector {
                 .programs
                 .iter()
                 .all(|(id, program)| program.pmt_seen && self.sdt.contains_key(id))
+    }
+
+    /// Changes whenever the collector learns something about the transponder.
+    fn progress(&self) -> (usize, usize, usize, usize) {
+        let pmts = self.programs.values().filter(|program| program.pmt_seen);
+        (
+            self.programs.len(),
+            pmts.count(),
+            self.sdt.len(),
+            self.nit_sections.len(),
+        )
+    }
+
+    fn has_services(&self) -> bool {
+        !self.programs.is_empty() && !self.sdt.is_empty()
     }
 
     fn nit_complete(&self) -> bool {
@@ -422,7 +439,14 @@ pub fn scan_transponder<T: Tuner, S: SectionSource>(
     let mut collector = ScanCollector::new(transponder.clone()).with_lcn(options.collect_lcn);
     let mut requested: HashSet<u16> = HashSet::new();
     let deadline = Instant::now() + options.total_timeout;
+    let mut progress = (collector.progress(), Instant::now());
     while Instant::now() < deadline {
+        // Some transponders never describe all of their services. The tables
+        // repeat every two seconds, only the network table takes up to ten.
+        let waits_for_nit = options.collect_nit && !collector.nit_complete();
+        if progress.1.elapsed() > QUIET_TIME && collector.has_services() && !waits_for_nit {
+            break;
+        }
         if collector.is_complete() && (!options.collect_nit || collector.nit_complete()) {
             break;
         }
@@ -430,6 +454,9 @@ pub fn scan_transponder<T: Tuner, S: SectionSource>(
             continue;
         };
         let action = collector.on_section(&raw);
+        if collector.progress() != progress.0 {
+            progress = (collector.progress(), Instant::now());
+        }
         for pid in action.request_pmts {
             if requested.insert(pid) {
                 source.watch_pid(pid)?;

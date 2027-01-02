@@ -408,6 +408,24 @@ impl Transponder {
         )
     }
 
+    /// Whether both describe the same carrier with slightly different frequencies.
+    pub fn is_near(&self, other: &Transponder) -> bool {
+        self.polarization == other.polarization
+            && self.symbol_rate == other.symbol_rate
+            && self.stream_id == other.stream_id
+            && self.orbital_position_tenths == other.orbital_position_tenths
+            && self.frequency_hz.abs_diff(other.frequency_hz) <= 2_000_000
+    }
+
+    /// The TBS5580 cannot lock some carriers at their nominal frequency, for
+    /// example 11302.75 MHz with ORF 1 HD, but slightly above it.
+    pub fn shifted(&self) -> Transponder {
+        Transponder {
+            frequency_hz: self.frequency_hz + 1_250_000,
+            ..self.clone()
+        }
+    }
+
     pub fn describe(&self) -> String {
         format!(
             "{} {} {} {}/{} {}",

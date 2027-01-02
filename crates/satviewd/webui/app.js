@@ -638,11 +638,41 @@ const TIMER_STATUS = {
   cancelled: "abgebrochen",
 };
 
+const REPEATS = { daily: "täglich", weekdays: "Montag bis Freitag", weekly: "jede Woche" };
+
+function renderSeries() {
+  const list = el("series-list");
+  el("series-section").hidden = !state.series.length;
+  list.innerHTML = "";
+  for (const series of state.series) {
+    const row = document.createElement("div");
+    row.className = "row epg-row series-row";
+    const name = document.createElement("span");
+    name.className = "epg-name";
+    const channel = state.services.find((service) => service.id === series.service_id);
+    name.textContent = `${series.title} – ${channel?.name || "unbekannter Sender"}`;
+    const planned = state.timers.filter(
+      (timer) => timer.series === series.id && timer.status === "planned",
+    ).length;
+    const count = document.createElement("span");
+    count.className = "epg-duration";
+    count.textContent = `${planned} geplant`;
+    const remove = document.createElement("button");
+    remove.className = "button ghost small";
+    remove.textContent = "Löschen";
+    remove.addEventListener("click", () => deleteSeries(series));
+    row.append(name, count, remove);
+    list.appendChild(row);
+  }
+}
+
 async function loadTimers() {
   try {
     const payload = await getJson("/api/timers");
     const timers = payload.timers || [];
     state.timers = timers;
+    state.series = payload.series || [];
+    renderSeries();
     ui.timerList.innerHTML = "";
     if (timers.length === 0) {
       ui.timerList.innerHTML = '<div class="empty">Keine Timer geplant.</div>';
@@ -658,6 +688,17 @@ async function loadTimers() {
       name.className = "epg-name";
       const channel = timer.service || "unbekannter Sender";
       name.textContent = timer.name === channel ? channel : `${timer.name} – ${channel}`;
+      const details = [
+        REPEATS[timer.repeat],
+        timer.series && "Serie",
+        timer.conflicts.length && `überschneidet sich mit ${timer.conflicts.join(", ")}`,
+      ].filter(Boolean);
+      if (details.length) {
+        const line = document.createElement("small");
+        line.className = "on-now";
+        line.textContent = details.join(" · ");
+        name.appendChild(line);
+      }
       name.title = `${formatDuration(timer.duration_seconds)}${timer.note ? ` · ${timer.note}` : ""}`;
       const status = document.createElement("span");
       status.className = "epg-duration";
@@ -800,6 +841,7 @@ async function loadStatus() {
     const payload = await getJson("/api/status");
     state.status = payload;
     showRecording(payload.recording);
+    showScan(payload.scan);
     if (state.view === "guide") renderGuideStatus();
     if (payload.lock) {
       ui.lock.textContent = payload.lock.lock ? "vorhanden" : "kein Lock";
@@ -834,26 +876,35 @@ async function loadStatus() {
 
 async function scan(mode) {
   stopPlayback();
-  channelMessage(mode === "stored" ? "Netzwerksuchlauf läuft. Das kann mehrere Minuten dauern …" : "Starttransponder werden geprüft …");
-  ui.scanStored.disabled = true;
-  ui.scanConfig.disabled = true;
   try {
-    const payload = await getJson(`/api/scan?mode=${mode}`, { method: "POST" });
-    const report = payload.report || {};
-    const errors = (report.errors || []).length;
-    channelMessage(
-      `Suchlauf: ${report.locked_transponders}/${report.scanned_transponders} Transponder, ` +
-        `${report.discovered_services} Sender, neu ${report.merge?.added || 0}` +
-        (errors ? `, ${errors} ohne Empfang` : ""),
-    );
-    await loadServices();
-    await loadStatus();
+    await getJson(`/api/scan?mode=${mode}`, { method: "POST" });
+    showScan({ running: true });
+    void followScan();
   } catch (error) {
     channelMessage(`Suchlauf fehlgeschlagen: ${error.message || error}`);
-  } finally {
-    ui.scanStored.disabled = false;
-    ui.scanConfig.disabled = false;
   }
+}
+
+async function followScan() {
+  while (state.scanning) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await loadStatus();
+  }
+}
+
+// Collects the digits of a channel number.
+function enterNumber(digit) {
+  clearTimeout(state.numberTimer);
+  state.number = `${state.number || ""}${digit}`.slice(0, 4);
+  const service = visibleServices()[Number(state.number) - 1];
+  const entry = el("number-entry");
+  entry.hidden = false;
+  entry.textContent = `${state.number} ${service ? service.name : ""}`;
+  state.numberTimer = setTimeout(() => {
+    entry.hidden = true;
+    state.number = "";
+    if (service) void startPlayback(service);
+  }, 1500);
 }
 
 function showView(name) {
@@ -991,6 +1042,10 @@ el("previous").addEventListener("click", () => switchChannel(-1));
 el("next").addEventListener("click", () => switchChannel(1));
 document.addEventListener("keydown", (event) => {
   if (state.view !== "live" || event.target.closest?.("input, select, dialog")) return;
+  if (/^[0-9]$/.test(event.key) && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    enterNumber(event.key);
+    return;
+  }
   if (event.key !== "PageUp" && event.key !== "PageDown") return;
   event.preventDefault();
   switchChannel(event.key === "PageUp" ? -1 : 1);
@@ -1013,6 +1068,24 @@ el("sort-usual").addEventListener("click", () =>
 el("sort-name").addEventListener("click", () => sortServices(byName, "Nach Name sortiert."));
 el("hide-unusable").addEventListener("click", hideUnusable);
 el("show-hidden").addEventListener("change", renderChannels);
+el("select-all").addEventListener("change", (event) => {
+  selection.ids = new Set(event.target.checked ? managedServices().map((service) => service.id) : []);
+  renderChannels();
+});
+el("selection-favorite").addEventListener("click", () => changeSelection({ favorite: true }));
+el("selection-unfavorite").addEventListener("click", () => changeSelection({ favorite: false }));
+el("selection-hide").addEventListener("click", () => changeSelection({ hidden: true }));
+el("selection-show").addEventListener("click", () => changeSelection({ hidden: false }));
+el("selection-move").addEventListener("click", moveSelection);
+el("scan-stop").addEventListener("click", async () => {
+  await getJson("/api/scan/stop", { method: "POST" }).catch(() => {});
+  channelMessage("Suchlauf wird abgebrochen …");
+});
+el("series-cancel").addEventListener("click", () => el("series-dialog").close());
+el("guide-search").addEventListener("input", () => {
+  clearTimeout(guide.searchTimer);
+  guide.searchTimer = setTimeout(searchGuide, 300);
+});
 
 void loadServices().then(loadNow);
 void loadStatus().then(() => checkQuietly(state.status?.commit));

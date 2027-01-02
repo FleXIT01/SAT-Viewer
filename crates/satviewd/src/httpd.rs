@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::doctor;
 use crate::epg::{self, EpgStore};
 use crate::player;
-use crate::timers::{Timer, TimerStatus, TimerStore};
+use crate::timers::{Broadcast, Repeat, Series, Timer, TimerStatus, TimerStore};
 use sat_core::channels::ChannelDatabase;
 use sat_core::error::{Error, Result};
 use sat_core::model::{Service, Transponder};
@@ -46,6 +46,9 @@ pub struct ServerState {
     epg_requested: AtomicBool,
     /// Transponder whose programme the user wants to see next.
     epg_next: Mutex<Option<Transponder>>,
+    /// Progress of the running scan for the user interface.
+    scan: Mutex<Option<Value>>,
+    stop_scan: AtomicBool,
     shutting_down: AtomicBool,
     /// Id of the running timer, 0 for a manual recording.
     recording: Mutex<Option<u32>>,
@@ -108,6 +111,8 @@ impl ServerState {
             epg_running: AtomicBool::new(false),
             epg_requested: AtomicBool::new(false),
             epg_next: Mutex::new(None),
+            scan: Mutex::new(None),
+            stop_scan: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             recording: Mutex::new(None),
             recording_file: Mutex::new(None),
@@ -448,42 +453,96 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             if method != "POST" {
                 return send_text(&mut stream, 405, "Nur POST");
             }
-            let Some(_guard) = state.use_tuner(None) else {
+            let mode = query_param(&request.query, "mode").unwrap_or_else(|| "stored".to_string());
+            // A scan takes longer than browsers wait for an answer. They follow
+            // it through the status instead.
+            let scanner = Arc::clone(state);
+            let (started, ready) = std::sync::mpsc::sync_channel(0);
+            std::thread::spawn(move || {
+                let Some(_guard) = scanner.use_tuner(None) else {
+                    return;
+                };
+                scanner.stop_scan.store(false, Ordering::SeqCst);
+                *scanner.scan.lock().unwrap() = Some(json!({ "running": true }));
+                if started.send(()).is_ok() {
+                    let result = run_scan(&scanner, &mode);
+                    *scanner.scan.lock().unwrap() = Some(match result {
+                        Ok(report) => json!({ "running": false, "report": report }),
+                        Err(error) => json!({ "running": false, "error": error.to_string() }),
+                    });
+                }
+            });
+            if ready.recv().is_err() {
                 return send_json(
                     &mut stream,
                     409,
                     &json!({ "ok": false, "error": "Der Tuner ist bereits belegt." }),
                 );
-            };
-            let mode = query_param(&request.query, "mode").unwrap_or_else(|| "stored".to_string());
-            let config = state.config();
-            let mut scanned_database = state.database.lock().unwrap().clone();
-            let transponders = match mode.as_str() {
-                "config" => config.transponders.clone(),
-                _ => backend::scan_sources(&config, &scanned_database),
-            };
-            let options = ScanOptions {
-                collect_nit: mode != "config",
-                ..ScanOptions::default()
-            };
-            let report = backend::scan(
-                &config,
-                &transponders,
-                &options,
-                &mut scanned_database,
-                &|| state.timer_waiting() || state.shutting_down(),
-            );
-            let mut database = state.database.lock().unwrap();
-            scanned_database.keep_user_settings(&database);
-            if let Err(error) = scanned_database.save(&config.database_path()) {
-                return send_json(
-                    &mut stream,
-                    500,
-                    &json!({ "ok": false, "error": error.to_string() }),
-                );
             }
-            *database = scanned_database;
-            send_json(&mut stream, 200, &json!({ "ok": true, "report": report }))
+            send_json(&mut stream, 200, &json!({ "ok": true }))
+        }
+        "/api/scan/stop" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            state.stop_scan.store(true, Ordering::SeqCst);
+            send_json(&mut stream, 200, &json!({ "ok": true }))
+        }
+        "/api/search" => {
+            let query = query_param(&request.query, "q").unwrap_or_default();
+            let payload = search_json(state, &query);
+            send_json(&mut stream, 200, &payload)
+        }
+        "/api/series" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let number = |name: &str| {
+                query_param(&request.query, name).and_then(|value| value.parse::<u64>().ok())
+            };
+            let title = query_param(&request.query, "title").unwrap_or_default();
+            let service = number("id").and_then(|id| {
+                let database = state.database.lock().unwrap();
+                database
+                    .by_id(u32::try_from(id).ok()?)
+                    .map(|service| service.id)
+            });
+            let (Some(service_id), false) = (service, title.trim().is_empty()) else {
+                return send_text(&mut stream, 400, "Sender oder Titel fehlt");
+            };
+            let series = Series {
+                id: 0,
+                service_id,
+                title: title.trim().to_string(),
+                before_seconds: number("before").unwrap_or(0).min(7_200),
+                after_seconds: number("after").unwrap_or(0).min(14_400),
+                skip_repeats: number("skip_repeats") == Some(1),
+            };
+            let id = state.update_timers(|store| Some(store.add_series(series)))?;
+            plan_series(state)?;
+            let store = TimerStore::load(&state.config().timers_path())?;
+            let planned = store
+                .timers
+                .iter()
+                .filter(|timer| timer.series == id && timer.status == TimerStatus::Planned)
+                .count();
+            send_json(
+                &mut stream,
+                200,
+                &json!({ "ok": true, "series_id": id, "planned": planned }),
+            )
+        }
+        "/api/series/delete" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let Some(id) =
+                query_param(&request.query, "series").and_then(|value| value.parse::<u32>().ok())
+            else {
+                return send_text(&mut stream, 400, "Parameter series fehlt");
+            };
+            let removed = state.update_timers(|store| store.remove_series(id).then_some(()))?;
+            send_json(&mut stream, 200, &json!({ "ok": removed.is_some() }))
         }
         "/api/epg" => {
             let id = query_param(&request.query, "id").and_then(|value| value.parse::<u32>().ok());
@@ -669,6 +728,7 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 let timers: Vec<Value> = store
                     .sorted()
                     .into_iter()
+                    .filter(|timer| timer.status != TimerStatus::Cancelled)
                     .map(|timer| {
                         let service = {
                             let database = state.database.lock().unwrap();
@@ -685,11 +745,21 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                             "duration_seconds": timer.duration_seconds,
                             "status": timer.status,
                             "file": timer.file,
-                            "note": timer.note
+                            "note": timer.note,
+                            "repeat": timer.repeat,
+                            "series": timer.series,
+                            "conflicts": match timer.status {
+                                TimerStatus::Planned => store.conflicts(timer.id),
+                                _ => Vec::new(),
+                            },
                         })
                     })
                     .collect();
-                send_json(&mut stream, 200, &json!({ "timers": timers }))
+                send_json(
+                    &mut stream,
+                    200,
+                    &json!({ "timers": timers, "series": store.series }),
+                )
             }
             "POST" => {
                 let id =
@@ -724,9 +794,16 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                         &json!({ "ok": false, "error": "Die Aufnahmezeit ist schon vorbei" }),
                     );
                 }
+                let repeat = query_param(&request.query, "repeat")
+                    .and_then(|name| Repeat::from_name(&name))
+                    .filter(|_| duration > 0)
+                    .unwrap_or_default();
                 let mut conflicts = Vec::new();
                 let added = state.update_timers(|store| {
                     let id = store.add(id, &title, start, duration).id;
+                    if let Some(timer) = store.get_mut(id) {
+                        timer.repeat = repeat;
+                    }
                     conflicts = store.conflicts(id);
                     Some(id)
                 });
@@ -1046,6 +1123,9 @@ fn spawn_timer_worker(state: Arc<ServerState>) {
         }
         loop {
             std::thread::sleep(Duration::from_secs(15));
+            if let Err(error) = plan_series(&state) {
+                eprintln!("Serien nicht geplant: {error}");
+            }
             if let Err(error) = run_due_timer(&state) {
                 eprintln!("Timer-Aufnahme fehlgeschlagen: {error}");
             }
@@ -1053,12 +1133,88 @@ fn spawn_timer_worker(state: Arc<ServerState>) {
     });
 }
 
+fn run_scan(state: &ServerState, mode: &str) -> Result<backend::ScanReport> {
+    let config = state.config();
+    let mut scanned = state.database.lock().unwrap().clone();
+    let transponders = match mode {
+        "config" => config.transponders.clone(),
+        _ => backend::scan_sources(&config, &scanned),
+    };
+    let options = ScanOptions {
+        collect_nit: mode != "config",
+        ..ScanOptions::default()
+    };
+    let report = backend::scan(
+        &config,
+        &transponders,
+        &options,
+        &mut scanned,
+        &|| {
+            state.timer_waiting() || state.shutting_down() || state.stop_scan.load(Ordering::SeqCst)
+        },
+        &mut |report, total| {
+            *state.scan.lock().unwrap() = Some(json!({
+                "running": true,
+                "done": report.scanned_transponders,
+                "total": total,
+                "services": report.discovered_services,
+                "added": report.merge.added,
+            }));
+        },
+    );
+    let mut database = state.database.lock().unwrap();
+    scanned.keep_user_settings(&database);
+    scanned.save(&config.database_path())?;
+    *database = scanned;
+    Ok(report)
+}
+
+/// Looks for new events of the recorded series in the programme guide.
+fn plan_series(state: &ServerState) -> Result<()> {
+    let now = sat_core::scan::now();
+    let store = TimerStore::load(&state.config().timers_path())?;
+    let mut found = Vec::new();
+    for series in &store.series {
+        let database = state.database.lock().unwrap();
+        let Some(service) = database.by_id(series.service_id) else {
+            continue;
+        };
+        let epg = state.epg.lock().unwrap();
+        let events: Vec<Broadcast> = epg
+            .events(service, now as i64, i64::MAX)
+            .into_iter()
+            .map(|event| Broadcast {
+                start_unix: u64::try_from(event.start_unix).unwrap_or(0),
+                duration_seconds: u64::from(event.duration_seconds),
+                title: event.name.clone(),
+                text: event.text.clone(),
+            })
+            .collect();
+        found.push((series.id, events));
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    state.update_timers(|store| {
+        let mut changed = false;
+        for (id, events) in &found {
+            changed |= store.plan_series(*id, events, now);
+        }
+        changed.then_some(())
+    })?;
+    Ok(())
+}
+
+/// A timer without reception must not keep others from watching for its whole time.
+const MAX_INTERRUPTIONS: u32 = 10;
+
 fn run_due_timer(state: &ServerState) -> Result<()> {
     let now = sat_core::scan::now;
     let due = {
         let mut due = None;
         state.update_timers(|store| {
-            let changed = store.expire(now());
+            let expired = store.expire(now());
+            let changed = store.renew(now()) || expired;
             due = store.due(now()).cloned();
             changed.then_some(())
         })?;
@@ -1068,7 +1224,12 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
         return Ok(());
     };
     let finish = |change: &dyn Fn(&mut Timer)| {
-        state.update_timers(|store| store.get_mut(timer.id).map(change))
+        state.update_timers(|store| {
+            store
+                .get_mut(timer.id)
+                .filter(|timer| timer.status != TimerStatus::Cancelled)
+                .map(change)
+        })
     };
     let service = {
         let database = state.database.lock().unwrap();
@@ -1118,6 +1279,14 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
     }
     finish(&|timer| match &result {
         Ok(_) => timer.status = TimerStatus::Done,
+        // Reception may return, for example after moving the box to another port.
+        Err(error)
+            if timer.remaining(now()).is_some() && timer.interruptions < MAX_INTERRUPTIONS =>
+        {
+            timer.status = TimerStatus::Planned;
+            timer.interruptions += 1;
+            timer.note = Some(format!("Unterbrochen: {error}"));
+        }
         Err(error) => timer.fail(&error.to_string()),
     })?;
     result.map(|_| ())
@@ -1223,6 +1392,19 @@ fn pending_transponders(state: &ServerState) -> Vec<Transponder> {
     }
     pending.sort_by_key(|entry| std::cmp::Reverse((entry.1, entry.2)));
     pending.into_iter().map(|entry| entry.0).collect()
+}
+
+fn search_json(state: &ServerState, query: &str) -> Value {
+    let database = state.database.lock().unwrap();
+    let epg = state.epg.lock().unwrap();
+    let services = database.visible();
+    let now = sat_core::scan::now() as i64;
+    let results: Vec<Value> = epg
+        .search(&services, query, now, 200)
+        .into_iter()
+        .map(|(service, event)| json!({ "id": service, "event": event }))
+        .collect();
+    json!({ "results": results })
 }
 
 fn guide_json(state: &ServerState, from: i64, until: i64) -> Value {
@@ -1333,6 +1515,7 @@ fn status_json(state: &Arc<ServerState>) -> Value {
         "services": database.services.len(),
         "updated_unix": database.updated_unix,
         "recording": recording,
+        "scan": *state.scan.lock().unwrap(),
         "streaming": streaming,
         "config": {
             "adapter": config.adapter,
@@ -1596,8 +1779,19 @@ mod tests {
         assert!(!state.timer_waiting());
         assert!(state.recording.lock().unwrap().is_none());
         let store = TimerStore::load(&state.config().timers_path()).unwrap();
-        assert_eq!(store.timers[0].status, TimerStatus::Failed);
+        assert_eq!(store.timers[0].status, TimerStatus::Planned);
+        assert_eq!(store.timers[0].interruptions, 1);
         assert!(store.timers[0].file.is_some());
+        // It gives up after several attempts.
+        state
+            .update_timers(|store| {
+                store.timers[0].interruptions = MAX_INTERRUPTIONS;
+                Some(())
+            })
+            .unwrap();
+        assert!(run_due_timer(&state).is_err());
+        let store = TimerStore::load(&state.config().timers_path()).unwrap();
+        assert_eq!(store.timers[0].status, TimerStatus::Failed);
         assert!(state.use_tuner(None).is_some());
         std::fs::remove_dir_all(directory).ok();
     }
@@ -1612,7 +1806,7 @@ mod tests {
             .services
             .push(sample_service());
         state
-            .update_timers(|store| Some(store.add(1, "ORF 1", 1_000, 60).id))
+            .update_timers(|store| Some(store.add(1, "ORF 1", sat_core::scan::now() - 600, 60).id))
             .unwrap();
         run_due_timer(&state).unwrap();
         let store = TimerStore::load(&state.config().timers_path()).unwrap();

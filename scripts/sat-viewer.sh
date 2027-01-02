@@ -10,6 +10,7 @@ set -eu
 
 repo="$(cd "$(dirname "$0")/.." && pwd -P)"
 url=http://127.0.0.1:8230
+cargo=cargo
 usage="Aufruf: $0 [--stop | --install | --uninstall | --host-status | --ohne-tuner | --usb-test]"
 desktop_file="${XDG_DATA_HOME:-$HOME/.local/share}/applications/sat-viewer.desktop"
 consent="${XDG_CONFIG_HOME:-$HOME/.config}/satviewer/box-an-vm-uebergeben"
@@ -30,7 +31,16 @@ sys.exit(sys.argv[2] == "GET" and b"<title>SAT-Viewer</title>" not in body)
 PYTHON
 }
 
+in_wsl() {
+    grep -qi microsoft /proc/sys/kernel/osrelease
+}
+
 open_browser() {
+    if in_wsl; then
+        # explorer.exe reports an error even if it opens the page.
+        (cd /mnt/c 2>/dev/null && explorer.exe "$url/") >/dev/null 2>&1 || true
+        return
+    fi
     xdg-open "$url/" >/dev/null 2>&1 || echo "Öffne $url/ im Browser."
 }
 
@@ -44,6 +54,71 @@ open_browser_when_ready() {
         attempts=$((attempts + 1))
         sleep 1
     done
+}
+
+box_connected() {
+    grep -lx 734c /sys/bus/usb/devices/*/idVendor 2>/dev/null |
+        sed 's/idVendor$/idProduct/' | xargs -r grep -qx 5580
+}
+
+wait_for_box() {
+    ! box_connected || return 0
+    echo "Die TBS5580 ist nicht angesteckt oder nicht eingeschaltet."
+    echo "Verbinde sie mit einem beliebigen USB-Anschluss. Strg+C bricht ab."
+    until box_connected; do
+        sleep 1
+    done
+    # The kernel needs a moment to read the new device.
+    sleep 2
+    echo "TBS5580 gefunden."
+}
+
+# Older distributions offer newer compilers as separate packages.
+find_rust() {
+    for suffix in "" -1.97 -1.91 -1.89 -1.85 -1.84 -1.83 -1.82 -1.81 -1.80; do
+        command -v "cargo$suffix" >/dev/null 2>&1 && command -v "rustc$suffix" >/dev/null 2>&1 || continue
+        minor="$("rustc$suffix" --version | sed -n 's/^rustc 1\.\([0-9]*\)\..*/\1/p')"
+        if [ "${minor:-0}" -ge 77 ]; then
+            cargo="cargo$suffix"
+            RUSTC="$(command -v "rustc$suffix")"
+            export RUSTC
+            return 0
+        fi
+    done
+    return 1
+}
+
+install_build_tools() {
+    set --
+    command -v cc >/dev/null 2>&1 && command -v c++ >/dev/null 2>&1 || set -- "$@" build-essential
+    command -v python3 >/dev/null 2>&1 || set -- "$@" python3
+    command -v curl >/dev/null 2>&1 || set -- "$@" curl
+    command -v modinfo >/dev/null 2>&1 || set -- "$@" kmod
+    if ! find_rust; then
+        command -v apt-get >/dev/null 2>&1 || {
+            echo "SAT-Viewer braucht Rust ab Version 1.77." >&2
+            return 1
+        }
+        sudo apt-get update
+        rust=""
+        for suffix in "" -1.97 -1.91 -1.89 -1.85 -1.84 -1.83 -1.82 -1.81 -1.80; do
+            version="$(apt-cache policy "rustc$suffix" | sed -n 's/^  Candidate: 1\.\([0-9]*\)\..*/\1/p')"
+            if [ "${version:-0}" -ge 77 ]; then
+                rust="cargo$suffix rustc$suffix"
+                break
+            fi
+        done
+        [ -n "$rust" ] || {
+            echo "Diese Linux-Version bietet kein Rust ab 1.77 an. Nutze Ubuntu ab 22.04, Debian ab 13 oder https://rustup.rs" >&2
+            return 1
+        }
+        # shellcheck disable=SC2086 # two package names
+        set -- "$@" $rust
+    fi
+    [ "$#" -gt 0 ] || return 0
+    echo "Installiere fehlende Werkzeuge: $*"
+    sudo apt-get install -y --no-remove "$@"
+    find_rust
 }
 
 ask_once() {
@@ -110,6 +185,8 @@ Actions=stop;
 Name=Beenden
 Exec="$program" --stop
 DESKTOP
+        # Show the entry without a new login.
+        update-desktop-database "$(dirname "$desktop_file")" 2>/dev/null || true
         echo "SAT-Viewer steht jetzt im Anwendungsmenü: $desktop_file"
         exit 0 ;;
     --uninstall)
@@ -124,7 +201,7 @@ DESKTOP
 esac
 
 build() {
-    nice -n 10 cargo build --locked --release --jobs 2 -p satviewd --target-dir "$repo/target"
+    nice -n 10 "$cargo" build --locked --release --jobs 2 -p satviewd --target-dir "$repo/target"
 }
 
 # Loads the published version and starts again, with the old one if that fails.
@@ -152,8 +229,10 @@ run() {
         open_browser
         return 0
     fi
+    install_build_tools
     case "$mode" in
         start)
+            wait_for_box
             "$repo/scripts/tbs-test-vm.sh" --check --usb-test
             ask_once
             videos="$(xdg-user-dir VIDEOS 2>/dev/null || true)"
@@ -175,15 +254,6 @@ run() {
     esac
 
     cd "$repo"
-    if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
-        echo "Installiere die Rust-Werkzeuge."
-        sudo apt-get update
-        sudo apt-get install -y --no-remove cargo rustc
-    fi
-    if ! command -v cc >/dev/null 2>&1 || ! command -v c++ >/dev/null 2>&1; then
-        sudo apt-get install -y --no-remove build-essential
-    fi
-
     echo "Baue SAT-Viewer."
     if ! build; then
         [ -n "$updated_from" ] || return 1

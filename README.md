@@ -4,31 +4,61 @@ Freier DVB-S/S2-Satelliten-Client für Linux und Windows – als Alternative zu 
 TBS5580 als Zielhardware. Verschlüsselte Programme (z. B. ORF) laufen ausschließlich über ein echtes
 CI/CAM-Modul mit gültiger Karte; SAT-Viewer selbst entschlüsselt nichts.
 
-**Status: Prototyp 0.1.** Für Linux gibt es einen VM-Starter für die TBS5580. Der Windows-Pfad (BDA)
-listet die in Windows registrierten BDA-Tuner auf. Tuning und Empfang sind offen.
+**Status: Prototyp 0.1.** Unter Linux läuft die TBS5580 in einer virtuellen Maschine. Unter Windows 11 nutzt
+SAT-Viewer denselben Weg über WSL 2. Ein eigener Windows-Empfang (BDA) ist offen.
 Die Weboberfläche zeigt das laufende Programm direkt im Browser (MPEG-TS wird im Daemon zu fragmented MP4 umgepackt und über Media Source Extensions abgespielt). Ein externer Player bleibt
 als Ausweichweg für Formate, die der Browser nicht kann.
 
-## TBS5580 unter Linux
+## Installieren und aktualisieren
+
+### Linux (Ubuntu ab 22.04, Linux Mint ab 21, Debian ab 13)
+
+Diesen Befehl ins Terminal einfügen. Er braucht dein Passwort und legt SAT-Viewer im Anwendungsmenü an:
 
 ```bash
-git clone https://github.com/FleXIT01/SAT-Viewer.git
-cd SAT-Viewer
-./scripts/sat-viewer.sh              # starten, der Browser öffnet sich von selbst
-./scripts/sat-viewer.sh --stop       # beenden, wie der Knopf „Beenden“ in der Oberfläche
-./scripts/sat-viewer.sh --install    # Eintrag im Anwendungsmenü anlegen (--uninstall entfernt ihn)
+curl -fsSL https://raw.githubusercontent.com/FleXIT01/SAT-Viewer/main/install.sh | sh
 ```
+
+### Windows 11 (experimentell, noch nicht mit einer Box geprüft)
+
+PowerShell öffnen und diesen Befehl einfügen. Er richtet die Linux-Umgebung von Windows (WSL 2) und die
+USB-Weitergabe [usbipd-win](https://github.com/dorssel/usbipd-win) ein und legt ein Symbol auf den Desktop:
+
+```powershell
+irm https://raw.githubusercontent.com/FleXIT01/SAT-Viewer/main/install.ps1 | iex
+```
+
+War WSL noch nicht eingerichtet, verlangt der Befehl einen Neustart. Führe ihn danach noch einmal aus.
+
+### Updates
+
+In SAT-Viewer auf „Nach Updates suchen“ klicken. Das lädt die neue Version von GitHub und startet neu. Lässt
+sie sich nicht bauen, startet die bisherige. Die Oberfläche fragt höchstens einmal am Tag bei GitHub nach,
+solange kein Update wartet. Auch der Installationsbefehl aktualisiert eine vorhandene Installation.
+
+## Benutzung mit der TBS5580
+
+Die Box darf an **jedem USB-Anschluss** stecken, samt CI-Modul und Karte. SAT-Viewer erkennt sie an ihrer
+USB-Kennung. Zieht sie im Betrieb an einen anderen Anschluss um, übernimmt die virtuelle Maschine sie erneut.
+Es darf nur eine TBS5580 angesteckt sein.
 
 Der Treiber läuft nur in einer virtuellen Maschine, am Host bleibt er gesperrt. Beim Betrieb der Box am
 Host ist der Rechner früher eingefroren, die Ursache ist nicht geklärt. Deshalb fragt der erste Start einmal
 nach. Das Terminal muss offen bleiben. Der erste Start baut den Treiber und prüft ihn ohne Box, spätere
 Starts nutzen das Ergebnis, solange Kernel und Skripte gleich bleiben.
 
-- **Aufnahmen** liegen im Videoordner unter `SAT-Viewer`.
+- **Aufnahmen** liegen im Videoordner unter `SAT-Viewer`, unter Windows im Videoordner von Ubuntu. Die
+  Oberfläche lädt sie auch herunter.
 - **Einstellungen, Senderliste und Timer** liegen unter `/var/lib/satviewer-vm-usb-test`.
-- **Updates:** Der Knopf „Nach Updates suchen“ lädt die neue Version von GitHub und startet neu. Lässt sie
-  sich nicht bauen, startet die bisherige. Die Oberfläche fragt dafür höchstens einmal am Tag bei GitHub nach,
-  solange kein Update wartet.
+- **Tasten:** Zahlen wählen den Senderplatz, Bild auf und Bild ab schalten um.
+
+Aus einem eigenen Klon startet SAT-Viewer so:
+
+```bash
+./scripts/sat-viewer.sh              # starten, der Browser öffnet sich von selbst
+./scripts/sat-viewer.sh --stop       # beenden, wie der Knopf „Beenden“ in der Oberfläche
+./scripts/sat-viewer.sh --install    # Eintrag im Anwendungsmenü anlegen (--uninstall entfernt ihn)
+```
 
 `--host-status` liest nur den Zustand des Hosts, `--ohne-tuner` startet die Oberfläche mit eigenen Testdaten.
 Weitere Testwege stehen in der [Hardware-Dokumentation](docs/HARDWARE.md#usb-einzelgerät-testen).
@@ -44,9 +74,11 @@ Weitere Testwege stehen in der [Hardware-Dokumentation](docs/HARDWARE.md#usb-ein
 | Videobild im Browser | implementiert: Remuxer MPEG-TS → fragmented MP4 (`/mse/<id>`), Wiedergabe über MSE. Geschärfte Vergrößerung, Glättung für Halbbilder (1080i) und neue Verbindung nach Aussetzern. |
 | Zeitversetzte Browser-Wiedergabe | Pause, Zurückspulen im Live-Puffer und Rückkehr zum Live-Bild. Bis zu rund einer Minute, abhängig vom verfügbaren Browserspeicher. |
 | Aufnahme | implementiert: `.ts` auf Platte, Start und Stopp per Weboberfläche, dort höchstens vier Stunden |
-| Timer | implementiert: aus dem TV-Programm oder von Hand, mit Vor- und Nachlauf und Warnung bei Überschneidung. Ein fälliger Timer beendet Livebild und Suchlauf. |
+| Timer | implementiert: aus dem TV-Programm oder von Hand, einmalig, täglich, Montag bis Freitag oder wöchentlich, mit Vor- und Nachlauf und Warnung bei Überschneidung. Nach einer Störung geht die Aufnahme in einer neuen Datei weiter. Ein fälliger Timer beendet Livebild und Suchlauf. |
 | EPG | implementiert: TV-Programm aller Sender als Tabelle für mehrere Tage. SAT-Viewer sammelt es, wenn der Tuner frei ist, und speichert es. |
-| Favoriten und Ausblenden | implementiert, dazu Umbenennen und eigene Reihenfolge unter *Sender ordnen* |
+| Serienaufnahme | implementiert: alle Folgen eines Titels auf einem Sender, auf Wunsch ohne Wiederholungen mit gleicher Beschreibung |
+| Programmsuche | implementiert: Titel und Beschreibung aller kommenden Sendungen, Aufnahme direkt aus den Treffern |
+| Favoriten und Ausblenden | implementiert, dazu Umbenennen, Mehrfachauswahl und eigene Reihenfolge unter *Sender ordnen* |
 | Einstellungen | implementiert: Weboberfläche und `GET`/`PUT /api/config` |
 | CI/CAM (ORF) | implementiert: Modulstatus und Senderauswahl im Modul (EN 50221, CA-PMT) über `/dev/dvb/adapterN/ca0`. Mit TBS5580, Modul (CA-ID 0x6E2) und ORF 2 HD geprüft. |
 | Weboberfläche + HTTP-API | implementiert: Player, Senderliste, EPG, Timer, Aufnahmen, Einstellungen |
@@ -127,15 +159,19 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 | `GET /api/doctor` | Umgebungsprüfung als Textbericht (Treiber, Firmware, Geräte, Rechte) |
 | `GET /api/services?all=1` | Senderliste als JSON; ohne `all` ohne ausgeblendete Sender |
 | `POST /api/services/update` | Favorit, Ausblenden, Name und Reihenfolge setzen (JSON: `ids`, `favorite`, `hidden`, `name`, `order`) |
-| `POST /api/scan?mode=stored\|config` | Sendersuchlauf auslösen und Ergebnis zurückgeben |
+| `POST /api/scan?mode=stored\|config` | Sendersuchlauf starten. Fortschritt und Ergebnis stehen in `/api/status` unter `scan` |
+| `POST /api/scan/stop` | Sendersuchlauf abbrechen, gefundene Sender bleiben |
 | `GET /api/epg?id=<id>` | Gespeichertes Programm des Senders |
 | `POST /api/epg/refresh` | Programm aller Sender neu laden |
 | `GET /api/guide?from=<unix>&until=<unix>` | Programm aller Sender in einem Zeitraum |
 | `POST /api/play?id=<id>` | Wiedergabe im externen Player starten |
 | `GET /api/config` | Konfiguration, Pfade |
 | `PUT /api/config` | Konfiguration ersetzen (JSON-Rumpf), speichert auf Platte |
-| `GET /api/timers` | Timerliste |
-| `POST /api/timers?id=<id>&start=<unix>&duration=<sek>` | Timer anlegen |
+| `GET /api/search?q=<text>` | Kommende Sendungen suchen |
+| `POST /api/series?id=<id>&title=<text>&before=<sek>&after=<sek>&skip_repeats=0\|1` | Serienaufnahme anlegen oder ändern |
+| `POST /api/series/delete?series=<id>` | Serienaufnahme und ihre geplanten Timer löschen |
+| `GET /api/timers` | Timer und Serien |
+| `POST /api/timers?id=<id>&start=<unix>&duration=<sek>&repeat=once\|daily\|weekdays\|weekly` | Timer anlegen |
 | `POST /api/timers/delete?timer=<id>` | Timer löschen |
 | `POST /api/record?id=<id>&seconds=<sek>` | Aufnahme starten (Datei landet im Aufnahmeverzeichnis) |
 | `POST /api/record/stop` | Laufende Aufnahme beenden |
@@ -194,8 +230,10 @@ Vollständige Beschreibung: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md). Nächste
 
 - **Hardware-Stand:** Eine echte TBS5580 hat im VM-Gast den CI-Schacht und das Satelliten-Frontend
   registriert. Livebild (Das Erste HD, ZDF HD), ORF 2 HD über das CI-Modul und eine kurze Aufnahme
-  davon funktionieren. Die Senderliste enthält 475 Dienste von Astra 19,2° Ost. Dauerbetrieb ist ungeprüft.
-- **Windows:** `sat-bda` listet registrierte BDA-Tuner auf. Das Einstellen und Auslesen eines Senders sind offen.
+  davon funktionieren. Die Senderliste enthält rund 630 Dienste von Astra 19,2° Ost, auch ORF 1 HD und
+  ServusTV HD. Dauerbetrieb ist ungeprüft.
+- **Windows:** Der Weg über WSL 2 ist noch nicht mit einer Box geprüft. Der eigene Zugriff über BDA
+  (`sat-bda`) listet nur registrierte Tuner auf.
 - **Browser-Player für H.264 mit AAC oder MP2:** HEVC, UHD und exotische Codecs laufen nicht über den Remuxer;
   dort bleibt der externe Player (mpv/VLC) der Weg. Der Browser entscheidet selbst, ob er den Codec
   dekodieren kann – die Oberfläche zeigt es an.

@@ -15,9 +15,9 @@ pub fn satellites() -> Vec<Satellite> {
 pub fn startup_transponders() -> Vec<Transponder> {
     let position = 192;
     let entries: [(u64, Polarization, u32, Fec, DeliverySystem); 6] = [
-        // ORF 1 HD, ServusTV HD
+        // ORF 1 HD, ServusTV HD. Nominally 11302.75 MHz, see Transponder::shifted.
         (
-            11_302_750_000,
+            11_304_000_000,
             Polarization::Horizontal,
             22_000_000,
             Fec::F2_3,
