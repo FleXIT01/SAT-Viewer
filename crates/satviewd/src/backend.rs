@@ -207,6 +207,118 @@ pub fn media_frame(track: TrackKind, data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Converts a transport stream for the browser player: one header line, then
+/// the media segments.
+pub struct MediaStream {
+    remuxer: Remuxer,
+    need_video: bool,
+    need_audio: bool,
+    video_init: Option<Vec<u8>>,
+    audio_init: Option<Vec<u8>>,
+    queued: Vec<(TrackKind, Vec<u8>)>,
+    pub header_sent: bool,
+    /// Number of segments passed on so far.
+    pub segments: u64,
+}
+
+impl MediaStream {
+    /// Each track is given by its PID and stream type.
+    pub fn new(video: Option<(u16, u8)>, audio: Option<(u16, u8)>) -> Result<Self> {
+        if video.is_some_and(|(_, stream_type)| stream_type != 0x1b) {
+            return Err(Error::Unsupported(
+                "Dieser Sender liefert kein H.264-Bild. Wähle „Im externen Player“ für den Originalstream."
+                    .into(),
+            ));
+        }
+        if video.is_none() && audio.is_none() {
+            return Err(Error::Tuner(
+                "Für diesen Sender sind weder Video- noch Audio-PIDs bekannt; bitte Sendersuchlauf wiederholen."
+                    .to_string(),
+            ));
+        }
+        let mut remuxer = Remuxer::new(video.map(|(pid, _)| pid), audio.map(|(pid, _)| pid));
+        if audio.is_some_and(|(_, stream_type)| matches!(stream_type, 0x03 | 0x04)) {
+            remuxer.enable_mpeg_audio()?;
+        }
+        Ok(MediaStream {
+            remuxer,
+            need_video: video.is_some(),
+            need_audio: audio.is_some(),
+            video_init: None,
+            audio_init: None,
+            queued: Vec::new(),
+            header_sent: false,
+            segments: 0,
+        })
+    }
+
+    /// Returns `false` if the sink wants no more data.
+    pub fn push(
+        &mut self,
+        data: &[u8],
+        one_track_is_enough: bool,
+        sink: &mut StreamSink<'_>,
+    ) -> Result<bool> {
+        let mut outputs = Vec::new();
+        self.remuxer.push_ts(data, &mut outputs);
+        self.pass_on(outputs, one_track_is_enough, sink)
+    }
+
+    /// Passes on what is left at the end of a recording.
+    pub fn finish(&mut self, sink: &mut StreamSink<'_>) -> Result<bool> {
+        let mut outputs = Vec::new();
+        self.remuxer.flush(&mut outputs);
+        self.pass_on(outputs, true, sink)
+    }
+
+    fn pass_on(
+        &mut self,
+        outputs: Vec<Output>,
+        one_track_is_enough: bool,
+        sink: &mut StreamSink<'_>,
+    ) -> Result<bool> {
+        for output in outputs {
+            match output {
+                Output::Init { track, data } => match track {
+                    TrackKind::Video => self.video_init = Some(data),
+                    TrackKind::Audio => self.audio_init = Some(data),
+                },
+                Output::Segment { track, data } => {
+                    if self.header_sent {
+                        self.segments += 1;
+                        if !sink(&media_frame(track, &data))? {
+                            return Ok(false);
+                        }
+                    } else if self.queued.len() < 64 {
+                        self.queued.push((track, data));
+                    }
+                }
+            }
+        }
+        let (video, audio) = (self.video_init.is_some(), self.audio_init.is_some());
+        let complete = (!self.need_video || video) && (!self.need_audio || audio);
+        if self.header_sent || !(complete || one_track_is_enough && (video || audio)) {
+            return Ok(true);
+        }
+        let header = media_header(
+            self.remuxer.description(),
+            self.video_init.as_deref(),
+            self.audio_init.as_deref(),
+        );
+        if !sink(header.as_bytes())? {
+            return Ok(false);
+        }
+        self.header_sent = true;
+        self.segments += 1;
+        for (track, data) in self.queued.drain(..) {
+            if !sink(&media_frame(track, &data))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -653,62 +765,37 @@ mod imp {
         check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let video_pid = service.video_pid();
-        if service
+        let video = service
             .streams
             .iter()
-            .any(|stream| Some(stream.pid) == video_pid && stream.stream_type != 0x1b)
-        {
-            return Err(Error::Unsupported(
-                "Dieser Sender liefert kein H.264-Bild. Wähle „Im externen Player“ für den Originalstream."
-                    .into(),
-            ));
-        }
+            .find(|stream| Some(stream.pid) == video_pid)
+            .map(|stream| (stream.pid, stream.stream_type));
         let audio = service
             .streams
             .iter()
-            .find(|stream| matches!(stream.stream_type, 0x03 | 0x04 | 0x0f));
-        let audio_pid = audio.map(|stream| stream.pid);
-        if video_pid.is_none() && audio_pid.is_none() {
-            return Err(Error::Tuner(
-                "Für diesen Sender sind weder Video- noch Audio-PIDs bekannt; bitte Sendersuchlauf wiederholen."
-                    .to_string(),
-            ));
-        }
+            .find(|stream| matches!(stream.stream_type, 0x03 | 0x04 | 0x0f))
+            .map(|stream| (stream.pid, stream.stream_type));
+        let mut media = MediaStream::new(video, audio)?;
         let _tuner = open_tuned(config, &layout, &service.transponder)?;
-        let mut pids = Vec::new();
-        if let Some(pid) = video_pid {
-            pids.push(pid);
-        }
-        if let Some(pid) = audio_pid {
-            pids.push(pid);
-        }
+        let pids: Vec<u16> = video.iter().chain(&audio).map(|(pid, _)| *pid).collect();
         let mut cam = select_in_cam(config, &layout, service);
         let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
         let _devices = stream_filters(&layout.demux(config.demux_base), &pids)?;
-        let mut remuxer = Remuxer::new(video_pid, audio_pid);
-        if audio.is_some_and(|stream| matches!(stream.stream_type, 0x03 | 0x04)) {
-            remuxer.enable_mpeg_audio()?;
-        }
         let mut buffer = vec![0u8; 188 * 512];
         let mut total = 0u64;
-        let mut header_sent = false;
-        let mut video_init: Option<Vec<u8>> = None;
-        let mut audio_init: Option<Vec<u8>> = None;
-        let mut queued: Vec<(TrackKind, Vec<u8>)> = Vec::new();
         let wait_started = Instant::now();
         let mut last_media = wait_started;
-        let need_video = video_pid.is_some();
-        let need_audio = audio_pid.is_some();
-        'stream: loop {
+        let mut segments = 0;
+        loop {
             if let Some(cam) = &mut cam {
                 cam.follow();
             }
-            if header_sent && last_media.elapsed() >= Duration::from_secs(5) {
+            if media.header_sent && last_media.elapsed() >= Duration::from_secs(5) {
                 return Err(Error::Timeout(
                     "Der Sender liefert keine abspielbaren Mediensegmente mehr".into(),
                 ));
             }
-            if !header_sent && wait_started.elapsed() >= Duration::from_secs(10) {
+            if !media.header_sent && wait_started.elapsed() >= Duration::from_secs(10) {
                 return Err(Error::Timeout(format!(
                     "Kein abspielbares Bild oder Ton für {}. Prüfe Empfang, Medienformat und bei verschlüsselten Sendern das CI/CAM-Modul.",
                     service.display_name()
@@ -719,46 +806,13 @@ mod imp {
                 dvr.read_chunk(&mut buffer)?
             };
             total += read as u64;
-            let mut outputs = Vec::new();
-            remuxer.push_ts(&buffer[..read], &mut outputs);
-            for output in outputs {
-                match output {
-                    Output::Init { track, data } => match track {
-                        TrackKind::Video => video_init = Some(data),
-                        TrackKind::Audio => audio_init = Some(data),
-                    },
-                    Output::Segment { track, data } => {
-                        if header_sent {
-                            if !sink(&media_frame(track, &data))? {
-                                break 'stream;
-                            }
-                            last_media = Instant::now();
-                        } else if queued.len() < 64 {
-                            queued.push((track, data));
-                        }
-                    }
-                }
+            let one_track_is_enough = wait_started.elapsed() > Duration::from_secs(4);
+            if !media.push(&buffer[..read], one_track_is_enough, sink)? {
+                break;
             }
-            if !header_sent && (video_init.is_some() || audio_init.is_some()) {
-                let ready =
-                    (!need_video || video_init.is_some()) && (!need_audio || audio_init.is_some());
-                if ready || wait_started.elapsed() > Duration::from_secs(4) {
-                    let header = media_header(
-                        remuxer.description(),
-                        video_init.as_deref(),
-                        audio_init.as_deref(),
-                    );
-                    if !sink(header.as_bytes())? {
-                        break 'stream;
-                    }
-                    header_sent = true;
-                    last_media = Instant::now();
-                    for (track, data) in queued.drain(..) {
-                        if !sink(&media_frame(track, &data))? {
-                            break 'stream;
-                        }
-                    }
-                }
+            if media.segments != segments {
+                segments = media.segments;
+                last_media = Instant::now();
             }
         }
         Ok(StreamSummary {

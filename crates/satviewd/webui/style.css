@@ -133,6 +133,11 @@ input[type="search"] {
   font-size: 12px;
 }
 
+.button.recording {
+  border-color: #e5484d;
+  color: #ff8a8a;
+}
+
 .button:disabled {
   opacity: 0.5;
   cursor: default;

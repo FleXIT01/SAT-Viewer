@@ -92,6 +92,7 @@
           <button id="stop" class="button ghost" disabled>Stopp</button>
           <button id="live" class="button ghost" disabled>Zurück zu Live</button>
           <button id="fullscreen" class="button ghost" disabled>Vollbild</button>
+          <button id="record" class="button ghost">Aufnehmen</button>
           <button id="external" class="button ghost" disabled>Im externen Player</button>
           <label><input type="checkbox" id="sharpen" /> Bild schärfen</label>
           <span class="now-playing" id="now-playing">–</span>
@@ -118,14 +119,14 @@
               <div class="panel-title">Serien</div>
               <div class="list compact" id="series-list"></div>
             </div>
-            <div class="hint" id="timer-hint">SAT-Viewer muss zur Aufnahmezeit laufen. Eine geplante Aufnahme beendet das Livebild.</div>
+            <div class="hint" id="timer-hint">SAT-Viewer muss zur Aufnahmezeit laufen. Die Box empfängt nur einen Sender: Eine geplante Aufnahme beendet das Bild anderer Sender.</div>
             <button class="button small new-timer">Aufnahme programmieren</button>
           </div>
 
           <div class="subpanel hidden" id="panel-recordings">
             <div class="panel-title">Aufnahmen</div>
             <div class="list compact" id="recording-list"></div>
-            <div class="hint" id="recording-hint">Die Dateien lassen sich mit VLC oder mpv abspielen.</div>
+            <div class="hint" id="recording-hint">Beim Ansehen kannst du mit der Leiste im Bild spulen. Heruntergeladene Dateien spielt VLC ab.</div>
           </div>
 
           <div class="subpanel hidden" id="panel-settings">
@@ -233,5 +234,6 @@
     <script src="/picture.js"></script>
     <script src="/update.js"></script>
     <script src="/app.js"></script>
+    <script src="/recordings.js"></script>
   </body>
 </html>

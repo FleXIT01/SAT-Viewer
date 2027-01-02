@@ -76,7 +76,7 @@ Weitere Testwege stehen in der [Hardware-Dokumentation](docs/HARDWARE.md#usb-ein
 | Live-Streaming | implementiert: PID-Filter → DVR → HTTP (`/stream/<id>`, MPEG-TS) |
 | Videobild im Browser | implementiert: Remuxer MPEG-TS → fragmented MP4 (`/mse/<id>`), Wiedergabe über MSE. Geschärfte Vergrößerung, Glättung für Halbbilder (1080i) und neue Verbindung nach Aussetzern. |
 | Zeitversetzte Browser-Wiedergabe | Pause, Zurückspulen im Live-Puffer und Rückkehr zum Live-Bild. Bis zu rund einer Minute, abhängig vom verfügbaren Browserspeicher. |
-| Aufnahme | implementiert: `.ts` auf Platte, Start und Stopp per Weboberfläche, dort höchstens vier Stunden |
+| Aufnahme | implementiert: `.ts` auf Platte, Start und Stopp per Weboberfläche, dort höchstens vier Stunden. Der Sender läuft dabei weiter, sein Bild kommt dann aus der Aufnahme. Unter *Aufnahmen* lassen sich die Dateien ansehen und spulen, auch laufende. |
 | Timer | implementiert: aus dem TV-Programm oder von Hand, einmalig, täglich, Montag bis Freitag oder wöchentlich, mit Vor- und Nachlauf und Warnung bei Überschneidung. Nach einer Störung geht die Aufnahme in einer neuen Datei weiter. Ein fälliger Timer beendet Livebild und Suchlauf. |
 | EPG | implementiert: TV-Programm aller Sender als Tabelle für mehrere Tage. SAT-Viewer sammelt es, wenn der Tuner frei ist, und speichert es. |
 | Serienaufnahme | implementiert: alle Folgen eines Titels auf einem Sender, auf Wunsch ohne Wiederholungen mit gleicher Beschreibung |
@@ -178,13 +178,14 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 | `POST /api/timers/delete?timer=<id>` | Timer löschen |
 | `POST /api/record?id=<id>&seconds=<sek>` | Aufnahme starten (Datei landet im Aufnahmeverzeichnis) |
 | `POST /api/record/stop` | Laufende Aufnahme beenden |
-| `GET /api/recordings` | Aufnahmen im Verzeichnis mit Größe |
+| `GET /api/recordings` | Aufnahmen im Verzeichnis mit Größe und Länge |
 | `GET /api/recordings/download?file=<name>` | Aufnahme als TS-Datei herunterladen |
 | `POST /api/recordings/delete?file=<name>` | Aufnahme löschen |
 | `POST /api/shutdown` | Streams und Aufnahmen abschließen und beenden |
 | `POST /api/update` | Beenden und neue Version laden (nur nach Start über `scripts/sat-viewer.sh`) |
 | `GET /stream/<id>` | MPEG-TS-Livestream (für mpv, VLC, jeden TS-Player) |
 | `GET /mse/<id>` | fragmented MP4 für den Browser-Player (siehe unten) |
+| `GET /mse/recording?file=<name>&start=<sek>` | Aufnahme ab einer Stelle im selben Format |
 
 Die API beantwortet nur Anfragen der eigenen Oberfläche und von Programmen wie mpv oder curl. Anfragen
 fremder Webseiten und öffentlicher Domainnamen lehnt der Server mit HTTP 403 ab.

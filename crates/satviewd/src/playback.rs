@@ -1,0 +1,404 @@
+//! Plays recordings in the browser, also while they are still being written.
+
+use crate::backend::{MediaStream, StreamSink};
+use sat_core::error::{Error, Result};
+use sat_core::psi;
+use sat_core::ts::{TsSectionReader, TS_PACKET_SIZE, TS_SYNC_BYTE};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const PACKET: u64 = TS_PACKET_SIZE as u64;
+const BLOCK: usize = TS_PACKET_SIZE * 512;
+/// Large enough for the programme tables and several clock values.
+const HEAD: usize = TS_PACKET_SIZE * 8192;
+/// Following a recording starts this far behind its end, so that the picture
+/// appears at once.
+const BEHIND_LIVE_SECONDS: f64 = 3.0;
+const CLOCK_RATE: f64 = 90_000.0;
+const CLOCK_RANGE: u64 = 1 << 33;
+
+/// Where playback starts.
+#[derive(Debug, Clone, Copy)]
+pub enum StartAt {
+    Second(f64),
+    /// Near the end of a recording that is still running.
+    Live,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Program {
+    clock_pid: u16,
+    video: Option<(u16, u8)>,
+    audio: Option<(u16, u8)>,
+}
+
+fn read_program(data: &[u8]) -> Option<Program> {
+    // The PAT names all programmes of the transponder, but the recording only
+    // contains the PMT of its own one.
+    let pmt_pids: Vec<u16> = TsSectionReader::new([psi::PID_PAT])
+        .feed(data)
+        .iter()
+        .filter_map(|raw| raw.parse())
+        .flat_map(|section| psi::parse_pat(section.payload))
+        .map(|entry| entry.pid)
+        .collect();
+    let sections = TsSectionReader::new(pmt_pids).feed(data);
+    let pmt = sections
+        .iter()
+        .filter_map(|raw| raw.parse())
+        .filter(|section| section.table_id == psi::TABLE_ID_PMT)
+        .find_map(|section| psi::parse_pmt(section.payload))?;
+    let find = |types: &[u8]| {
+        pmt.streams
+            .iter()
+            .find(|stream| types.contains(&stream.stream_type))
+            .map(|stream| (stream.pid, stream.stream_type))
+    };
+    Some(Program {
+        clock_pid: pmt.pcr_pid,
+        video: find(&[0x01, 0x02, 0x1b, 0x24]),
+        audio: find(&[0x03, 0x04, 0x0f]),
+    })
+}
+
+/// The programme clock (PCR) in a packet, in units of 1/90000 second.
+fn clock(packet: &[u8], pid: u16) -> Option<u64> {
+    let packet_pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
+    if packet[0] != TS_SYNC_BYTE
+        || packet_pid != pid
+        || packet[3] & 0x20 == 0
+        || packet[4] < 7
+        || packet[5] & 0x10 == 0
+    {
+        return None;
+    }
+    let high = u32::from_be_bytes([packet[6], packet[7], packet[8], packet[9]]);
+    Some(u64::from(high) << 1 | u64::from(packet[10] >> 7))
+}
+
+fn read_at(file: &mut File, offset: u64, length: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    file.seek(SeekFrom::Start(offset))?;
+    file.take(length as u64).read_to_end(&mut data)?;
+    Ok(data)
+}
+
+struct Recording {
+    file: File,
+    program: Program,
+    first_clock: Option<u64>,
+}
+
+impl Recording {
+    /// Returns `None` if the file is still too short.
+    fn open(path: &Path) -> Result<Option<Self>> {
+        let mut file = File::open(path)?;
+        let head = read_at(&mut file, 0, HEAD)?;
+        Ok(read_program(&head).map(|program| Recording {
+            first_clock: head
+                .chunks_exact(TS_PACKET_SIZE)
+                .find_map(|packet| clock(packet, program.clock_pid)),
+            file,
+            program,
+        }))
+    }
+
+    fn seconds(&self, clock: u64) -> f64 {
+        let first = self.first_clock.unwrap_or(clock);
+        let elapsed = (clock + CLOCK_RANGE - first) % CLOCK_RANGE;
+        // A value just before the first one is no jump of a day.
+        if elapsed > CLOCK_RANGE / 2 {
+            return 0.0;
+        }
+        elapsed as f64 / CLOCK_RATE
+    }
+
+    fn packets(&self) -> Result<u64> {
+        Ok(self.file.metadata()?.len() / PACKET)
+    }
+
+    fn duration(&mut self) -> Result<f64> {
+        let packets = self.packets()?;
+        for count in [2048, 16384] {
+            let start = packets.saturating_sub(count);
+            let tail = read_at(
+                &mut self.file,
+                start * PACKET,
+                count as usize * TS_PACKET_SIZE,
+            )?;
+            let last = tail
+                .chunks_exact(TS_PACKET_SIZE)
+                .rev()
+                .find_map(|packet| clock(packet, self.program.clock_pid));
+            if let Some(last) = last {
+                return Ok(self.seconds(last));
+            }
+        }
+        Ok(0.0)
+    }
+
+    /// The time of the first clock value after a packet.
+    fn time_at(&mut self, packet: u64) -> Result<Option<f64>> {
+        for block in 0..16 {
+            let data = read_at(
+                &mut self.file,
+                packet * PACKET + block * BLOCK as u64,
+                BLOCK,
+            )?;
+            let found = data
+                .chunks_exact(TS_PACKET_SIZE)
+                .find_map(|packet| clock(packet, self.program.clock_pid));
+            if let Some(found) = found {
+                return Ok(Some(self.seconds(found)));
+            }
+            if data.len() < BLOCK {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// The last packet before a time.
+    fn packet_before(&mut self, seconds: f64) -> Result<u64> {
+        let (mut low, mut high) = (0, self.packets()?);
+        while high - low > 256 {
+            let middle = low + (high - low) / 2;
+            match self.time_at(middle)? {
+                Some(time) if time <= seconds => low = middle,
+                _ => high = middle,
+            }
+        }
+        Ok(low)
+    }
+}
+
+/// Length of a recording in seconds.
+pub fn duration(path: &Path) -> Option<f64> {
+    Recording::open(path).ok()??.duration().ok()
+}
+
+pub struct Playback {
+    recording: Recording,
+    /// Position of the first packet in seconds.
+    pub start: f64,
+    pub duration: f64,
+}
+
+impl Playback {
+    pub fn open(path: &Path, from: StartAt, is_growing: &dyn Fn() -> bool) -> Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        // A recording that has just begun has no file or no tables yet.
+        let mut recording = loop {
+            let growing = is_growing();
+            match Recording::open(path) {
+                Ok(Some(recording)) => break recording,
+                Err(error) if !growing => return Err(error),
+                _ if growing && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => {
+                    return Err(Error::Unsupported(
+                        "Die Aufnahme enthält keinen lesbaren Sender.".into(),
+                    ))
+                }
+            }
+        };
+        let duration = recording.duration()?;
+        let wanted = match from {
+            StartAt::Second(second) => second.clamp(0.0, duration),
+            StartAt::Live => (duration - BEHIND_LIVE_SECONDS).max(0.0),
+        };
+        let packet = recording.packet_before(wanted)?;
+        let start = match packet {
+            0 => 0.0,
+            packet => recording.time_at(packet)?.unwrap_or(wanted),
+        };
+        recording.file.seek(SeekFrom::Start(packet * PACKET))?;
+        Ok(Playback {
+            recording,
+            start,
+            duration,
+        })
+    }
+
+    /// Passes on whole packets until the file ends and no longer grows.
+    pub fn packets(
+        &mut self,
+        is_growing: &dyn Fn() -> bool,
+        sink: &mut StreamSink<'_>,
+    ) -> Result<()> {
+        let mut buffer = vec![0; BLOCK];
+        let mut filled = 0;
+        loop {
+            // Ask first, so that nothing written before the end is missed.
+            let growing = is_growing();
+            let read = self.recording.file.read(&mut buffer[filled..])?;
+            filled += read;
+            let whole = filled - filled % TS_PACKET_SIZE;
+            if whole > 0 {
+                if !sink(&buffer[..whole])? {
+                    return Ok(());
+                }
+                buffer.copy_within(whole..filled, 0);
+                filled -= whole;
+            }
+            if read == 0 {
+                if !growing {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+
+    /// Passes on the recording in the format of the browser player.
+    pub fn media(
+        &mut self,
+        is_growing: &dyn Fn() -> bool,
+        sink: &mut StreamSink<'_>,
+    ) -> Result<()> {
+        let Program { video, audio, .. } = self.recording.program;
+        let mut media = MediaStream::new(video, audio)?;
+        let mut bytes = 0;
+        let mut stopped = false;
+        self.packets(is_growing, &mut |data| {
+            bytes += data.len();
+            // Without a second track after 8 MB, play the one that is there.
+            stopped = !media.push(data, bytes > 8_000_000, sink)?;
+            Ok(!stopped)
+        })?;
+        if !stopped {
+            media.finish(sink)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const CLOCK_PID: u16 = 0x100;
+
+    fn packet(pid: u16, counter: u8, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![
+            TS_SYNC_BYTE,
+            0x40 | (pid >> 8) as u8,
+            pid as u8,
+            0x10 | (counter % 16),
+        ];
+        packet.extend_from_slice(payload);
+        packet.resize(TS_PACKET_SIZE, 0xff);
+        packet
+    }
+
+    fn section(table: u8, id: u16, body: &[u8]) -> Vec<u8> {
+        let length = (5 + body.len() + 4) as u16;
+        let mut out = vec![0, table, 0xb0 | (length >> 8) as u8, length as u8];
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&[0xc1, 0, 0]);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&psi::crc32_mpeg(&out[1..]).to_be_bytes());
+        out
+    }
+
+    fn clock_packet(value: u64) -> Vec<u8> {
+        let value = value % CLOCK_RANGE;
+        let mut packet = vec![
+            TS_SYNC_BYTE,
+            (CLOCK_PID >> 8) as u8,
+            CLOCK_PID as u8,
+            0x20,
+            183,
+            0x10,
+        ];
+        packet.extend_from_slice(&((value >> 1) as u32).to_be_bytes());
+        packet.extend_from_slice(&[((value & 1) as u8) << 7, 0]);
+        packet.resize(TS_PACKET_SIZE, 0xff);
+        packet
+    }
+
+    /// A recording with one clock value and 99 other packets per 0.1 seconds.
+    pub fn sample(seconds: u64, first_clock: u64) -> Vec<u8> {
+        let mut data = packet(0, 0, &section(0, 1, &[0, 9, 0xe0, 0x49, 0, 1, 0xe0, 0x50]));
+        data.extend(packet(
+            0x50,
+            0,
+            &section(2, 1, &[0xe1, 0x00, 0xf0, 0, 0x1b, 0xe1, 0x00, 0xf0, 0]),
+        ));
+        for step in 0..seconds * 10 {
+            data.extend(clock_packet(first_clock + step * 9000));
+            for _ in 0..99 {
+                data.extend(packet(0x1fff, 0, &[]));
+            }
+        }
+        data
+    }
+
+    fn write_sample(name: &str, data: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("satviewer-{}-{name}.ts", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[test]
+    fn finds_programme_length_and_position() {
+        // The clock starts again at zero during this recording.
+        let path = write_sample("position", &sample(60, CLOCK_RANGE - 20 * 90_000));
+        assert!((duration(&path).unwrap() - 59.9).abs() < 0.01);
+        for wanted in [0.0, 10.0, 42.5] {
+            let playback = Playback::open(&path, StartAt::Second(wanted), &|| false).unwrap();
+            assert!(
+                (playback.start - wanted).abs() < 0.5,
+                "{wanted}: {}",
+                playback.start
+            );
+            assert_eq!(playback.recording.program.video, Some((0x100, 0x1b)));
+        }
+        let live = Playback::open(&path, StartAt::Live, &|| false).unwrap();
+        assert!((live.start - 56.9).abs() < 0.5);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn follows_a_growing_recording_to_its_end() {
+        let data = sample(8, 0);
+        let (first, rest) = data.split_at(data.len() / 2 + 77);
+        let path = write_sample("growing", first);
+        let growing = std::sync::atomic::AtomicBool::new(true);
+        let is_growing = || growing.load(std::sync::atomic::Ordering::SeqCst);
+        let mut received = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(120));
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
+                file.write_all(rest).unwrap();
+                growing.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+            let mut playback = Playback::open(&path, StartAt::Second(0.0), &is_growing).unwrap();
+            playback
+                .packets(&is_growing, &mut |chunk| {
+                    assert_eq!(chunk.len() % TS_PACKET_SIZE, 0);
+                    received.extend_from_slice(chunk);
+                    Ok(true)
+                })
+                .unwrap();
+        });
+        assert!(received == data);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn files_without_a_programme_are_refused() {
+        let path = write_sample("empty", &[0; 4000]);
+        assert!(Playback::open(&path, StartAt::Second(0.0), &|| false).is_err());
+        assert!(duration(&path).is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+}

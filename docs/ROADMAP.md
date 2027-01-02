@@ -29,6 +29,7 @@ ist.
 - [x] Videobild ohne externen Player: der Daemon packt MPEG-TS in fragmented MP4 um, der Browser spielt es
   über Media Source Extensions. Funktioniert auf Linux und Windows gleich, ohne FFmpeg/GStreamer.
 - [x] Vollbild und Ton in der Weboberfläche; Aufnahme starten/stoppen aus dem Player.
+- [x] Weiterschauen während der Aufnahme, Aufnahmen im Browser ansehen und spulen.
 - [ ] **HEVC/H.265 und UHD** – der Remuxer kann nur H.264 mit AAC oder MP2. Nötig für UHD-Sender; braucht einen
   `hvcC`-Pfad und einen Browser, der HEVC in MSE unterstützt (heute nur teilweise der Fall).
 - [ ] Umschalten der Audiospur, Teletext, Untertitel.
