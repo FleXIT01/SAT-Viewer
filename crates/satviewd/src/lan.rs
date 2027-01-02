@@ -6,7 +6,6 @@
 
 use sat_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -25,8 +24,7 @@ pub struct LanConfig {
 
 fn random(length: usize) -> Result<Vec<u8>> {
     let mut bytes = vec![0; length];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut bytes))
+    getrandom::getrandom(&mut bytes)
         .map_err(|_| Error::Unsupported("Dieses System liefert keine Zufallszahlen".into()))?;
     Ok(bytes)
 }

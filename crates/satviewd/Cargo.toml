@@ -16,6 +16,7 @@ path = "src/main.rs"
 sat-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+getrandom = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sat-linuxdvb = { path = "../sat-linuxdvb" }
