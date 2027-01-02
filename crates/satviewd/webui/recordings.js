@@ -434,6 +434,7 @@ async function playRecording(file) {
   const from = file.info?.position || 0;
   const player = { controller: new AbortController(), url: null, recording: name, tracks: {}, from };
   state.player = player;
+  rememberChannel(file.info?.channel || "");
   ui.stop.disabled = false;
   message(`Lade ${title} …`);
 
@@ -476,6 +477,7 @@ async function playRecording(file) {
     // Dragging the position sends many of these events.
     seekTimer = setTimeout(() => load(ui.video.currentTime), 200);
   };
+  player.reload = () => load(ui.video.currentTime);
   ui.video.addEventListener("seeking", seek, { signal: player.controller.signal });
   player.controller.signal.addEventListener("abort", () => {
     clearTimeout(seekTimer);
@@ -485,7 +487,7 @@ async function playRecording(file) {
 }
 
 async function loadRecordingFrom(time, player, mediaSource, signal) {
-  const query = `file=${encodeURIComponent(player.recording)}&start=${time.toFixed(2)}`;
+  const query = `file=${encodeURIComponent(player.recording)}&start=${time.toFixed(2)}${audioQuery("&")}`;
   const response = await fetch(`/mse/recording?${query}`, { signal });
   if (!response.ok) throw new Error(await response.text());
   const start = Number(response.headers.get("X-Start"));
@@ -520,6 +522,7 @@ async function loadRecordingFrom(time, player, mediaSource, signal) {
   }
 
   for await (const { tag, payload } of parts) {
+    if (takeExtras(tag, payload, start)) continue;
     const sourceBuffer = player.tracks[tag];
     if (!sourceBuffer) continue;
     await appendData(sourceBuffer, payload);

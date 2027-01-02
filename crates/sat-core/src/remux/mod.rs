@@ -263,6 +263,16 @@ impl Remuxer {
         unwrapped
     }
 
+    /// Place of a time stamp in the written stream in seconds. Without one, it
+    /// is the newest place. `None` before the first picture.
+    pub fn media_time(&self, pts: Option<u64>) -> Option<f64> {
+        const RANGE: i64 = 1 << 33;
+        let (clock, origin) = (self.clock? as i64, self.origin? as i64);
+        let ahead = pts.map_or(0, |pts| (pts as i64 - clock).rem_euclid(RANGE));
+        let behind = if ahead >= RANGE / 2 { RANGE } else { 0 };
+        Some((clock + ahead - behind - origin) as f64 / 90_000.0)
+    }
+
     fn on_video(&mut self, packet: PesPacket) {
         if packet.damaged {
             // Later pictures build on this one. Hold the last good picture

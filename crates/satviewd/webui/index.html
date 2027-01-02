@@ -80,6 +80,8 @@
           <div class="number-entry" id="number-entry" role="status" hidden></div>
           <video id="video" playsinline controls controlslist="nofullscreen"></video>
           <canvas id="picture" class="hidden"></canvas>
+          <div id="subtitles" aria-live="off"></div>
+          <canvas id="teletext" hidden></canvas>
           <div class="player-overlay" id="player-overlay">
             <div class="player-hint">
               Sender aus der Liste wählen – das Bild erscheint hier.
@@ -104,6 +106,19 @@
           <button id="external" class="button ghost" disabled>Im externen Player</button>
           <label><input type="checkbox" id="sharpen" /> Bild schärfen</label>
           <span class="now-playing" id="now-playing">–</span>
+        </div>
+
+        <div class="player-controls">
+          <label id="audio-choice" hidden>Ton <select id="audio-track"></select></label>
+          <label id="subtitle-choice" hidden>Untertitel <select id="subtitle-track"></select></label>
+          <button id="teletext-toggle" class="button ghost" hidden>Teletext</button>
+          <span id="teletext-controls" hidden>
+            <input id="teletext-page" inputmode="numeric" maxlength="3" size="3" aria-label="Teletext-Seite" />
+            <button id="teletext-back" class="button ghost small" title="Vorige Seite">◀</button>
+            <button id="teletext-next" class="button ghost small" title="Nächste Seite">▶</button>
+            <button id="teletext-sub" class="button ghost small" title="Unterseite">1/1</button>
+          </span>
+          <a id="hbbtv" class="button ghost" target="_blank" rel="noopener noreferrer" hidden>HbbTV</a>
         </div>
 
         <div class="player-controls cutter" id="cutter" hidden>
@@ -258,6 +273,8 @@
     <script src="/channels.js"></script>
     <script src="/picture.js"></script>
     <script src="/cut.js" defer></script>
+    <script src="/text.js"></script>
+    <script src="/tracks.js" defer></script>
     <script src="/update.js"></script>
     <script src="/app.js"></script>
     <script src="/recordings.js"></script>

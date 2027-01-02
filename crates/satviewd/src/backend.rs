@@ -2,9 +2,12 @@ use crate::config::Config;
 use sat_core::channels::{ChannelDatabase, MergeStats};
 use sat_core::error::{Error, Result};
 use sat_core::model::{LockInfo, Service, Transponder};
+use sat_core::psi;
+use sat_core::remux::pes::PidDemuxer;
 use sat_core::remux::{Output, Remuxer, StreamDescription, TrackKind};
 use sat_core::scan::{scan_transponder, ScanOptions, ScanOutcome};
-use sat_core::ts::StreamCheck;
+use sat_core::tracks::{self, Track, TrackType};
+use sat_core::ts::{StreamCheck, TsSectionReader};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -103,7 +106,7 @@ pub struct StreamSummary {
 
 pub type StreamSink<'a> = dyn FnMut(&[u8]) -> Result<bool> + 'a;
 
-pub const MAX_STREAM_PIDS: usize = 8;
+pub const MAX_STREAM_PIDS: usize = 24;
 
 pub fn stream_pids(service: &Service) -> Vec<u16> {
     let mut pids = Vec::new();
@@ -115,7 +118,9 @@ pub fn stream_pids(service: &Service) -> Vec<u16> {
         }
     }
     for stream in &service.streams {
-        if !pids.contains(&stream.pid) {
+        // The files of HbbTV pages take much space and no player shows them.
+        let is_data = matches!(stream.stream_type, 0x0a..=0x0d);
+        if !is_data && !pids.contains(&stream.pid) {
             pids.push(stream.pid);
         }
     }
@@ -202,8 +207,12 @@ pub fn media_header(
 }
 
 pub fn media_frame(track: TrackKind, data: &[u8]) -> Vec<u8> {
+    frame(track.tag(), data)
+}
+
+fn frame(tag: u8, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + data.len());
-    out.push(track.tag());
+    out.push(tag);
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(data);
     out
@@ -229,10 +238,107 @@ pub struct MediaStream {
     need_audio: bool,
     video_init: Option<Vec<u8>>,
     audio_init: Option<Vec<u8>>,
-    queued: Vec<(TrackKind, Vec<u8>)>,
+    /// Finished frames that wait for the header.
+    queued: Vec<Vec<u8>>,
+    extras: Option<Extras>,
     pub header_sent: bool,
     /// Number of segments passed on so far.
     pub segments: u64,
+}
+
+/// Tags of frames that contain neither picture nor sound.
+const TAG_TEXT: u8 = 2;
+const TAG_TRACKS: u8 = 3;
+
+/// Finds teletext, subtitles and the list of tracks.
+struct Extras {
+    pmt_pid: u16,
+    sections: TsSectionReader,
+    ait_pid: Option<u16>,
+    tracks: Vec<Track>,
+    hbbtv: Option<String>,
+    text: PidDemuxer,
+}
+
+impl Extras {
+    fn new(pmt_pid: u16) -> Self {
+        Extras {
+            pmt_pid,
+            sections: TsSectionReader::new([pmt_pid]),
+            ait_pid: None,
+            tracks: Vec::new(),
+            hbbtv: None,
+            text: PidDemuxer::new([]),
+        }
+    }
+
+    fn push(&mut self, data: &[u8], remuxer: &Remuxer) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        let mut changed = false;
+        for raw in self.sections.feed(data) {
+            let Some(section) = raw.parse() else { continue };
+            if raw.pid == self.pmt_pid && section.table_id == psi::TABLE_ID_PMT {
+                let Some(pmt) = psi::parse_pmt(section.payload) else {
+                    continue;
+                };
+                let found = tracks::tracks(&pmt);
+                if found != self.tracks {
+                    self.text = PidDemuxer::new(
+                        found
+                            .iter()
+                            .filter(|track| track.kind != TrackType::Audio)
+                            .map(|track| track.pid),
+                    );
+                    self.tracks = found;
+                    changed = true;
+                }
+                self.ait_pid = tracks::application_pid(&pmt);
+                if let Some(pid) = self.ait_pid {
+                    self.sections.watch_pid(pid);
+                }
+            } else if Some(raw.pid) == self.ait_pid && section.table_id == tracks::TABLE_ID_AIT {
+                let address = tracks::parse_ait(section.payload);
+                if address.is_some() && address != self.hbbtv {
+                    self.hbbtv = address;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let list = serde_json::json!({ "tracks": self.tracks, "hbbtv": self.hbbtv });
+            frames.push(frame(TAG_TRACKS, list.to_string().as_bytes()));
+        }
+        for packet in self.text.feed(data) {
+            // Text before the first picture belongs to it.
+            let time = remuxer.media_time(packet.pts).unwrap_or(0.0).max(0.0);
+            let mut body = time.to_be_bytes().to_vec();
+            body.extend_from_slice(&packet.pid.to_be_bytes());
+            body.extend_from_slice(&packet.payload);
+            frames.push(frame(TAG_TEXT, &body));
+        }
+        frames
+    }
+}
+
+/// Picks the sound: the wanted track, otherwise German, otherwise the first one.
+pub fn choose_audio<'a>(
+    tracks: impl Iterator<Item = (u16, u8, Option<&'a str>)> + Clone,
+    wanted: Option<u16>,
+) -> Option<(u16, u8)> {
+    let mut playable =
+        tracks.filter(|(_, stream_type, _)| matches!(stream_type, 0x03 | 0x04 | 0x0f));
+    let german = |language: Option<&str>| {
+        language.is_some_and(|language| {
+            ["deu", "ger"].contains(&language.to_lowercase().get(..3).unwrap_or_default())
+        })
+    };
+    let first = playable.clone().next();
+    playable
+        .clone()
+        .find(|(pid, ..)| Some(*pid) == wanted)
+        .or_else(|| playable.find(|(.., language)| german(*language)))
+        .or(first)
+        .map(|(pid, stream_type, _)| (pid, stream_type))
 }
 
 /// Each track is given by its PID and stream type.
@@ -246,7 +352,11 @@ pub fn new_remuxer(video: Option<(u16, u8)>, audio: Option<(u16, u8)>) -> Result
 
 impl MediaStream {
     /// Each track is given by its PID and stream type.
-    pub fn new(video: Option<(u16, u8)>, audio: Option<(u16, u8)>) -> Result<Self> {
+    pub fn new(
+        video: Option<(u16, u8)>,
+        audio: Option<(u16, u8)>,
+        pmt_pid: Option<u16>,
+    ) -> Result<Self> {
         if video.is_some_and(|(_, stream_type)| stream_type != 0x1b) {
             return Err(Error::Unsupported(
                 "Dieser Sender liefert kein H.264-Bild. Wähle „Im externen Player“ für den Originalstream."
@@ -266,6 +376,7 @@ impl MediaStream {
             video_init: None,
             audio_init: None,
             queued: Vec::new(),
+            extras: pmt_pid.map(Extras::new),
             header_sent: false,
             segments: 0,
         })
@@ -280,7 +391,26 @@ impl MediaStream {
     ) -> Result<bool> {
         let mut outputs = Vec::new();
         self.remuxer.push_ts(data, &mut outputs);
-        self.pass_on(outputs, one_track_is_enough, sink)
+        if !self.pass_on(outputs, one_track_is_enough, sink)? {
+            return Ok(false);
+        }
+        let extras = self.extras.as_mut();
+        for frame in extras.map_or_else(Vec::new, |extras| extras.push(data, &self.remuxer)) {
+            if !self.send(frame, sink)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn send(&mut self, frame: Vec<u8>, sink: &mut StreamSink<'_>) -> Result<bool> {
+        if self.header_sent {
+            return sink(&frame);
+        }
+        if self.queued.len() < 400 {
+            self.queued.push(frame);
+        }
+        Ok(true)
     }
 
     /// Passes on what is left at the end of a recording.
@@ -303,13 +433,9 @@ impl MediaStream {
                     TrackKind::Audio => self.audio_init = Some(data),
                 },
                 Output::Segment { track, data } => {
-                    if self.header_sent {
-                        self.segments += 1;
-                        if !sink(&media_frame(track, &data))? {
-                            return Ok(false);
-                        }
-                    } else if self.queued.len() < 64 {
-                        self.queued.push((track, data));
+                    self.segments += u64::from(self.header_sent);
+                    if !self.send(media_frame(track, &data), sink)? {
+                        return Ok(false);
                     }
                 }
             }
@@ -329,8 +455,8 @@ impl MediaStream {
         }
         self.header_sent = true;
         self.segments += 1;
-        for (track, data) in self.queued.drain(..) {
-            if !sink(&media_frame(track, &data))? {
+        for frame in self.queued.drain(..) {
+            if !sink(&frame)? {
                 return Ok(false);
             }
         }
@@ -342,7 +468,6 @@ impl MediaStream {
 mod imp {
     use super::*;
     use sat_core::ci::{CaPmt, ProgramState};
-    use sat_core::psi;
     use sat_core::tuner::SectionSource;
     use sat_linuxdvb::{
         AdapterLayout, CamController, Demux, Frontend, LinuxDvr, LinuxSectionSource, LinuxTuner,
@@ -781,6 +906,7 @@ mod imp {
     pub fn stream_mse(
         config: &Config,
         service: &Service,
+        audio_pid: Option<u16>,
         sink: &mut StreamSink<'_>,
     ) -> Result<StreamSummary> {
         check_dvb_access()?;
@@ -791,14 +917,24 @@ mod imp {
             .iter()
             .find(|stream| Some(stream.pid) == video_pid)
             .map(|stream| (stream.pid, stream.stream_type));
-        let audio = service
+        let audio = choose_audio(
+            service
+                .streams
+                .iter()
+                .map(|stream| (stream.pid, stream.stream_type, stream.language.as_deref())),
+            audio_pid,
+        );
+        let mut media = MediaStream::new(video, audio, Some(service.pmt_pid))?;
+        let _tuner = open_tuned(config, &layout, &service.transponder)?;
+        let mut pids: Vec<u16> = video.iter().chain(&audio).map(|(pid, _)| *pid).collect();
+        pids.push(service.pmt_pid);
+        // Teletext, subtitles and the HbbTV address.
+        let text = service
             .streams
             .iter()
-            .find(|stream| matches!(stream.stream_type, 0x03 | 0x04 | 0x0f))
-            .map(|stream| (stream.pid, stream.stream_type));
-        let mut media = MediaStream::new(video, audio)?;
-        let _tuner = open_tuned(config, &layout, &service.transponder)?;
-        let pids: Vec<u16> = video.iter().chain(&audio).map(|(pid, _)| *pid).collect();
+            .filter(|stream| matches!(stream.stream_type, 0x05 | 0x06));
+        pids.extend(text.map(|stream| stream.pid));
+        pids.truncate(MAX_STREAM_PIDS);
         let mut cam = select_in_cam(config, &layout, service);
         let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
         let _devices = stream_filters(&layout.demux(config.demux_base), &pids)?;
@@ -978,6 +1114,7 @@ mod imp {
     pub fn stream_mse(
         _config: &Config,
         _service: &Service,
+        _audio_pid: Option<u16>,
         _sink: &mut StreamSink<'_>,
     ) -> Result<StreamSummary> {
         Err(Error::Unsupported(MESSAGE.to_string()))

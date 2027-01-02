@@ -305,6 +305,7 @@ function interrupt(player, reason) {
 function stopPlayback() {
   stopPicture();
   if (state.player?.recording) closeCutter();
+  resetTracks();
   if (state.player) {
     try {
       state.player.controller.abort();
@@ -331,6 +332,7 @@ async function startPlayback(service, attempt = 0) {
   if (attempt === 0 && blockedByRecording(service)) return;
   stopPlayback();
   state.current = service;
+  rememberChannel(service.name);
   renderServices();
   ui.external.disabled = false;
   const controller = new AbortController();
@@ -425,7 +427,7 @@ async function* mediaParts(response) {
 
 async function playStream(service, player) {
   const { controller } = player;
-  const response = await fetchWhenTunerIsFree(`/mse/${service.id}`, { signal: controller.signal });
+  const response = await fetchWhenTunerIsFree(`/mse/${service.id}${audioQuery("?")}`, { signal: controller.signal });
   if (!response.ok) throw new Error(await response.text());
   const parts = mediaParts(response);
   const header = (await parts.next()).value;
@@ -479,7 +481,9 @@ async function playStream(service, player) {
   });
 
   try {
-    for await (const { tag, payload } of parts) buffers[tag]?.(payload);
+    for await (const { tag, payload } of parts) {
+      if (!takeExtras(tag, payload)) buffers[tag]?.(payload);
+    }
     message("Die Verbindung zum Sender wurde beendet.", "warn");
   } catch (error) {
     if (!controller.signal.aborted) {
@@ -926,7 +930,7 @@ el("next").addEventListener("click", () => switchChannel(1));
 document.addEventListener("keydown", (event) => {
   if (state.view !== "live" || event.target.closest?.("input, select, dialog")) return;
   if (/^[0-9]$/.test(event.key) && !event.ctrlKey && !event.altKey && !event.metaKey) {
-    enterNumber(event.key);
+    if (!enterPageDigit(event.key)) enterNumber(event.key);
     return;
   }
   if (event.key !== "PageUp" && event.key !== "PageDown") return;

@@ -1,6 +1,6 @@
 //! Plays recordings in the browser, also while they are still being written.
 
-use crate::backend::{new_remuxer, MediaStream, StreamSink};
+use crate::backend::{choose_audio, new_remuxer, MediaStream, StreamSink};
 use sat_core::error::{Error, Result};
 use sat_core::psi;
 use sat_core::remux::{cut_mp4, Mp4File};
@@ -30,9 +30,12 @@ pub enum StartAt {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Program {
+    pmt_pid: u16,
     clock_pid: u16,
     video: Option<(u16, u8)>,
     audio: Option<(u16, u8)>,
+    /// PID, stream type and language of every stream.
+    streams: Vec<(u16, u8, Option<String>)>,
 }
 
 fn read_program(data: &[u8]) -> Option<Program> {
@@ -46,11 +49,20 @@ fn read_program(data: &[u8]) -> Option<Program> {
         .map(|entry| entry.pid)
         .collect();
     let sections = TsSectionReader::new(pmt_pids).feed(data);
-    let pmt = sections
+    let (pmt_pid, pmt) = sections
         .iter()
         .filter_map(|raw| raw.parse())
         .filter(|section| section.table_id == psi::TABLE_ID_PMT)
-        .find_map(|section| psi::parse_pmt(section.payload))?;
+        .find_map(|section| Some((section.pid, psi::parse_pmt(section.payload)?)))?;
+    let language = |stream: &psi::PmtStream<'_>| {
+        let found = stream.descriptors.iter().find(|found| found.tag == 0x0a)?;
+        Some(String::from_utf8_lossy(found.data.get(..3)?).into_owned())
+    };
+    let streams: Vec<_> = pmt
+        .streams
+        .iter()
+        .map(|stream| (stream.pid, stream.stream_type, language(stream)))
+        .collect();
     let find = |types: &[u8]| {
         pmt.streams
             .iter()
@@ -58,10 +70,19 @@ fn read_program(data: &[u8]) -> Option<Program> {
             .map(|stream| (stream.pid, stream.stream_type))
     };
     Some(Program {
+        pmt_pid,
         clock_pid: pmt.pcr_pid,
         video: find(&[0x01, 0x02, 0x1b, 0x24]),
-        audio: find(&[0x03, 0x04, 0x0f]),
+        audio: audio_of(&streams, None),
+        streams,
     })
+}
+
+fn audio_of(streams: &[(u16, u8, Option<String>)], wanted: Option<u16>) -> Option<(u16, u8)> {
+    let tracks = streams
+        .iter()
+        .map(|(pid, stream_type, language)| (*pid, *stream_type, language.as_deref()));
+    choose_audio(tracks, wanted)
 }
 
 /// The programme clock (PCR) in a packet, in units of 1/90000 second.
@@ -377,14 +398,24 @@ impl Playback {
         }
     }
 
+    pub fn select_audio(&mut self, pid: Option<u16>) {
+        let program = &mut self.recording.program;
+        program.audio = audio_of(&program.streams, pid);
+    }
+
     /// Passes on the recording in the format of the browser player.
     pub fn media(
         &mut self,
         is_growing: &dyn Fn() -> bool,
         sink: &mut StreamSink<'_>,
     ) -> Result<()> {
-        let Program { video, audio, .. } = self.recording.program;
-        let mut media = MediaStream::new(video, audio)?;
+        let Program {
+            video,
+            audio,
+            pmt_pid,
+            ..
+        } = self.recording.program;
+        let mut media = MediaStream::new(video, audio, Some(pmt_pid))?;
         let mut bytes = 0;
         let mut stopped = false;
         self.packets(is_growing, &mut |data| {

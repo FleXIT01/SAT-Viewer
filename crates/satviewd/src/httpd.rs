@@ -25,6 +25,8 @@ pub const INDEX_HTML: &str = include_str!("../webui/index.html");
 pub const APP_JS: &str = include_str!("../webui/app.js");
 pub const GUIDE_JS: &str = include_str!("../webui/guide.js");
 pub const CUT_JS: &str = include_str!("../webui/cut.js");
+pub const TEXT_JS: &str = include_str!("../webui/text.js");
+pub const TRACKS_JS: &str = include_str!("../webui/tracks.js");
 pub const PICTURE_JS: &str = include_str!("../webui/picture.js");
 pub const RECORDINGS_JS: &str = include_str!("../webui/recordings.js");
 pub const UPDATE_JS: &str = include_str!("../webui/update.js");
@@ -570,6 +572,18 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             200,
             "application/javascript; charset=utf-8",
             CUT_JS.as_bytes(),
+        ),
+        "/text.js" => send_bytes(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            TEXT_JS.as_bytes(),
+        ),
+        "/tracks.js" => send_bytes(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            TRACKS_JS.as_bytes(),
         ),
         "/recordings.js" => send_bytes(
             &mut stream,
@@ -1340,12 +1354,18 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 .filter(|start| start.is_finite())
                 .unwrap_or(0.0);
             // The player stops reading while it has enough, so writing may take long.
-            play_file(state, &mut stream, &name, StartAt::Second(start), true)
+            play_file(
+                state,
+                &mut stream,
+                &name,
+                StartAt::Second(start),
+                Some(audio_param(&request.query)),
+            )
         }
         other if other.starts_with("/mse/") => {
             let id = other.trim_start_matches("/mse/").parse::<u32>().ok();
             match id {
-                Some(id) => stream_mse(state, &mut stream, id),
+                Some(id) => stream_mse(state, &mut stream, id, audio_param(&request.query)),
                 None => send_text(&mut stream, 400, "Ungültige Sender-ID"),
             }
         }
@@ -1440,13 +1460,18 @@ fn recording_file_name(title: &str, service: &Service) -> String {
     format!("{}-{}.ts", backend::sanitize(&title), sat_core::scan::now())
 }
 
-/// Sends a recording for the browser (`media`) or as transport stream.
+fn audio_param(query: &str) -> Option<u16> {
+    query_param(query, "audio").and_then(|pid| pid.parse().ok())
+}
+
+/// Sends a recording as transport stream, or for the browser. Then `media`
+/// contains the PID of the wanted sound.
 fn play_file(
     state: &ServerState,
     stream: &mut TcpStream,
     name: &str,
     from: StartAt,
-    media: bool,
+    media: Option<Option<u16>>,
 ) -> Result<()> {
     let path = state.config().recordings_dir().join(name);
     let is_growing = || state.is_recording_to(name) && !state.shutting_down();
@@ -1456,7 +1481,7 @@ fn play_file(
     };
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nX-Start: {:.3}\r\nX-Duration: {:.3}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        if media { "video/mp4" } else { "video/mp2t" },
+        if media.is_some() { "video/mp4" } else { "video/mp2t" },
         playback.start,
         playback.duration,
     );
@@ -1468,7 +1493,8 @@ fn play_file(
         started = true;
         Ok(!state.shutting_down() && stream.write_all(chunk).is_ok())
     };
-    let result = if media {
+    let result = if let Some(audio) = media {
+        playback.select_audio(audio);
         playback.media(&is_growing, &mut sink)
     } else {
         playback.packets(&is_growing, &mut sink)
@@ -1490,7 +1516,7 @@ fn watch_recording(
     state: &ServerState,
     stream: &mut TcpStream,
     service: &Service,
-    media: bool,
+    media: Option<Option<u16>>,
 ) -> Result<bool> {
     let Some(recording) = state.running_recording() else {
         return Ok(false);
@@ -1519,7 +1545,7 @@ fn stream_ts(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resul
     let Some(service) = service else {
         return send_text(stream, 404, "Sender unbekannt");
     };
-    if watch_recording(state, stream, &service, false)? {
+    if watch_recording(state, stream, &service, None)? {
         return Ok(());
     }
     let Some(guard) = state.use_tuner(Some(&service)) else {
@@ -1564,7 +1590,12 @@ fn stream_ts(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resul
     }
 }
 
-fn stream_mse(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Result<()> {
+fn stream_mse(
+    state: &Arc<ServerState>,
+    stream: &mut TcpStream,
+    id: u32,
+    audio: Option<u16>,
+) -> Result<()> {
     let service = {
         let database = state.database.lock().unwrap();
         database.by_id(id).cloned()
@@ -1572,7 +1603,7 @@ fn stream_mse(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resu
     let Some(service) = service else {
         return send_text(stream, 404, "Sender unbekannt");
     };
-    if watch_recording(state, stream, &service, true)? {
+    if watch_recording(state, stream, &service, Some(audio))? {
         return Ok(());
     }
     let Some(guard) = state.use_tuner(Some(&service)) else {
@@ -1586,7 +1617,7 @@ fn stream_mse(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resu
     let mut started = false;
     let mut failure = None;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let result = backend::stream_mse(&config, &service, &mut |chunk| {
+    let result = backend::stream_mse(&config, &service, audio, &mut |chunk| {
         if state.timer_waiting() || state.shutting_down() {
             return Ok(false);
         }
@@ -2526,7 +2557,7 @@ mod tests {
             let (mut server, _) = listener.accept().unwrap();
             let mut service = service.clone();
             service.id = id;
-            let watched = watch_recording(&state, &mut server, &service, false).unwrap();
+            let watched = watch_recording(&state, &mut server, &service, None).unwrap();
             drop(server);
             let mut answer = Vec::new();
             client.read_to_end(&mut answer).unwrap();

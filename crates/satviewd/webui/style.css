@@ -844,7 +844,7 @@ dialog .check input {
   text-decoration: none;
 }
 
-#record-length,
+.player-controls select,
 .recording-format select {
   padding: 5px 8px;
   background: var(--bg);
@@ -882,3 +882,41 @@ dialog .check input {
   color: var(--warn);
 }
 .cutter[hidden] { display: none; }
+
+#subtitles {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  padding-bottom: 7%;
+  pointer-events: none;
+  container-type: size;
+}
+
+#subtitles p {
+  margin: 0;
+  max-width: 90%;
+  text-align: center;
+  font-size: clamp(14px, 5.5cqh, 64px);
+  line-height: 1.35;
+}
+
+#subtitles p > span {
+  padding: 0 0.35em;
+  background: rgba(0, 0, 0, 0.75);
+  white-space: pre-wrap;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.player-frame #teletext {
+  height: auto;
+  bottom: 72px;
+  height: calc(100% - 72px);
+  background: #000;
+  pointer-events: auto;
+  cursor: pointer;
+  clip-path: none;
+}
