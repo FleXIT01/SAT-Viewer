@@ -42,7 +42,7 @@ jobs:
         run: rm -rf ~/.cargo ~/.rustup
       - name: Installieren
         run: |
-          git branch -f main HEAD
+          git switch -C main
           SATVIEWER_SOURCE="$PWD" sh install.sh
       - name: Ohne Tuner starten und beenden
         timeout-minutes: 30

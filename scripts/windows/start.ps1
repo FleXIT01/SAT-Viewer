@@ -8,10 +8,9 @@ $Host.UI.RawUI.WindowTitle = 'SAT-Viewer'
 
 # The attach option of usbipd that repeats by itself follows a port. This loop
 # looks for the box, so it may move to another port at any time.
-$attach = Start-Job -ArgumentList $usbipd, $distribution {
-    param($usbipd, $distribution)
+$attach = Start-Job {
     while ($true) {
-        & $usbipd attach --wsl $distribution --hardware-id 734c:5580 *> $null
+        & $using:usbipd attach --wsl $using:distribution --hardware-id 734c:5580 *> $null
         Start-Sleep -Seconds 3
     }
 }
