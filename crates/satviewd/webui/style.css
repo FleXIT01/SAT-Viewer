@@ -343,8 +343,8 @@ main {
 
 .row {
   display: grid;
-  grid-template-columns: 22px 34px minmax(90px, 1fr) auto auto;
-  gap: 8px;
+  grid-template-columns: 22px 28px minmax(0, 1fr) auto auto;
+  gap: 6px;
   align-items: center;
   padding: 7px 8px;
   border-radius: 6px;
@@ -919,4 +919,143 @@ dialog .check input {
   pointer-events: auto;
   cursor: pointer;
   clip-path: none;
+}
+
+.pictures {
+  display: grid;
+  gap: 6px;
+  position: relative;
+}
+
+.pictures[data-layout="even"]:not([data-count="1"]) {
+  grid-template-columns: 1fr 1fr;
+}
+
+.pictures[data-layout="focus"]:not([data-count="1"]) {
+  grid-template-columns: 3fr 1fr;
+  align-items: start;
+}
+
+.pictures[data-layout="focus"] > .big {
+  grid-column: 1;
+  grid-row: 1 / span 3;
+}
+
+.pictures[data-layout="focus"]:not([data-count="1"]) > :not(.big) {
+  grid-column: 2;
+}
+
+.pictures[data-layout="inset"] > :not(.big) {
+  position: absolute;
+  z-index: 2;
+  width: 24%;
+  right: calc(2% + var(--place, 0) * 25.5%);
+  top: 2%;
+}
+
+.pictures:fullscreen {
+  background: #000;
+  align-content: center;
+  overflow: hidden;
+}
+
+.pictures:fullscreen[data-layout="single"],
+.pictures:fullscreen[data-layout="inset"],
+.pictures:fullscreen[data-count="1"] {
+  height: 100%;
+  align-content: stretch;
+}
+
+.pictures:fullscreen[data-layout="single"] > .player-frame,
+.pictures:fullscreen[data-layout="inset"] > .big,
+.pictures:fullscreen[data-count="1"] > * {
+  aspect-ratio: auto;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+}
+
+.picture-cell {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  background: #000;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.picture-cell video {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.player-frame.idle {
+  display: none;
+}
+
+.pictures:not([data-layout="single"]) > .loud {
+  border-color: var(--accent);
+}
+
+.picture-bar {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 3;
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  padding: 4px 6px;
+  background: rgba(0, 0, 0, 0.65);
+  cursor: grab;
+  opacity: 0;
+}
+
+.pictures[data-layout="single"] .picture-bar {
+  display: none;
+}
+
+.pictures > :hover .picture-bar,
+.picture-bar:focus-within {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .picture-bar {
+    opacity: 1;
+  }
+}
+
+.picture-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.running-recording {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--error);
+  font-size: 13px;
+}
+
+.row .play {
+  padding-inline: 10px;
+}
+
+.row-action {
+  padding: 2px 6px;
+}
+
+.row-action.recording {
+  color: var(--error);
+  border-color: var(--error);
+}
+
+.row.unreachable {
+  opacity: 0.45;
 }

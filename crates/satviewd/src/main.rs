@@ -8,6 +8,7 @@ mod library;
 mod playback;
 mod player;
 mod timers;
+mod timeshift;
 
 use config::Config;
 use sat_core::channels::ChannelDatabase;

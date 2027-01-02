@@ -58,6 +58,9 @@ pub struct RecordingConfig {
     /// Wake a sleeping PC for planned recordings.
     #[serde(default)]
     pub wake: bool,
+    /// Hours of the running channel that stay on disk, 0 for none.
+    #[serde(default)]
+    pub timeshift_hours: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +185,10 @@ impl Config {
 
     pub fn recordings_dir(&self) -> PathBuf {
         self.data_dir.join("recordings")
+    }
+
+    pub fn timeshift_dir(&self) -> PathBuf {
+        self.recordings_dir().join(".timeshift")
     }
 
     pub fn satellite_for(&self, orbital_position_tenths: u16) -> Option<&Satellite> {

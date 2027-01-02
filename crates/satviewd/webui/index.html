@@ -76,6 +76,7 @@
 
     <main id="view-live">
       <section class="player-column">
+        <div class="pictures" id="pictures" data-layout="single">
         <div class="player-frame">
           <div class="number-entry" id="number-entry" role="status" hidden></div>
           <video id="video" playsinline controls controlslist="nofullscreen"></video>
@@ -88,6 +89,8 @@
             </div>
           </div>
         </div>
+        </div>
+        <div class="player-controls" id="running-recordings" hidden></div>
         <div class="player-controls">
           <button id="previous" class="button ghost" title="Voriger Sender (Bild auf)">◀</button>
           <button id="next" class="button ghost" title="Nächster Sender (Bild ab)">▶</button>
@@ -104,6 +107,14 @@
             <option value="10800">3 Stunden</option>
           </select>
           <button id="external" class="button ghost" disabled>Im externen Player</button>
+          <button id="float" class="button ghost" title="Bild in einem kleinen Fenster über allen Programmen" hidden>Schwebendes Bild</button>
+          <label id="layout-choice" hidden>Anordnung
+            <select id="layout">
+              <option value="even">gleich groß</option>
+              <option value="focus">eins groß, andere daneben</option>
+              <option value="inset">Bild im Bild</option>
+            </select>
+          </label>
           <label><input type="checkbox" id="sharpen" /> Bild schärfen</label>
           <span class="now-playing" id="now-playing">–</span>
         </div>
@@ -151,7 +162,7 @@
               <div class="panel-title">Serien</div>
               <div class="list compact" id="series-list"></div>
             </div>
-            <div class="hint" id="timer-hint">SAT-Viewer muss zur Aufnahmezeit laufen. Die Box empfängt nur einen Sender: Eine geplante Aufnahme beendet das Bild anderer Sender.</div>
+            <div class="hint" id="timer-hint">SAT-Viewer muss zur Aufnahmezeit laufen. Mehrere Aufnahmen gleichzeitig gehen, wenn die Sender auf derselben Frequenz liegen. Sonst beendet eine geplante Aufnahme das laufende Bild.</div>
             <button class="button small new-timer">Aufnahme programmieren</button>
           </div>
 
@@ -164,6 +175,14 @@
               </select>
             </label>
             <label class="recording-format"><input type="checkbox" id="recording-wake" /> Schlafenden PC für geplante Aufnahmen aufwecken</label>
+            <label class="recording-format">Beim Fernsehen zurückspulen
+              <select id="timeshift-hours">
+                <option value="0">nur eine Minute</option>
+                <option value="1">bis zu 1 Stunde (etwa 4 GB)</option>
+                <option value="2">bis zu 2 Stunden (etwa 8 GB)</option>
+                <option value="4">bis zu 4 Stunden (etwa 16 GB)</option>
+              </select>
+            </label>
             <div class="hint" id="recording-space"></div>
             <div class="list compact" id="recording-list"></div>
             <div class="hint" id="recording-hint">Beim Ansehen kannst du mit der Leiste im Bild spulen. MP4 entsteht nach dem Ende der Aufnahme, mit gleichem Bild und der ersten Tonspur. Das geht mit HD-Sendern, alte SD-Sender bleiben TS.</div>
@@ -278,5 +297,6 @@
     <script src="/update.js"></script>
     <script src="/app.js"></script>
     <script src="/recordings.js"></script>
+    <script src="/pictures.js"></script>
   </body>
 </html>

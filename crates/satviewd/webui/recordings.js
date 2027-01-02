@@ -8,46 +8,79 @@ const recordButton = el("record");
 const recordLength = el("record-length");
 const recordingFormat = el("recording-format");
 const recordingWake = el("recording-wake");
+const timeshiftHours = el("timeshift-hours");
 // Recording goes on a little, because programmes often end late.
 const AFTER_EVENT_SECONDS = 300;
 
-function showRecording(active, recording, problem) {
-  if (active && recording) {
-    const minutes = Math.floor((Date.now() / 1000 - recording.since_unix) / 60);
-    recordButton.textContent = `● Aufnahme stoppen (${Math.max(0, minutes)} min)`;
-    recordButton.title = `Aufgenommen wird: ${recording.channel}, bis ${formatTime(recording.until_unix)}`;
-  } else {
-    recordButton.textContent = active ? "● Aufnahme stoppen" : "Aufnehmen";
-    recordButton.title = "";
-  }
-  recordButton.classList.toggle("recording", active);
-  if (active && !state.recording) message(`Aufnahme läuft: ${recording?.channel || ""}`, "warn");
-  if (!active && state.recording) {
-    if (problem) message(`Aufnahme abgebrochen: ${problem}`, "error");
-    else message("Aufnahme gespeichert. Du findest sie unter „Aufnahmen“.", "ok");
-  }
-  recordLength.disabled = active;
-  const changed = active !== state.recording;
-  state.recording = active;
-  if (changed && state.panel === "recordings") void loadRecordings();
+function recordingOf(service) {
+  return service && state.recordings.find((recording) => recording.service_id === service.id);
 }
 
-// Another channel than the one being recorded cannot be received.
+function showRecordings(recordings, problem) {
+  const files = (list) => list.map((recording) => recording.file).join();
+  const changed = files(recordings) !== files(state.recordings);
+  const started = recordings.filter(
+    ({ file }) => !state.recordings.some((known) => known.file === file),
+  );
+  const ended = state.recordings.filter(({ file }) => !recordings.some((known) => known.file === file));
+  state.recordings = recordings;
+  if (ended.length) {
+    if (problem) message(`Aufnahme abgebrochen: ${problem}`, "error");
+    else message("Aufnahme gespeichert. Du findest sie unter „Aufnahmen“.", "ok");
+  } else if (started.length) {
+    message(`Aufnahme läuft: ${started.map((recording) => recording.channel).join(", ")}`, "warn");
+  }
+  showRecordButton();
+  const list = el("running-recordings");
+  list.hidden = !recordings.length;
+  list.replaceChildren(
+    ...recordings.map((recording) => {
+      const entry = document.createElement("span");
+      entry.className = "running-recording";
+      const minutes = Math.max(0, Math.floor((unixNow() - recording.since_unix) / 60));
+      entry.textContent = `● ${recording.channel} · ${minutes} min`;
+      entry.title = `bis ${formatTime(recording.until_unix)}`;
+      const stop = document.createElement("button");
+      stop.className = "button ghost small";
+      stop.textContent = "Stopp";
+      stop.setAttribute("aria-label", `Aufnahme von ${recording.channel} stoppen`);
+      stop.addEventListener("click", () => toggleRecording(recording));
+      entry.append(stop);
+      return entry;
+    }),
+  );
+  if (!changed) return;
+  renderServices();
+  if (state.panel === "recordings") void loadRecordings();
+}
+
+// The button belongs to the channel on screen.
+function showRecordButton() {
+  const running = recordingOf(state.current);
+  recordButton.textContent = running ? "● Aufnahme stoppen" : "Aufnehmen";
+  recordButton.classList.toggle("recording", Boolean(running));
+  recordLength.disabled = Boolean(running);
+}
+
+// While something is recorded, only channels of that frequency can be received.
 function blockedByRecording(service) {
-  const running = state.recording && state.status?.recording_now;
-  if (!running || running.service_id === service.id) return false;
+  const other = state.recordings
+    .map((recording) => state.services.find((known) => known.id === recording.service_id))
+    .find((recorded) => recorded && !sameFrequency(recorded, service));
+  if (!other) return false;
   message(
-    `Es läuft eine Aufnahme von ${running.channel}. So lange kannst du nur diesen Sender oder fertige Aufnahmen ansehen.`,
+    `Es läuft eine Aufnahme von ${other.name}. So lange gehen nur Sender derselben Frequenz (in der Liste hell) und fertige Aufnahmen.`,
     "warn",
   );
   return true;
 }
 
-async function toggleRecording() {
+/** Starts or ends recording a channel, or ends the given recording. */
+async function toggleRecording(recording, service = state.current) {
   recordButton.disabled = true;
   try {
-    if (state.recording) await stopRecording();
-    else await recordCurrent();
+    if (recording) await stopRecording(recording);
+    else await recordService(service);
   } catch (error) {
     message(`Aufnahme: ${error.message || error}`, "error");
   } finally {
@@ -56,15 +89,9 @@ async function toggleRecording() {
   }
 }
 
-async function stopRecording() {
-  const recorded = state.status?.recording_now?.service_id;
+async function stopRecording(recording) {
   message("Aufnahme wird beendet …");
-  await getJson("/api/record/stop", { method: "POST" });
-  showRecording(false);
-  // The picture came from the recording and now comes from the tuner again.
-  if (state.player && !state.player.recording && state.current?.id === recorded) {
-    void startPlayback(state.current);
-  }
+  await getJson(`/api/record/stop?file=${encodeURIComponent(recording.file)}`, { method: "POST" });
 }
 
 // Seconds to record, or null if the end of the programme is not known.
@@ -76,21 +103,25 @@ function wantedLength(service) {
   return event.start_unix + event.duration_seconds + AFTER_EVENT_SECONDS - unixNow();
 }
 
-async function recordCurrent() {
-  const service = state.current;
+async function recordService(service) {
   if (!service) {
     message("Wähle zuerst einen Sender.", "warn");
     return;
   }
+  if (blockedByRecording(service)) return;
   const seconds = wantedLength(service);
   if (seconds === null) {
     message("Das Ende der Sendung ist nicht bekannt. Wähle neben „Aufnehmen“ eine andere Dauer.", "warn");
     return;
   }
-  const watching = state.player && !state.player.recording;
-  // The recording takes over the tuner and then also provides the picture.
-  stopPlayback();
-  message("Aufnahme startet …");
+  const watched = channelsInUse().find((used) => !sameFrequency(used, service));
+  if (watched) {
+    const question = `${service.name} liegt auf einer anderen Frequenz als ${watched.name}. Für die Aufnahme wird umgeschaltet. Aufnehmen?`;
+    if (!window.confirm(question)) return;
+    closeTiles();
+    stopPlayback();
+  }
+  message(`Aufnahme von ${service.name} startet …`);
   const response = await fetchWhenTunerIsFree(
     `/api/record?id=${service.id}&seconds=${Math.round(seconds)}`,
     { method: "POST" },
@@ -98,7 +129,7 @@ async function recordCurrent() {
   const payload = await response.json();
   if (!payload.ok) throw new Error(payload.error || "nicht gestartet");
   await loadStatus();
-  if (watching && state.current === service && !state.player) void startPlayback(service);
+  if (watched) void startPlayback(service);
 }
 
 function recordingTitle(name) {
@@ -249,7 +280,12 @@ function recordingRow(file, names) {
   download.textContent = "Herunterladen";
   const actions = document.createElement("span");
   actions.className = "badges";
-  actions.append(play, download);
+  const beside = document.createElement("button");
+  beside.className = "button ghost small";
+  beside.textContent = "▦ Dazu";
+  beside.title = "Neben dem laufenden Bild zeigen";
+  beside.addEventListener("click", () => addPicture(file));
+  actions.append(play, beside, download);
   const addAction = (text, action) => {
     const button = document.createElement("button");
     button.className = "button ghost small";
@@ -298,6 +334,7 @@ async function loadRecordingSettings() {
   const { config } = await getJson("/api/config");
   recordingFormat.value = config.recording.format;
   recordingWake.checked = config.recording.wake;
+  timeshiftHours.value = config.recording.timeshift_hours;
 }
 
 async function saveRecordingSettings() {
@@ -305,7 +342,9 @@ async function saveRecordingSettings() {
     const { config } = await getJson("/api/config");
     const formatChanged = config.recording.format !== recordingFormat.value;
     config.recording.format = recordingFormat.value;
+    const wakeChanged = config.recording.wake !== recordingWake.checked;
     config.recording.wake = recordingWake.checked;
+    config.recording.timeshift_hours = Number(timeshiftHours.value);
     await getJson("/api/config", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -314,6 +353,9 @@ async function saveRecordingSettings() {
     if (state.configPayload) state.configPayload.config.recording = config.recording;
     if (formatChanged) {
       message(`Neue Aufnahmen werden als ${recordingFormat.value.toUpperCase()} gespeichert.`, "ok");
+    } else if (!wakeChanged) {
+      message("Gespeichert. Das Zurückspulen gilt ab dem nächsten Umschalten.", "ok");
+      void loadStatus();
     } else if (recordingWake.checked) {
       message("Der PC wacht für geplante Aufnahmen auf, wenn er im Standby ist. Ganz ausgeschaltet geht das nicht.", "ok");
     } else {
@@ -421,6 +463,7 @@ function showPlaying(player) {
   ui.fullscreen.disabled = false;
   ui.nowPlaying.textContent = `Aufnahme: ${recordingTitle(player.recording)}`;
   message("Aufnahme wird abgespielt. Mit der Leiste im Bild kannst du spulen.", "ok");
+  arrangePictures();
   rememberPosition(player);
   void ui.video.play().catch(() => {});
 }
@@ -434,6 +477,8 @@ async function playRecording(file) {
   const from = file.info?.position || 0;
   const player = { controller: new AbortController(), url: null, recording: name, tracks: {}, from };
   state.player = player;
+  showRecordButton();
+  arrangePictures();
   rememberChannel(file.info?.channel || "");
   ui.stop.disabled = false;
   message(`Lade ${title} …`);
@@ -443,6 +488,38 @@ async function playRecording(file) {
     return;
   }
 
+  player.address = (time) => `/mse/recording?file=${encodeURIComponent(name)}&start=${time.toFixed(2)}`;
+  try {
+    await playFromDisk(player, from);
+  } catch (error) {
+    if (state.player !== player) return;
+    stopPlayback();
+    message(player.failure || `Aufnahme nicht abspielbar: ${error.message || error}`, "error");
+  }
+}
+
+/** Shows a running channel that the server keeps on disk. Ends with the stream. */
+async function playTimeshift(service, player) {
+  player.address = (time) =>
+    `/mse/timeshift?id=${service.id}${time === null ? "" : `&start=${time.toFixed(2)}`}`;
+  player.onPlaying = (header) => {
+    ui.overlay.classList.add("hidden");
+    ui.fullscreen.disabled = false;
+    ui.live.disabled = false;
+    ui.nowPlaying.textContent = header.video
+      ? `${service.name} · ${header.video.width}×${header.video.height}`
+      : `${service.name} · Radio`;
+    message(`Wiedergabe läuft: ${service.name}. Mit der Leiste im Bild kannst du zurückspulen.`, "ok");
+    arrangePictures();
+    player.loadEpg();
+    void ui.video.play().catch(() => {});
+  };
+  await playFromDisk(player, null);
+}
+
+// Loads the media from any place. Resolves at the end, which for recordings
+// does not stop the picture.
+async function playFromDisk(player, from) {
   const mediaSource = new MediaSource();
   player.url = URL.createObjectURL(mediaSource);
   ui.video.src = player.url;
@@ -450,45 +527,52 @@ async function playRecording(file) {
     mediaSource.addEventListener("sourceopen", resolve, { once: true });
     player.controller.signal.addEventListener("abort", resolve, { once: true });
   });
+  if (player.controller.signal.aborted) return;
 
-  let loading = null;
-  let finished = Promise.resolve();
-  const load = (time) => {
-    loading?.abort();
-    loading = new AbortController();
-    const { signal } = loading;
-    const previous = finished;
-    finished = (async () => {
-      await previous;
-      try {
-        if (!signal.aborted) await loadRecordingFrom(time, player, mediaSource, signal);
-      } catch (error) {
-        if (signal.aborted || state.player !== player) return;
-        stopPlayback();
-        message(player.failure || `Aufnahme nicht abspielbar: ${error.message || error}`, "error");
-      }
-    })();
-  };
+  await new Promise((resolve, reject) => {
+    let loading = null;
+    let finished = Promise.resolve();
+    const load = (time) => {
+      loading?.abort();
+      loading = new AbortController();
+      const { signal } = loading;
+      const previous = finished;
+      finished = (async () => {
+        await previous;
+        try {
+          if (signal.aborted) return;
+          await loadRecordingFrom(time, player, mediaSource, signal);
+          if (player.onPlaying) resolve();
+        } catch (error) {
+          if (!signal.aborted) reject(error);
+        }
+      })();
+    };
 
-  let seekTimer = 0;
-  const seek = () => {
-    clearTimeout(seekTimer);
-    if (isBuffered(ui.video.currentTime)) return;
-    // Dragging the position sends many of these events.
-    seekTimer = setTimeout(() => load(ui.video.currentTime), 200);
-  };
-  player.reload = () => load(ui.video.currentTime);
-  ui.video.addEventListener("seeking", seek, { signal: player.controller.signal });
-  player.controller.signal.addEventListener("abort", () => {
-    clearTimeout(seekTimer);
-    loading?.abort();
+    let seekTimer = 0;
+    const seek = () => {
+      clearTimeout(seekTimer);
+      if (isBuffered(ui.video.currentTime)) return;
+      // Dragging the position sends many of these events.
+      seekTimer = setTimeout(() => load(ui.video.currentTime), 200);
+    };
+    player.reload = () => load(ui.video.currentTime);
+    player.goLive = () => {
+      player.jump = true;
+      load(null);
+    };
+    ui.video.addEventListener("seeking", seek, { signal: player.controller.signal });
+    player.controller.signal.addEventListener("abort", () => {
+      clearTimeout(seekTimer);
+      loading?.abort();
+      resolve();
+    });
+    load(from);
   });
-  if (!player.controller.signal.aborted) load(player.from);
 }
 
 async function loadRecordingFrom(time, player, mediaSource, signal) {
-  const query = `file=${encodeURIComponent(player.recording)}&start=${time.toFixed(2)}${audioQuery("&")}`;
-  const response = await fetch(`/mse/recording?${query}`, { signal });
+  const response = await fetchWhenTunerIsFree(`${player.address(time)}${audioQuery("&")}`, { signal });
   if (!response.ok) throw new Error(await response.text());
   const start = Number(response.headers.get("X-Start"));
   const duration = Number(response.headers.get("X-Duration"));
@@ -518,7 +602,9 @@ async function loadRecordingFrom(time, player, mediaSource, signal) {
     player.startedAt = Date.now();
     player.interlaced = Boolean(header.video?.interlaced);
     if (header.video) startPicture(ui.video, el("picture"), player.interlaced);
-    showPlaying(player);
+    (player.onPlaying || (() => showPlaying(player)))(header);
+  } else if (duration > mediaSource.duration) {
+    mediaSource.duration = duration;
   }
 
   for await (const { tag, payload } of parts) {
@@ -530,7 +616,10 @@ async function loadRecordingFrom(time, player, mediaSource, signal) {
     const { buffered } = ui.video;
     if (!buffered.length) continue;
     // The first picture can begin a moment after the requested time.
-    if (ui.video.currentTime < buffered.start(0)) ui.video.currentTime = buffered.start(0) + 0.01;
+    if (ui.video.currentTime < buffered.start(0) || player.jump) {
+      player.jump = false;
+      ui.video.currentTime = buffered.start(0) + 0.01;
+    }
     while (buffered.length && bufferedRange().end - ui.video.currentTime > AHEAD_SECONDS) {
       await pause(250);
       signal.throwIfAborted();
@@ -543,9 +632,10 @@ async function loadRecordingFrom(time, player, mediaSource, signal) {
   if (mediaSource.readyState === "open") mediaSource.endOfStream();
 }
 
-recordButton.addEventListener("click", toggleRecording);
+recordButton.addEventListener("click", () => toggleRecording(recordingOf(state.current)));
 recordLength.value = localStorage.getItem("record-length") || "open";
 recordLength.addEventListener("change", () => localStorage.setItem("record-length", recordLength.value));
 recordingFormat.addEventListener("change", saveRecordingSettings);
 recordingWake.addEventListener("change", saveRecordingSettings);
+timeshiftHours.addEventListener("change", saveRecordingSettings);
 void loadRecordingSettings().catch(() => {});

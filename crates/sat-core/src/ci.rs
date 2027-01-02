@@ -43,6 +43,10 @@ const CA_PMT: u32 = 0x9F_8032;
 const DATE_TIME_ENQUIRY: u32 = 0x9F_8440;
 const DATE_TIME_REPLY: u32 = 0x9F_8441;
 
+// Place of a programme in the list that the module descrambles at the same time.
+const LIST_MORE: u8 = 0x00;
+const LIST_FIRST: u8 = 0x01;
+const LIST_LAST: u8 = 0x02;
 const LIST_ONLY: u8 = 0x03;
 const OK_DESCRAMBLING: u8 = 0x01;
 const MAX_MESSAGE: usize = 64 * 1024;
@@ -159,7 +163,7 @@ impl CaPmt {
             out.extend_from_slice(&(info.len() as u16 & 0x0FFF).to_be_bytes());
             out.extend_from_slice(&info);
         };
-        let mut out = vec![LIST_ONLY];
+        let mut out = Vec::new();
         out.extend_from_slice(&self.program_number.to_be_bytes());
         out.push(((self.version & 0x1F) << 1) | 1);
         push_info(&mut out, &self.ca_descriptors);
@@ -193,7 +197,7 @@ pub struct CamSession {
     sessions: BTreeMap<u16, u32>,
     last_session: u16,
     ca_system_ids: Vec<u16>,
-    program: Option<CaPmt>,
+    programs: Vec<CaPmt>,
     program_state: ProgramState,
 }
 
@@ -217,9 +221,10 @@ impl CamSession {
         self.awaiting_reply
     }
 
-    pub fn set_program(&mut self, program: CaPmt) {
-        self.program = Some(program);
-        self.queue_program();
+    /// Selects all programmes to descramble. The state then describes the last one.
+    pub fn set_programs(&mut self, programs: Vec<CaPmt>) {
+        self.programs = programs;
+        self.queue_programs();
     }
 
     /// Returns the next message that must be sent now. The module may only be
@@ -358,7 +363,7 @@ impl CamSession {
                     .chunks_exact(2)
                     .map(|id| u16::from_be_bytes([id[0], id[1]]))
                     .collect();
-                self.queue_program();
+                self.queue_programs();
             }
             (Some(&DATE_TIME), DATE_TIME_ENQUIRY) => {
                 self.outgoing
@@ -368,26 +373,38 @@ impl CamSession {
         }
     }
 
-    fn queue_program(&mut self) {
+    fn queue_programs(&mut self) {
         self.program_state = ProgramState::Waiting;
         let session = self
             .sessions
             .iter()
             .find(|(_, resource)| **resource == CONDITIONAL_ACCESS)
             .map(|(session, _)| *session);
-        let (Some(program), Some(session)) = (&self.program, session) else {
+        let (Some(newest), Some(session)) = (self.programs.last(), session) else {
             return;
         };
         if self.ca_system_ids.is_empty() {
             return;
         }
-        self.program_state = match program.encode(&self.ca_system_ids) {
-            Some(body) => {
-                self.outgoing.push_back(apdu(session, CA_PMT, &body));
-                ProgramState::Sent
-            }
+        self.program_state = match newest.encode(&self.ca_system_ids) {
+            Some(_) => ProgramState::Sent,
             None => ProgramState::Unsupported,
         };
+        let bodies: Vec<Vec<u8>> = self
+            .programs
+            .iter()
+            .filter_map(|program| program.encode(&self.ca_system_ids))
+            .collect();
+        for (index, body) in bodies.iter().enumerate() {
+            let place = match (index, index + 1 == bodies.len()) {
+                (0, true) => LIST_ONLY,
+                (0, false) => LIST_FIRST,
+                (_, true) => LIST_LAST,
+                _ => LIST_MORE,
+            };
+            let message = [&[place], body.as_slice()].concat();
+            self.outgoing.push_back(apdu(session, CA_PMT, &message));
+        }
     }
 }
 
@@ -452,7 +469,7 @@ mod tests {
     #[test]
     fn program_is_sent_once_the_module_reports_its_ca_systems() {
         let mut cam = connected();
-        cam.set_program(program());
+        cam.set_programs(vec![program()]);
         assert_eq!(cam.program_state(), ProgramState::Waiting);
         receive(&mut cam, &[0x91, 4, 0, 3, 0, 0x41]);
         assert_eq!(
@@ -477,9 +494,25 @@ mod tests {
     }
 
     #[test]
+    fn several_programs_are_sent_as_one_list() {
+        let mut cam = connected();
+        let numbered = |program_number| CaPmt {
+            program_number,
+            ..program()
+        };
+        cam.set_programs(vec![numbered(1), numbered(2), numbered(3)]);
+        receive(&mut cam, &[0x91, 4, 0, 3, 0, 0x41]);
+        receive(&mut cam, &[0x90, 2, 0, 1, 0x9F, 0x80, 0x31, 2, 0x0D, 0x95]);
+        sent(&mut cam);
+        sent(&mut cam);
+        let places: Vec<Vec<u8>> = (0..3).map(|_| sent(&mut cam)[11..14].to_vec()).collect();
+        assert_eq!(places, [[1, 0, 1], [0, 0, 2], [2, 0, 3]]);
+    }
+
+    #[test]
     fn unsupported_ca_system_is_reported() {
         let mut cam = connected();
-        cam.set_program(program());
+        cam.set_programs(vec![program()]);
         receive(&mut cam, &[0x91, 4, 0, 3, 0, 0x41]);
         receive(&mut cam, &[0x90, 2, 0, 1, 0x9F, 0x80, 0x31, 2, 0x17, 0x02]);
         assert_eq!(cam.program_state(), ProgramState::Unsupported);

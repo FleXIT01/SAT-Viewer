@@ -31,6 +31,6 @@ pub use adapter::{
 };
 pub use ca::CaDevice;
 pub use cam::CamController;
-pub use demux::Demux;
+pub use demux::{Demux, PidStream};
 pub use dvr::DvrStream;
 pub use frontend::{build_tune_properties, Frontend, FrontendInfo, Lnb};

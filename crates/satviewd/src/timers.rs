@@ -330,8 +330,9 @@ impl TimerStore {
         changed
     }
 
-    /// Names of the unfinished timers that overlap the given one. There is one tuner.
-    pub fn conflicts(&self, id: u32) -> Vec<String> {
+    /// Names of the unfinished timers that overlap the given one and need another
+    /// frequency. There is one tuner.
+    pub fn conflicts(&self, id: u32, fit: &dyn Fn(u32, u32) -> bool) -> Vec<String> {
         let end = |timer: &Timer| match timer.duration_seconds {
             0 => u64::MAX,
             seconds => timer.start_unix.saturating_add(seconds),
@@ -343,6 +344,7 @@ impl TimerStore {
             .iter()
             .filter(|timer| {
                 timer.id != id
+                    && !fit(timer.service_id, new.service_id)
                     && matches!(timer.status, TimerStatus::Planned | TimerStatus::Running)
                     && timer.start_unix < end(new)
                     && new.start_unix < end(timer)
@@ -369,9 +371,9 @@ impl TimerStore {
         self.timers.iter_mut().find(|timer| timer.id == id)
     }
 
-    /// Returns the earliest timer to record now.
-    pub fn due(&self, now_unix: u64) -> Option<&Timer> {
-        self.sorted().into_iter().find(|timer| {
+    /// The timers to record now.
+    pub fn due(&self, now_unix: u64) -> impl Iterator<Item = &Timer> {
+        self.sorted().into_iter().filter(move |timer| {
             timer.status == TimerStatus::Planned
                 && timer.start_unix <= now_unix
                 && timer.remaining(now_unix).is_some()
@@ -431,9 +433,9 @@ mod tests {
         store.add(1, "B", 5_000, 60);
         let running = store.add(1, "C", 50, 60).id;
         store.get_mut(running).unwrap().status = TimerStatus::Running;
-        assert!(store.due(99).is_none());
-        assert_eq!(store.due(159).unwrap().name, "A");
-        assert!(store.due(160).is_none());
+        assert!(store.due(99).next().is_none());
+        assert_eq!(store.due(159).next().unwrap().name, "A");
+        assert!(store.due(160).next().is_none());
     }
 
     #[test]
@@ -455,9 +457,10 @@ mod tests {
         store.add(1, "A", 100, 60);
         store.add(1, "B", 160, 60);
         let id = store.add(1, "C", 150, 10).id;
-        assert_eq!(store.conflicts(id), ["A"]);
+        assert_eq!(store.conflicts(id, &|_, _| false), ["A"]);
+        assert!(store.conflicts(id, &|_, _| true).is_empty());
         store.timers[0].status = TimerStatus::Done;
-        assert!(store.conflicts(id).is_empty());
+        assert!(store.conflicts(id, &|_, _| false).is_empty());
     }
 
     #[test]
@@ -466,7 +469,7 @@ mod tests {
         let id = store.add(1, "A", 100, 60).id;
         store.get_mut(id).unwrap().status = TimerStatus::Running;
         store.resume_interrupted();
-        assert_eq!(store.due(120).unwrap().id, id);
+        assert_eq!(store.due(120).next().unwrap().id, id);
     }
 
     #[test]
@@ -604,7 +607,7 @@ mod tests {
         let first = store.timers[0].id;
         assert!(store.remove(first));
         assert!(!store.plan_series(id, &events[..1], 9_000));
-        assert!(store.due(10_000).is_none());
+        assert!(store.due(10_000).next().is_none());
         assert!(store.remove_series(id));
         assert!(store.timers.is_empty());
     }

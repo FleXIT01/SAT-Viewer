@@ -7,6 +7,7 @@ use crate::library::{Info, Library};
 use crate::playback::{self, Playback, StartAt};
 use crate::player;
 use crate::timers::{Broadcast, Repeat, Series, Timer, TimerStatus, TimerStore};
+use crate::timeshift::{self, Timeshift};
 use sat_core::channels::ChannelDatabase;
 use sat_core::error::{Error, Result};
 use sat_core::model::{Service, Transponder};
@@ -14,11 +15,13 @@ use sat_core::scan::{EpgEntry, ScanOptions};
 use sat_core::ts::StreamCheck;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const INDEX_HTML: &str = include_str!("../webui/index.html");
@@ -28,6 +31,7 @@ pub const CUT_JS: &str = include_str!("../webui/cut.js");
 pub const TEXT_JS: &str = include_str!("../webui/text.js");
 pub const TRACKS_JS: &str = include_str!("../webui/tracks.js");
 pub const PICTURE_JS: &str = include_str!("../webui/picture.js");
+pub const PICTURES_JS: &str = include_str!("../webui/pictures.js");
 pub const RECORDINGS_JS: &str = include_str!("../webui/recordings.js");
 pub const UPDATE_JS: &str = include_str!("../webui/update.js");
 pub const CHANNELS_JS: &str = include_str!("../webui/channels.js");
@@ -38,10 +42,7 @@ pub struct ServerState {
     pub config: Mutex<Config>,
     pub config_path: PathBuf,
     pub database: Mutex<ChannelDatabase>,
-    streaming: Mutex<()>,
-    busy: AtomicBool,
-    /// Key of the transponder in use, so that its EPG can be read meanwhile.
-    tuned: Mutex<Option<Tuned>>,
+    tuner: Mutex<TunerUse>,
     last_use: Mutex<Instant>,
     /// Number of background tasks that try to hold or hold the tuner.
     background: AtomicUsize,
@@ -59,14 +60,18 @@ pub struct ServerState {
     scan: Mutex<Option<Value>>,
     stop_scan: AtomicBool,
     shutting_down: AtomicBool,
-    recording: Mutex<Option<Recording>>,
-    stop_recording: AtomicBool,
+    recordings: Mutex<Vec<Recording>>,
+    /// Plans of the running recordings that have no timer.
+    manual: Mutex<Vec<ManualRecording>>,
     /// Why the last recording ended early.
     recording_problem: Mutex<Option<String>>,
     conversions: Queue,
     library: Library,
+    timeshift: Mutex<Option<Arc<Timeshift>>>,
     /// A due timer needs the tuner. Live streams and scans give way.
     timer_waiting: AtomicBool,
+    /// Timers that record or wait for the tuner.
+    active_timers: Mutex<HashSet<u32>>,
     /// Held while timers.json is read, changed and written.
     timers: Mutex<()>,
 }
@@ -80,6 +85,8 @@ struct Recording {
     file: String,
     since_unix: u64,
     until_unix: u64,
+    #[serde(skip)]
+    stop: Arc<AtomicBool>,
 }
 
 /// Saved while it runs.
@@ -92,11 +99,15 @@ struct ManualRecording {
 }
 
 /// Lets others see the recording as long as it runs.
-struct RecordingGuard<'a>(&'a ServerState);
+struct RecordingGuard<'a> {
+    state: &'a ServerState,
+    file: String,
+}
 
 impl Drop for RecordingGuard<'_> {
     fn drop(&mut self) {
-        *self.0.recording.lock().unwrap() = None;
+        let mut recordings = self.state.recordings.lock().unwrap();
+        recordings.retain(|recording| recording.file != self.file);
     }
 }
 
@@ -106,16 +117,36 @@ struct Tuned {
     since: Instant,
 }
 
-/// Exclusive use of the tuner.
+/// Who uses the tuner. Streams of one transponder share it, everything else
+/// needs it alone.
+#[derive(Default)]
+struct TunerUse {
+    users: usize,
+    transponder: Option<Transponder>,
+    since: Option<Instant>,
+}
+
+impl TunerUse {
+    fn fits(&self, service: Option<&Service>) -> bool {
+        match (&self.transponder, service) {
+            _ if self.users == 0 => true,
+            (Some(transponder), Some(service)) => transponder.is_near(&service.transponder),
+            _ => false,
+        }
+    }
+}
+
 struct TunerGuard<'a> {
     state: &'a ServerState,
-    _lock: MutexGuard<'a, ()>,
 }
 
 impl Drop for TunerGuard<'_> {
     fn drop(&mut self) {
-        *self.state.tuned.lock().unwrap() = None;
-        self.state.busy.store(false, Ordering::SeqCst);
+        let mut tuner = self.state.tuner.lock().unwrap();
+        tuner.users -= 1;
+        if tuner.users == 0 {
+            *tuner = TunerUse::default();
+        }
     }
 }
 
@@ -142,9 +173,7 @@ impl ServerState {
             config: Mutex::new(config),
             config_path,
             database: Mutex::new(database),
-            streaming: Mutex::new(()),
-            busy: AtomicBool::new(false),
-            tuned: Mutex::new(None),
+            tuner: Mutex::default(),
             last_use: Mutex::new(Instant::now()),
             background: AtomicUsize::new(0),
             wanted: AtomicUsize::new(0),
@@ -156,36 +185,70 @@ impl ServerState {
             scan: Mutex::new(None),
             stop_scan: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
-            recording: Mutex::new(None),
-            stop_recording: AtomicBool::new(false),
+            recordings: Mutex::default(),
+            manual: Mutex::default(),
+            active_timers: Mutex::default(),
             recording_problem: Mutex::new(None),
             conversions,
             library,
+            timeshift: Mutex::new(None),
             timer_waiting: AtomicBool::new(false),
             timers: Mutex::new(()),
         }
     }
 
     fn lock_tuner(&self, service: Option<&Service>) -> Option<TunerGuard<'_>> {
-        let lock = match self.streaming.try_lock() {
-            Ok(lock) => lock,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return None,
-        };
-        self.busy.store(true, Ordering::SeqCst);
-        *self.tuned.lock().unwrap() = service.map(|service| Tuned {
-            transponder: service.transponder.key(),
-            since: Instant::now(),
-        });
-        Some(TunerGuard {
-            state: self,
-            _lock: lock,
+        let mut tuner = self.tuner.lock().unwrap();
+        if !tuner.fits(service) {
+            return None;
+        }
+        if tuner.users == 0 {
+            tuner.transponder = service.map(|service| service.transponder.clone());
+            tuner.since = Some(Instant::now());
+        }
+        tuner.users += 1;
+        Some(TunerGuard { state: self })
+    }
+
+    /// Whether the service can be received without disturbing anyone.
+    fn fits(&self, service: Option<&Service>) -> bool {
+        self.tuner.lock().unwrap().fits(service)
+    }
+
+    /// The transponder in use, so that its EPG can be read meanwhile.
+    fn tuned(&self) -> Option<Tuned> {
+        let tuner = self.tuner.lock().unwrap();
+        Some(Tuned {
+            transponder: tuner.transponder.as_ref()?.key(),
+            since: tuner.since?,
         })
     }
 
     /// Like `lock_tuner`, but leaves the tuner to a due timer and waits for
     /// background tasks to give way.
     fn use_tuner(&self, service: Option<&Service>) -> Option<TunerGuard<'_>> {
+        if !self.fits(service) {
+            if !self.recordings.lock().unwrap().is_empty() {
+                return None;
+            }
+            self.stop_timeshift();
+        }
+        self.take_tuner(service)
+    }
+
+    fn stop_timeshift(&self) {
+        let running = self.timeshift.lock().unwrap().take();
+        let Some(running) = running else {
+            return;
+        };
+        running.stop();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !running.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn take_tuner(&self, service: Option<&Service>) -> Option<TunerGuard<'_>> {
         self.wanted.fetch_add(1, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(8);
         let guard = loop {
@@ -228,7 +291,7 @@ impl ServerState {
 
     /// Whether a stream, a recording or a scan holds the tuner.
     fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::SeqCst) && self.background.load(Ordering::SeqCst) == 0
+        self.tuner.lock().unwrap().users > 0 && self.background.load(Ordering::SeqCst) == 0
     }
 
     fn timer_waiting(&self) -> bool {
@@ -256,21 +319,51 @@ impl ServerState {
         service: &Service,
         file: &str,
         seconds: u64,
+        stop: &Arc<AtomicBool>,
     ) -> RecordingGuard<'_> {
         *self.recording_problem.lock().unwrap() = None;
-        *self.recording.lock().unwrap() = Some(Recording {
+        self.recordings.lock().unwrap().push(Recording {
             timer_id,
             service_id: service.id,
             channel: service.display_name(),
             file: file.to_string(),
             since_unix: sat_core::scan::now(),
             until_unix: sat_core::scan::now() + seconds,
+            stop: Arc::clone(stop),
         });
-        RecordingGuard(self)
+        RecordingGuard {
+            state: self,
+            file: file.to_string(),
+        }
     }
 
-    fn must_stop_recording(&self) -> bool {
-        self.stop_recording.load(Ordering::Relaxed) || self.shutting_down()
+    /// Lets the chosen recordings end and returns their files.
+    fn stop_recordings(&self, choose: impl Fn(&Recording) -> bool) -> Vec<String> {
+        let recordings = self.recordings.lock().unwrap();
+        recordings
+            .iter()
+            .filter(|recording| choose(recording))
+            .map(|recording| {
+                recording.stop.store(true, Ordering::Relaxed);
+                recording.file.clone()
+            })
+            .collect()
+    }
+
+    /// Changes the plans of manual recordings, which survive a restart.
+    fn change_manual(&self, change: impl FnOnce(&mut Vec<ManualRecording>)) {
+        let mut plans = self.manual.lock().unwrap();
+        change(&mut plans);
+        let path = self.config().manual_recording_path();
+        let saved = if plans.is_empty() {
+            std::fs::remove_file(path).ok();
+            Ok(())
+        } else {
+            sat_core::channels::save_json(&path, &*plans)
+        };
+        if let Err(error) = saved {
+            eprintln!("Aufnahme nicht vorgemerkt: {error}");
+        }
     }
 
     fn check_space(&self) -> Result<()> {
@@ -293,7 +386,14 @@ impl ServerState {
     }
 
     /// Records while the caller holds the tuner.
-    fn record(&self, service: &Service, name: &str, seconds: u64, info: Info) -> Result<u64> {
+    fn record(
+        &self,
+        service: &Service,
+        name: &str,
+        seconds: u64,
+        info: Info,
+        stop: &AtomicBool,
+    ) -> Result<u64> {
         self.check_space()?;
         let config = self.config();
         let path = config.recordings_dir().join(name);
@@ -304,7 +404,7 @@ impl ServerState {
             service,
             &path,
             seconds,
-            &|| self.must_stop_recording(),
+            &|| stop.load(Ordering::Relaxed) || self.shutting_down(),
             &mut check,
         );
         if !path.exists() {
@@ -327,23 +427,25 @@ impl ServerState {
 
     /// Records until the time is over or the user stops. After an interruption
     /// it goes on in a new file.
-    fn record_manually(&self, service: &Service, plan: &ManualRecording, mut name: String) {
-        let saved = self.config().manual_recording_path();
-        if let Err(error) = sat_core::channels::save_json(&saved, plan) {
-            eprintln!("Aufnahme nicht vorgemerkt: {error}");
-        }
+    fn record_manually(
+        &self,
+        service: &Service,
+        plan: &ManualRecording,
+        mut name: String,
+        stop: &Arc<AtomicBool>,
+    ) {
         let now = sat_core::scan::now;
         let mut interruptions = 0;
         loop {
             let left = plan.end_unix.saturating_sub(now()).max(1);
-            let recording = self.announce_recording(0, service, &name, left);
+            let recording = self.announce_recording(0, service, &name, left, stop);
             let info = Info {
                 title: plan.title.clone(),
                 channel: service.display_name(),
                 text: plan.text.clone(),
                 ..Info::default()
             };
-            let result = self.record(service, &name, left, info);
+            let result = self.record(service, &name, left, info, stop);
             if self.shutting_down() {
                 // The next start records the rest, if it comes in time.
                 return;
@@ -365,26 +467,59 @@ impl ServerState {
             if !give_up {
                 std::thread::sleep(Duration::from_secs(3));
             }
-            if give_up || self.must_stop_recording() || now() >= plan.end_unix {
+            if give_up
+                || stop.load(Ordering::Relaxed)
+                || self.shutting_down()
+                || now() >= plan.end_unix
+            {
+                let problem = format!("{}: {problem}", service.display_name());
                 *self.recording_problem.lock().unwrap() = Some(problem);
                 break;
             }
             name = recording_file_name(&plan.title, service);
             drop(recording);
         }
-        std::fs::remove_file(saved).ok();
+        self.change_manual(|plans| plans.retain(|known| known.service_id != plan.service_id));
     }
 
-    fn running_recording(&self) -> Option<Recording> {
-        self.recording.lock().unwrap().clone()
+    fn running_recordings(&self) -> Vec<Recording> {
+        self.recordings.lock().unwrap().clone()
     }
 
     fn is_recording_to(&self, file: &str) -> bool {
-        self.recording
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|recording| recording.file == file)
+        let recordings = self.recordings.lock().unwrap();
+        recordings.iter().any(|recording| recording.file == file)
+    }
+
+    /// Tells the user what keeps the tuner on another frequency.
+    fn occupied_message(&self) -> String {
+        let channels: Vec<String> = self
+            .running_recordings()
+            .into_iter()
+            .map(|recording| recording.channel)
+            .collect();
+        if channels.is_empty() {
+            return "Der Tuner ist noch belegt. Beende die laufende Wiedergabe oder Aufnahme."
+                .into();
+        }
+        format!(
+            "Es läuft eine Aufnahme von {}. So lange gehen nur Sender derselben Frequenz und fertige Aufnahmen.",
+            channels.join(", ")
+        )
+    }
+
+    /// Tells whether two channels can be recorded at the same time.
+    fn fit_together(&self) -> impl Fn(u32, u32) -> bool {
+        let database = self.database.lock().unwrap();
+        let transponders: HashMap<u32, Transponder> = database
+            .services
+            .iter()
+            .map(|service| (service.id, service.transponder.clone()))
+            .collect();
+        move |first, second| match (transponders.get(&first), transponders.get(&second)) {
+            (Some(first), Some(second)) => first.is_near(second),
+            _ => false,
+        }
     }
 
     fn config(&self) -> Config {
@@ -456,8 +591,9 @@ pub fn serve(state: Arc<ServerState>) -> Result<()> {
     spawn_timer_worker(Arc::clone(&state));
     spawn_epg_worker(Arc::clone(&state));
     spawn_conversion_worker(Arc::clone(&state));
-    resume_manual_recording(Arc::clone(&state));
+    resume_manual_recordings(&state);
     spawn_box_watch(Arc::clone(&state));
+    timeshift::clear(&state.config().timeshift_dir()).ok();
     for connection in listener.incoming() {
         match connection {
             Ok(stream) => {
@@ -584,6 +720,12 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             200,
             "application/javascript; charset=utf-8",
             TRACKS_JS.as_bytes(),
+        ),
+        "/pictures.js" => send_bytes(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            PICTURES_JS.as_bytes(),
         ),
         "/recordings.js" => send_bytes(
             &mut stream,
@@ -924,6 +1066,7 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             "GET" => {
                 let path = state.config().timers_path();
                 let store = TimerStore::load(&path).unwrap_or_default();
+                let fit = state.fit_together();
                 let timers: Vec<Value> = store
                     .sorted()
                     .into_iter()
@@ -948,7 +1091,7 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                             "repeat": timer.repeat,
                             "series": timer.series,
                             "conflicts": match timer.status {
-                                TimerStatus::Planned => store.conflicts(timer.id),
+                                TimerStatus::Planned => store.conflicts(timer.id, &fit),
                                 _ => Vec::new(),
                             },
                         })
@@ -998,12 +1141,13 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                     .filter(|_| duration > 0)
                     .unwrap_or_default();
                 let mut conflicts = Vec::new();
+                let fit = state.fit_together();
                 let added = state.update_timers(|store| {
                     let id = store.add(id, &title, start, duration).id;
                     if let Some(timer) = store.get_mut(id) {
                         timer.repeat = repeat;
                     }
-                    conflicts = store.conflicts(id);
+                    conflicts = store.conflicts(id, &fit);
                     Some(id)
                 });
                 match added {
@@ -1032,12 +1176,7 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             };
             match state.update_timers(|store| store.remove(timer_id).then_some(())) {
                 Ok(removed) => {
-                    if state
-                        .running_recording()
-                        .is_some_and(|recording| recording.timer_id == timer_id)
-                    {
-                        state.stop_recording.store(true, Ordering::Relaxed);
-                    }
+                    state.stop_recordings(|recording| recording.timer_id == timer_id);
                     send_json(&mut stream, 200, &json!({ "ok": removed.is_some() }))
                 }
                 Err(error) => send_json(
@@ -1086,26 +1225,39 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 text,
                 end_unix: sat_core::scan::now() + seconds,
             };
-            let state_clone = Arc::clone(state);
-            let log_name = name.clone();
+            let mut is_new = false;
+            state.change_manual(|plans| {
+                is_new = !plans.iter().any(|known| known.service_id == id);
+                if is_new {
+                    plans.push(plan.clone());
+                }
+            });
+            if !is_new {
+                return send_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "Dieser Sender wird schon aufgenommen." }),
+                );
+            }
+            let recorder = Arc::clone(state);
+            let file = name.clone();
             let (started, ready) = std::sync::mpsc::sync_channel(0);
             std::thread::spawn(move || {
-                let Some(_guard) = state_clone.use_tuner(Some(&service)) else {
+                let Some(_guard) = recorder.use_tuner(Some(&service)) else {
+                    recorder.change_manual(|plans| plans.retain(|known| known.service_id != id));
                     return;
                 };
-                state_clone.stop_recording.store(false, Ordering::Relaxed);
-                let recording = state_clone.announce_recording(0, &service, &log_name, seconds);
-                if started.send(()).is_err() {
-                    return;
-                }
+                let stop = Arc::new(AtomicBool::new(false));
+                let recording = recorder.announce_recording(0, &service, &file, seconds, &stop);
+                started.send(()).ok();
                 drop(recording);
-                state_clone.record_manually(&service, &plan, log_name);
+                recorder.record_manually(&service, &plan, file, &stop);
             });
             if ready.recv().is_err() {
                 return send_json(
                     &mut stream,
                     409,
-                    &json!({ "ok": false, "error": "Der Tuner ist bereits belegt." }),
+                    &json!({ "ok": false, "error": state.occupied_message() }),
                 );
             }
             send_json(&mut stream, 200, &json!({ "ok": true, "file": name }))
@@ -1114,17 +1266,21 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             if method != "POST" {
                 return send_text(&mut stream, 405, "Nur POST");
             }
-            let Some(running) = state.running_recording() else {
+            let file = query_param(&request.query, "file");
+            let stopped = state.stop_recordings(|recording| {
+                file.as_ref().map_or(true, |file| *file == recording.file)
+            });
+            if stopped.is_empty() {
                 return send_json(
                     &mut stream,
                     409,
                     &json!({ "ok": false, "error": "Es läuft keine Aufnahme" }),
                 );
-            };
-            state.stop_recording.store(true, Ordering::Relaxed);
-            // Afterwards the tuner is free for the live picture.
+            }
             let deadline = Instant::now() + Duration::from_secs(5);
-            while state.is_recording_to(&running.file) && Instant::now() < deadline {
+            while stopped.iter().any(|file| state.is_recording_to(file))
+                && Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(20));
             }
             send_json(&mut stream, 200, &json!({ "ok": true }))
@@ -1362,6 +1518,26 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 Some(audio_param(&request.query)),
             )
         }
+        "/mse/timeshift" => {
+            let id = query_param(&request.query, "id").and_then(|id| id.parse().ok());
+            let service = id.and_then(|id| state.database.lock().unwrap().by_id(id).cloned());
+            let hours = state.config().recording.timeshift_hours;
+            let Some(service) = service.filter(|_| hours > 0) else {
+                return send_text(&mut stream, 404, "Sender unbekannt");
+            };
+            let audio = audio_param(&request.query);
+            let from = query_param(&request.query, "start")
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|start| start.is_finite())
+                .map_or(StartAt::Live, StartAt::Second);
+            let kept = state.timeshift.lock().unwrap().clone();
+            let is_kept =
+                kept.is_some_and(|kept| kept.service_id == service.id && kept.is_wanted());
+            if !is_kept && watch_recording(state, &mut stream, &service, from, Some(audio))? {
+                return Ok(());
+            }
+            watch_timeshift(state, &mut stream, &service, hours, from, audio)
+        }
         other if other.starts_with("/mse/") => {
             let id = other.trim_start_matches("/mse/").parse::<u32>().ok();
             match id {
@@ -1475,10 +1651,20 @@ fn play_file(
 ) -> Result<()> {
     let path = state.config().recordings_dir().join(name);
     let is_growing = || state.is_recording_to(name) && !state.shutting_down();
-    let mut playback = match Playback::open(&path, from, &is_growing) {
+    let playback = match Playback::open(&path, from, &is_growing) {
         Ok(playback) => playback,
         Err(error) => return send_text(stream, 503, &error.to_string()),
     };
+    play(state, stream, playback, &is_growing, media)
+}
+
+fn play(
+    state: &ServerState,
+    stream: &mut TcpStream,
+    mut playback: Playback<'_>,
+    is_growing: &dyn Fn() -> bool,
+    media: Option<Option<u16>>,
+) -> Result<()> {
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nX-Start: {:.3}\r\nX-Duration: {:.3}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         if media.is_some() { "video/mp4" } else { "video/mp2t" },
@@ -1495,9 +1681,9 @@ fn play_file(
     };
     let result = if let Some(audio) = media {
         playback.select_audio(audio);
-        playback.media(&is_growing, &mut sink)
+        playback.media(is_growing, &mut sink)
     } else {
-        playback.packets(&is_growing, &mut sink)
+        playback.packets(is_growing, &mut sink)
     };
     match result {
         Err(error) if !started => send_text(stream, 503, &error.to_string()),
@@ -1510,29 +1696,115 @@ fn play_file(
     }
 }
 
+/// Starts keeping a channel on disk, or goes on with the running one. Returns
+/// `None` while somebody else uses the tuner.
+fn start_timeshift(
+    state: &Arc<ServerState>,
+    service: &Service,
+    hours: u8,
+) -> Result<Option<Arc<Timeshift>>> {
+    let running = state.timeshift.lock().unwrap().clone();
+    if let Some(running) = running {
+        if running.service_id == service.id && running.is_wanted() {
+            return Ok(Some(running));
+        }
+    }
+    state.stop_timeshift();
+    if !state.fits(Some(service)) && state.is_busy() {
+        return Ok(None);
+    }
+    let directory = state.config().timeshift_dir();
+    let timeshift = Arc::new(Timeshift::new(directory, service.id)?);
+    *state.timeshift.lock().unwrap() = Some(Arc::clone(&timeshift));
+    let (state, service, writing) = (Arc::clone(state), service.clone(), Arc::clone(&timeshift));
+    std::thread::spawn(move || {
+        let problem = match state.take_tuner(Some(&service)) {
+            Some(_guard) => keep_on_disk(&state, &service, &writing, hours)
+                .err()
+                .map(|error| error.to_string()),
+            None => Some("Der Tuner ist noch belegt.".into()),
+        };
+        if let Some(problem) = &problem {
+            eprintln!("Zeitversatz für {}: {problem}", service.display_name());
+        }
+        writing.finish(problem);
+    });
+    Ok(Some(timeshift))
+}
+
+fn keep_on_disk(
+    state: &ServerState,
+    service: &Service,
+    timeshift: &Timeshift,
+    hours: u8,
+) -> Result<()> {
+    let config = state.config();
+    let directory = config.recordings_dir();
+    let keep = Duration::from_secs(u64::from(hours) * 3600);
+    let mut writer = timeshift::Writer::new(timeshift, keep);
+    // Planned recordings need space, too.
+    let disk_is_full =
+        || backend::free_bytes(&directory).is_some_and(|free| free < 5 * backend::MIN_FREE_BYTES);
+    backend::stream_service(&config, service, &mut |chunk| {
+        writer.write(chunk, &disk_is_full)?;
+        Ok(timeshift.is_wanted() && !state.timer_waiting() && !state.shutting_down())
+    })?;
+    Ok(())
+}
+
+/// Shows a channel from the disk, so that the user can go back in time.
+fn watch_timeshift(
+    state: &Arc<ServerState>,
+    stream: &mut TcpStream,
+    service: &Service,
+    hours: u8,
+    from: StartAt,
+    audio: Option<u16>,
+) -> Result<()> {
+    let Some(timeshift) = start_timeshift(state, service, hours)? else {
+        return send_text(stream, 409, &state.occupied_message());
+    };
+    let _viewer = timeshift.watch();
+    match Playback::open_timeshift(&timeshift, from) {
+        Ok(playback) => {
+            let is_growing = || timeshift.is_running() && !state.shutting_down();
+            play(state, stream, playback, &is_growing, Some(audio))
+        }
+        Err(error) => {
+            // The reason for missing data is known only to the writer.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while timeshift.is_running() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let problem = timeshift.problem.lock().unwrap().clone();
+            timeshift.stop();
+            send_text(stream, 503, &problem.unwrap_or_else(|| error.to_string()))
+        }
+    }
+}
+
 /// While a channel is recorded, its picture comes from the recording. Returns
-/// `false` if no recording runs.
+/// `false` if the tuner can provide the picture.
 fn watch_recording(
     state: &ServerState,
     stream: &mut TcpStream,
     service: &Service,
+    from: StartAt,
     media: Option<Option<u16>>,
 ) -> Result<bool> {
-    let Some(recording) = state.running_recording() else {
-        return Ok(false);
-    };
-    if recording.service_id == service.id {
-        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-        play_file(state, stream, &recording.file, StartAt::Live, media)?;
+    let recordings = state.running_recordings();
+    let own = recordings
+        .iter()
+        .find(|recording| recording.service_id == service.id);
+    if let Some(recording) = own {
+        if from == StartAt::Live {
+            stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        }
+        play_file(state, stream, &recording.file, from, media)?;
+    } else if !recordings.is_empty() && !state.fits(Some(service)) {
+        send_text(stream, 503, &state.occupied_message())?;
     } else {
-        send_text(
-            stream,
-            503,
-            &format!(
-                "Es läuft eine Aufnahme von {}. So lange kannst du nur diesen Sender oder fertige Aufnahmen ansehen.",
-                recording.channel
-            ),
-        )?;
+        return Ok(false);
     }
     Ok(true)
 }
@@ -1545,15 +1817,11 @@ fn stream_ts(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resul
     let Some(service) = service else {
         return send_text(stream, 404, "Sender unbekannt");
     };
-    if watch_recording(state, stream, &service, None)? {
+    if watch_recording(state, stream, &service, StartAt::Live, None)? {
         return Ok(());
     }
     let Some(guard) = state.use_tuner(Some(&service)) else {
-        return send_text(
-            stream,
-            409,
-            "Der Tuner ist noch belegt. Beende die laufende Wiedergabe oder Aufnahme.",
-        );
+        return send_text(stream, 409, &state.occupied_message());
     };
     let config = state.config();
     let mut started = false;
@@ -1603,15 +1871,11 @@ fn stream_mse(
     let Some(service) = service else {
         return send_text(stream, 404, "Sender unbekannt");
     };
-    if watch_recording(state, stream, &service, Some(audio))? {
+    if watch_recording(state, stream, &service, StartAt::Live, Some(audio))? {
         return Ok(());
     }
     let Some(guard) = state.use_tuner(Some(&service)) else {
-        return send_text(
-            stream,
-            409,
-            "Der Tuner ist noch belegt. Beende die laufende Wiedergabe oder Aufnahme.",
-        );
+        return send_text(stream, 409, &state.occupied_message());
     };
     let config = state.config();
     let mut started = false;
@@ -1665,7 +1929,7 @@ fn spawn_timer_worker(state: Arc<ServerState>) {
             if let Err(error) = plan_series(&state) {
                 eprintln!("Serien nicht geplant: {error}");
             }
-            if let Err(error) = run_due_timer(&state) {
+            if let Err(error) = start_due_timers(&state) {
                 eprintln!("Timer-Aufnahme fehlgeschlagen: {error}");
             }
         }
@@ -1747,21 +2011,33 @@ fn plan_series(state: &ServerState) -> Result<()> {
 /// A timer without reception must not keep others from watching for its whole time.
 const MAX_INTERRUPTIONS: u32 = 10;
 
-fn run_due_timer(state: &ServerState) -> Result<()> {
+/// Starts all due recordings. Those of one transponder run at the same time.
+fn start_due_timers(state: &Arc<ServerState>) -> Result<Vec<JoinHandle<Result<()>>>> {
+    let now = sat_core::scan::now();
+    let mut due = Vec::new();
+    state.update_timers(|store| {
+        let expired = store.expire(now);
+        let changed = store.renew(now) || expired;
+        due = store.due(now).cloned().collect();
+        changed.then_some(())
+    })?;
+    due.retain(|timer: &Timer| state.active_timers.lock().unwrap().insert(timer.id));
+    let start = |timer: Timer| {
+        let state = Arc::clone(state);
+        std::thread::spawn(move || {
+            let result = run_timer(&state, &timer);
+            state.active_timers.lock().unwrap().remove(&timer.id);
+            if let Err(error) = &result {
+                eprintln!("Aufnahme {}: {error}", timer.name);
+            }
+            result
+        })
+    };
+    Ok(due.into_iter().map(start).collect())
+}
+
+fn run_timer(state: &ServerState, timer: &Timer) -> Result<()> {
     let now = sat_core::scan::now;
-    let due = {
-        let mut due = None;
-        state.update_timers(|store| {
-            let expired = store.expire(now());
-            let changed = store.renew(now()) || expired;
-            due = store.due(now()).cloned();
-            changed.then_some(())
-        })?;
-        due
-    };
-    let Some(timer) = due else {
-        return Ok(());
-    };
     let finish = |change: &dyn Fn(&mut Timer)| {
         state.update_timers(|store| {
             store
@@ -1778,13 +2054,14 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
         finish(&|timer| timer.fail("Sender unbekannt"))?;
         return Ok(());
     };
-    // Live streams and scans stop now. A manual recording keeps the tuner.
-    state.timer_waiting.store(true, Ordering::Relaxed);
     let guard = loop {
         let guard = state.lock_tuner(Some(&service));
         if guard.is_some() || timer.remaining(now()).is_none() || state.shutting_down() {
             break guard;
         }
+        // Live streams and scans stop now. Other recordings keep the tuner.
+        let no_recording = state.recordings.lock().unwrap().is_empty();
+        state.timer_waiting.store(no_recording, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(200));
     };
     state.timer_waiting.store(false, Ordering::Relaxed);
@@ -1804,8 +2081,8 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
         // Deleted while waiting for the tuner.
         return Ok(());
     }
-    state.stop_recording.store(false, Ordering::Relaxed);
-    let recording = state.announce_recording(timer.id, &service, &name, seconds);
+    let stop = Arc::new(AtomicBool::new(false));
+    let recording = state.announce_recording(timer.id, &service, &name, seconds, &stop);
     let info = Info {
         title: timer.name.clone(),
         channel: service.display_name(),
@@ -1819,7 +2096,7 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
         },
         ..Info::default()
     };
-    let result = state.record(&service, &name, seconds, info);
+    let result = state.record(&service, &name, seconds, info, &stop);
     drop(recording);
     if state.shutting_down() {
         // Keep it as running, so that the next start records the rest.
@@ -1852,33 +2129,36 @@ fn spawn_box_watch(state: Arc<ServerState>) {
     });
 }
 
-/// Goes on with a manual recording that a crash or an update has interrupted.
-fn resume_manual_recording(state: Arc<ServerState>) {
+/// Goes on with the manual recordings that a crash or an update has interrupted.
+fn resume_manual_recordings(state: &Arc<ServerState>) {
     let path = state.config().manual_recording_path();
-    let Some(plan) = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<ManualRecording>(&text).ok())
-    else {
-        return;
+    let plans = std::fs::read_to_string(path).unwrap_or_default();
+    let mut plans: Vec<ManualRecording> = serde_json::from_str(&plans)
+        // Earlier versions saved the only one.
+        .or_else(|_| serde_json::from_str(&plans).map(|plan| vec![plan]))
+        .unwrap_or_default();
+    plans.retain(|plan| plan.end_unix > sat_core::scan::now() + 10);
+    let services: Vec<Option<Service>> = {
+        let database = state.database.lock().unwrap();
+        plans
+            .iter()
+            .map(|plan| database.by_id(plan.service_id).cloned())
+            .collect()
     };
-    let service = state
-        .database
-        .lock()
-        .unwrap()
-        .by_id(plan.service_id)
-        .cloned();
-    let Some(service) = service.filter(|_| plan.end_unix > sat_core::scan::now() + 10) else {
-        std::fs::remove_file(path).ok();
-        return;
-    };
-    std::thread::spawn(move || {
-        if let Some(_guard) = state.use_tuner(Some(&service)) {
-            println!("Aufnahme von {} geht weiter.", service.display_name());
-            state.stop_recording.store(false, Ordering::Relaxed);
-            let name = recording_file_name(&plan.title, &service);
-            state.record_manually(&service, &plan, name);
-        }
-    });
+    state.change_manual(|known| known.clone_from(&plans));
+    for (plan, service) in plans.into_iter().zip(services) {
+        let state = Arc::clone(state);
+        std::thread::spawn(move || {
+            let Some(service) = service else {
+                return;
+            };
+            if let Some(_guard) = state.use_tuner(Some(&service)) {
+                println!("Aufnahme von {} geht weiter.", service.display_name());
+                let name = recording_file_name(&plan.title, &service);
+                state.record_manually(&service, &plan, name, &Arc::default());
+            }
+        });
+    }
 }
 
 fn spawn_conversion_worker(state: Arc<ServerState>) {
@@ -1993,7 +2273,7 @@ fn spawn_epg_worker(state: Arc<ServerState>) {
 fn collect_next_epg(state: &ServerState) -> Result<()> {
     let now = sat_core::scan::now();
     let config = state.config();
-    let tuned = state.tuned.lock().unwrap().clone();
+    let tuned = state.tuned();
     if let Some(tuned) = tuned {
         let key = &tuned.transponder;
         // Give the picture time to start.
@@ -2002,7 +2282,7 @@ fn collect_next_epg(state: &ServerState) -> Result<()> {
         {
             return Ok(());
         }
-        let is_over = || state.tuned.lock().unwrap().as_ref() != Some(&tuned);
+        let is_over = || state.tuned().as_ref() != Some(&tuned);
         return collect_epg(state, &config, key, None, &is_over);
     }
 
@@ -2154,7 +2434,7 @@ fn autostarted() -> bool {
 fn shut_down(state: &ServerState) {
     state.shutting_down.store(true, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(8);
-    while state.streaming.try_lock().is_err() && Instant::now() < deadline {
+    while state.tuner.lock().unwrap().users > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     // Wait for writers of these files.
@@ -2199,7 +2479,7 @@ fn awake_json(state: &ServerState, config: &Config) -> Value {
         });
     let soon = next.is_some_and(|start| start < now + 600);
     json!({
-        "needed": soon || state.running_recording().is_some() || state.conversions.first().is_some(),
+        "needed": soon || !state.running_recordings().is_empty() || state.conversions.first().is_some(),
         "wake_unix": next.filter(|_| config.recording.wake),
     })
 }
@@ -2212,7 +2492,7 @@ fn status_json(state: &Arc<ServerState>) -> Value {
     let epg_pending = pending_transponders(state).len();
     let player = player::detect_player(&config);
     let database = state.database.lock().unwrap();
-    let recording = state.running_recording();
+    let recordings = state.running_recordings();
     json!({
         "platform": backend::platform(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -2229,8 +2509,8 @@ fn status_json(state: &Arc<ServerState>) -> Value {
         "player": player,
         "services": database.services.len(),
         "updated_unix": database.updated_unix,
-        "recording": recording.is_some(),
-        "recording_now": recording,
+        "recordings": recordings,
+        "timeshift_hours": config.recording.timeshift_hours,
         "awake": awake_json(state, &config),
         "recording_problem": *state.recording_problem.lock().unwrap(),
         "conversion_problem": state.conversions.problem(),
@@ -2498,6 +2778,14 @@ mod tests {
         }
     }
 
+    /// Runs the due timers one after the other.
+    fn run_due_timer(state: &Arc<ServerState>) -> Result<()> {
+        for timer in start_due_timers(state)? {
+            timer.join().unwrap()?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn due_timer_takes_the_tuner_from_a_live_stream() {
         let (state, directory) = timer_state("timer-live");
@@ -2524,7 +2812,7 @@ mod tests {
         // The recording itself fails because the adapter does not exist.
         assert!(worker.join().unwrap().is_err());
         assert!(!state.timer_waiting());
-        assert!(state.recording.lock().unwrap().is_none());
+        assert!(state.running_recordings().is_empty());
         let store = TimerStore::load(&state.config().timers_path()).unwrap();
         assert_eq!(store.timers[0].status, TimerStatus::Planned);
         assert_eq!(store.timers[0].interruptions, 1);
@@ -2557,7 +2845,11 @@ mod tests {
             let (mut server, _) = listener.accept().unwrap();
             let mut service = service.clone();
             service.id = id;
-            let watched = watch_recording(&state, &mut server, &service, None).unwrap();
+            if id != 1 {
+                service.transponder.frequency_hz += 100_000_000;
+            }
+            let watched =
+                watch_recording(&state, &mut server, &service, StartAt::Live, None).unwrap();
             drop(server);
             let mut answer = Vec::new();
             client.read_to_end(&mut answer).unwrap();
@@ -2566,7 +2858,8 @@ mod tests {
         // Without a recording, the tuner provides the picture.
         assert_eq!(request(service.id), (false, Vec::new()));
 
-        let recording = state.announce_recording(0, &service, "Test-1.ts", 60);
+        let recording = state.announce_recording(0, &service, "Test-1.ts", 60, &Arc::default());
+        let guard = state.use_tuner(Some(&service)).unwrap();
         assert!(state.is_recording_to("Test-1.ts"));
         let (watched, answer) = request(service.id + 1);
         assert!(watched && answer.starts_with(b"HTTP/1.1 503"));
@@ -2581,7 +2874,8 @@ mod tests {
         // It starts near the end and passes on everything up to there.
         assert!(answer.len() > data.len() / 3 && answer.len() < data.len() * 2 / 3);
         assert!(answer.ends_with(&data[data.len() - 188 * 50..]));
-        assert!(state.running_recording().is_none());
+        drop(guard);
+        assert!(state.running_recordings().is_empty());
         std::fs::remove_dir_all(directory).ok();
     }
 
@@ -2609,10 +2903,22 @@ mod tests {
         let (state, _) = timer_state("tuned");
         let service = sample_service();
         let guard = state.use_tuner(Some(&service)).unwrap();
-        let tuned = state.tuned.lock().unwrap().clone();
+        let tuned = state.tuned();
         assert_eq!(tuned.unwrap().transponder, service.transponder.key());
+        // Other channels of the transponder share the tuner.
+        let mut other = Service {
+            id: 2,
+            ..service.clone()
+        };
+        let second = state.use_tuner(Some(&other)).unwrap();
+        assert!(state.use_tuner(None).is_none());
+        other.transponder.frequency_hz += 100_000_000;
+        assert!(state.use_tuner(Some(&other)).is_none());
         drop(guard);
-        assert!(state.tuned.lock().unwrap().is_none());
+        assert!(state.tuned().is_some());
+        drop(second);
+        assert!(state.tuned().is_none());
+        assert!(state.use_tuner(Some(&other)).is_some());
     }
 
     #[test]

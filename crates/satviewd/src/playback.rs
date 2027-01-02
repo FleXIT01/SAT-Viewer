@@ -1,6 +1,7 @@
 //! Plays recordings in the browser, also while they are still being written.
 
 use crate::backend::{choose_audio, new_remuxer, MediaStream, StreamSink};
+use crate::timeshift::{Source, Timeshift};
 use sat_core::error::{Error, Result};
 use sat_core::psi;
 use sat_core::remux::{cut_mp4, Mp4File};
@@ -21,7 +22,7 @@ const CLOCK_RATE: f64 = 90_000.0;
 const CLOCK_RANGE: u64 = 1 << 33;
 
 /// Where playback starts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StartAt {
     Second(f64),
     /// Near the end of a recording that is still running.
@@ -107,21 +108,32 @@ fn read_at(file: &mut File, offset: u64, length: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-struct Recording {
-    file: File,
+struct Recording<'a> {
+    file: Source<'a>,
     program: Program,
     first_clock: Option<u64>,
 }
 
-impl Recording {
-    /// Returns `None` if the file is still too short.
+impl<'a> Recording<'a> {
     fn open(path: &Path) -> Result<Option<Self>> {
-        let mut file = File::open(path)?;
-        let head = read_at(&mut file, 0, HEAD)?;
+        Self::read(Source::File(File::open(path)?))
+    }
+
+    /// Returns `None` if there is not enough data yet.
+    fn read(mut file: Source<'a>) -> Result<Option<Self>> {
+        let first = file.range()?.0;
+        let head = file.read_at(first, HEAD)?;
         Ok(read_program(&head).map(|program| Recording {
-            first_clock: head
-                .chunks_exact(TS_PACKET_SIZE)
-                .find_map(|packet| clock(packet, program.clock_pid)),
+            first_clock: {
+                let find = || {
+                    head.chunks_exact(TS_PACKET_SIZE)
+                        .find_map(|packet| clock(packet, program.clock_pid))
+                };
+                match &file {
+                    Source::Parts { timeshift, .. } => timeshift.first_clock(find),
+                    Source::File(_) => find(),
+                }
+            },
             file,
             program,
         }))
@@ -137,19 +149,19 @@ impl Recording {
         elapsed as f64 / CLOCK_RATE
     }
 
-    fn packets(&self) -> Result<u64> {
-        Ok(self.file.metadata()?.len() / PACKET)
+    /// First readable packet and the one after the last.
+    fn packets(&self) -> Result<(u64, u64)> {
+        let (first, last) = self.file.range()?;
+        Ok((first.div_ceil(PACKET), last / PACKET))
     }
 
     fn duration(&mut self) -> Result<f64> {
-        let packets = self.packets()?;
+        let (first, packets) = self.packets()?;
         for count in [2048, 16384] {
-            let start = packets.saturating_sub(count);
-            let tail = read_at(
-                &mut self.file,
-                start * PACKET,
-                count as usize * TS_PACKET_SIZE,
-            )?;
+            let start = packets.saturating_sub(count).max(first);
+            let tail = self
+                .file
+                .read_at(start * PACKET, count as usize * TS_PACKET_SIZE)?;
             let last = tail
                 .chunks_exact(TS_PACKET_SIZE)
                 .rev()
@@ -164,11 +176,9 @@ impl Recording {
     /// The time of the first clock value after a packet.
     fn time_at(&mut self, packet: u64) -> Result<Option<f64>> {
         for block in 0..16 {
-            let data = read_at(
-                &mut self.file,
-                packet * PACKET + block * BLOCK as u64,
-                BLOCK,
-            )?;
+            let data = self
+                .file
+                .read_at(packet * PACKET + block * BLOCK as u64, BLOCK)?;
             let found = data
                 .chunks_exact(TS_PACKET_SIZE)
                 .find_map(|packet| clock(packet, self.program.clock_pid));
@@ -184,7 +194,7 @@ impl Recording {
 
     /// The last packet before a time.
     fn packet_before(&mut self, seconds: f64) -> Result<u64> {
-        let (mut low, mut high) = (0, self.packets()?);
+        let (mut low, mut high) = self.packets()?;
         while high - low > 256 {
             let middle = low + (high - low) / 2;
             match self.time_at(middle)? {
@@ -248,7 +258,7 @@ pub fn preview(path: &Path) -> Result<Vec<u8>> {
     if video.map(|(_, stream_type)| stream_type) != Some(0x1b) {
         return Err(Error::Unsupported("Kein H.264-Bild".into()));
     }
-    let bytes = playback.recording.file.metadata()?.len() as f64;
+    let bytes = playback.recording.file.range()?.1 as f64;
     // Two seconds contain at least one complete picture.
     let wanted = (bytes / length.max(1.0) * 2.5) as usize;
     let mut mp4 = Mp4File::new(new_remuxer(video, None)?, Cursor::new(Vec::new()))?;
@@ -273,10 +283,10 @@ pub fn convert(source: &Path, target: &Path, go_on: &mut dyn FnMut(f64) -> bool)
         ));
     }
     let expected = recording.duration()?;
-    let size = recording.file.metadata()?.len().max(1);
+    let size = recording.file.range()?.1.max(1);
     let output = BufWriter::with_capacity(1 << 20, File::create(target)?);
     let mut mp4 = Mp4File::new(new_remuxer(video, audio)?, output)?;
-    recording.file.seek(SeekFrom::Start(0))?;
+    recording.file.jump(0)?;
     let mut buffer = vec![0; BLOCK * 8];
     let mut done = 0;
     loop {
@@ -324,20 +334,33 @@ pub fn cut(
     Ok(true)
 }
 
-pub struct Playback {
-    recording: Recording,
+pub struct Playback<'a> {
+    recording: Recording<'a>,
     /// Position of the first packet in seconds.
     pub start: f64,
     pub duration: f64,
 }
 
-impl Playback {
+impl<'a> Playback<'a> {
     pub fn open(path: &Path, from: StartAt, is_growing: &dyn Fn() -> bool) -> Result<Self> {
+        Self::start(&|| Recording::open(path), from, is_growing)
+    }
+
+    pub fn open_timeshift(timeshift: &'a Timeshift, from: StartAt) -> Result<Self> {
+        let open = || Recording::read(Source::parts(timeshift));
+        Self::start(&open, from, &|| timeshift.is_running())
+    }
+
+    fn start(
+        open: &dyn Fn() -> Result<Option<Recording<'a>>>,
+        from: StartAt,
+        is_growing: &dyn Fn() -> bool,
+    ) -> Result<Self> {
         let deadline = Instant::now() + Duration::from_secs(12);
         // A recording that has just begun has no file or no tables yet.
         let mut recording = loop {
             let growing = is_growing();
-            match Recording::open(path) {
+            match open() {
                 Ok(Some(recording)) => break recording,
                 Err(error) if !growing => return Err(error),
                 _ if growing && Instant::now() < deadline => {
@@ -360,7 +383,7 @@ impl Playback {
             0 => 0.0,
             packet => recording.time_at(packet)?.unwrap_or(wanted),
         };
-        recording.file.seek(SeekFrom::Start(packet * PACKET))?;
+        recording.file.jump(packet * PACKET)?;
         Ok(Playback {
             recording,
             start,

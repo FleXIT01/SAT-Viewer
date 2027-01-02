@@ -470,18 +470,19 @@ mod imp {
     use sat_core::ci::{CaPmt, ProgramState};
     use sat_core::tuner::SectionSource;
     use sat_linuxdvb::{
-        AdapterLayout, CamController, Demux, Frontend, LinuxDvr, LinuxSectionSource, LinuxTuner,
-        Lnb, DEFAULT_ROOT,
+        AdapterLayout, CamController, Frontend, LinuxSectionSource, LinuxTuner, Lnb, PidStream,
+        DEFAULT_ROOT,
     };
     use std::collections::HashSet;
     use std::io::Write;
     use std::path::Path;
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex, Weak};
     use std::time::{Duration, Instant};
 
     /// Stays connected after the first encrypted service. Starting a module takes
     /// seconds, and the kernel allows only one open handle per CI device.
-    static CAM: Mutex<Option<CamController>> = Mutex::new(None);
+    static CAM: Mutex<Option<Arc<CamController>>> = Mutex::new(None);
 
     pub fn check_dvb_access() -> Result<()> {
         check_tbs_driver(
@@ -597,16 +598,44 @@ mod imp {
         )))
     }
 
-    fn stream_filters(path: &Path, pids: &[u16]) -> Result<Vec<Demux>> {
-        // Each open file descriptor owns its filter, even when they use the same demux node.
-        pids.iter()
-            .map(|pid| {
-                let demux = Demux::open(path)?;
-                demux.set_full_ts_filter(*pid)?;
-                demux.start()?;
-                Ok(demux)
-            })
-            .collect()
+    /// The tuner while it receives a transponder. Streams of that transponder share it.
+    struct Reception {
+        transponder: Transponder,
+        _tuner: LinuxTuner,
+    }
+
+    static RECEPTION: Mutex<Weak<Reception>> = Mutex::new(Weak::new());
+
+    fn receive(
+        config: &Config,
+        layout: &AdapterLayout,
+        transponder: &Transponder,
+    ) -> Result<Arc<Reception>> {
+        let mut shared = RECEPTION.lock().unwrap();
+        if let Some(reception) = shared.upgrade() {
+            if reception.transponder.is_near(transponder) {
+                return Ok(reception);
+            }
+            return Err(Error::Tuner(
+                "Der Tuner empfängt gerade eine andere Frequenz".into(),
+            ));
+        }
+        let reception = Arc::new(Reception {
+            transponder: transponder.clone(),
+            _tuner: open_tuned(config, layout, transponder)?,
+        });
+        *shared = Arc::downgrade(&reception);
+        Ok(reception)
+    }
+
+    /// The tuner delivers nothing any more, so the next stream opens it again.
+    fn stalled(reception: &Arc<Reception>) {
+        let mut shared = RECEPTION.lock().unwrap();
+        // Several streams notice the same problem.
+        if std::ptr::eq(shared.as_ptr(), Arc::as_ptr(reception)) {
+            *shared = Weak::new();
+            STALLS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn ci_slots(config: &Config) -> Result<Vec<CamReport>> {
@@ -639,6 +668,7 @@ mod imp {
 
     /// Keeps the module informed about the PMT of the service being received.
     struct CamProgram {
+        stream: u64,
         source: LinuxSectionSource,
         program_number: u16,
         current: CaPmt,
@@ -664,10 +694,18 @@ mod imp {
             if let Ok(Some(pmt)) = Self::read(&mut self.source, self.program_number) {
                 if pmt != self.current {
                     if let Some(cam) = CAM.lock().unwrap().as_ref() {
-                        cam.set_program(pmt.clone());
+                        cam.set_program(self.stream, pmt.clone());
                     }
                     self.current = pmt;
                 }
+            }
+        }
+    }
+
+    impl Drop for CamProgram {
+        fn drop(&mut self) {
+            if let Some(cam) = CAM.lock().unwrap().as_ref() {
+                cam.remove_program(self.stream);
             }
         }
     }
@@ -705,7 +743,7 @@ mod imp {
                 .is_some_and(|cam| cam.path() == path && cam.is_alive())
             {
                 *cam = None;
-                *cam = CamController::start(&path)?;
+                *cam = CamController::start(&path)?.map(Arc::new);
             }
             if cam.is_none() {
                 return Ok(None);
@@ -722,9 +760,18 @@ mod imp {
                 return Err(Error::Timeout("Keine PMT empfangen".into()));
             }
         };
-        let cam = CAM.lock().unwrap();
-        if let Some(cam) = cam.as_ref() {
-            cam.set_program(current.clone());
+        static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
+        let program = CamProgram {
+            stream: NEXT_STREAM.fetch_add(1, Ordering::Relaxed),
+            source,
+            program_number: service.service_id,
+            current,
+            next_check: Instant::now(),
+        };
+        // Other streams go on while this one waits.
+        let cam = CAM.lock().unwrap().clone();
+        if let Some(cam) = cam {
+            cam.set_program(program.stream, program.current.clone());
             match cam.wait_for_program(Duration::from_secs(20)) {
                 ProgramState::Sent => {}
                 ProgramState::Waiting => eprintln!("Das CI-Modul ist nicht bereit."),
@@ -734,12 +781,7 @@ mod imp {
                 ),
             }
         }
-        Ok(Some(CamProgram {
-            source,
-            program_number: service.service_id,
-            current,
-            next_check: Instant::now(),
-        }))
+        Ok(Some(program))
     }
 
     pub fn scan(
@@ -827,11 +869,10 @@ mod imp {
     ) -> Result<StreamSummary> {
         check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
-        let _tuner = open_tuned(config, &layout, &service.transponder)?;
+        let reception = receive(config, &layout, &service.transponder)?;
         let pids = stream_pids(service);
         let mut cam = select_in_cam(config, &layout, service);
-        let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
-        let _devices = stream_filters(&layout.demux(config.demux_base), &pids)?;
+        let mut packets = PidStream::open(&layout.demux(config.demux_base), &pids)?;
         let mut buffer = vec![0u8; 188 * 512];
         let mut total = 0u64;
         let mut last_packet = Instant::now();
@@ -841,11 +882,11 @@ mod imp {
             }
             let read = {
                 use sat_core::tuner::TransportStream;
-                dvr.read_chunk(&mut buffer)?
+                packets.read_chunk(&mut buffer)?
             };
             if read == 0 {
                 if last_packet.elapsed() >= Duration::from_secs(5) {
-                    STALLS.fetch_add(1, Ordering::Relaxed);
+                    stalled(&reception);
                     return Err(Error::Tuner("Keine Transportpakete vom DVB-Gerät".into()));
                 }
                 continue;
@@ -925,7 +966,7 @@ mod imp {
             audio_pid,
         );
         let mut media = MediaStream::new(video, audio, Some(service.pmt_pid))?;
-        let _tuner = open_tuned(config, &layout, &service.transponder)?;
+        let reception = receive(config, &layout, &service.transponder)?;
         let mut pids: Vec<u16> = video.iter().chain(&audio).map(|(pid, _)| *pid).collect();
         pids.push(service.pmt_pid);
         // Teletext, subtitles and the HbbTV address.
@@ -936,8 +977,7 @@ mod imp {
         pids.extend(text.map(|stream| stream.pid));
         pids.truncate(MAX_STREAM_PIDS);
         let mut cam = select_in_cam(config, &layout, service);
-        let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
-        let _devices = stream_filters(&layout.demux(config.demux_base), &pids)?;
+        let mut packets = PidStream::open(&layout.demux(config.demux_base), &pids)?;
         let mut buffer = vec![0u8; 188 * 512];
         let mut total = 0u64;
         let wait_started = Instant::now();
@@ -960,7 +1000,7 @@ mod imp {
             }
             let read = {
                 use sat_core::tuner::TransportStream;
-                dvr.read_chunk(&mut buffer)?
+                packets.read_chunk(&mut buffer)?
             };
             total += read as u64;
             if read > 0 {
@@ -969,7 +1009,7 @@ mod imp {
                 && !media.header_sent
                 && wait_started.elapsed() > Duration::from_secs(9)
             {
-                STALLS.fetch_add(1, Ordering::Relaxed);
+                stalled(&reception);
                 return Err(Error::Tuner("Keine Transportpakete vom DVB-Gerät".into()));
             }
             let one_track_is_enough = wait_started.elapsed() > Duration::from_secs(4);

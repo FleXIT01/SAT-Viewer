@@ -71,7 +71,8 @@ impl CaLink for DeviceLink {
 struct State {
     slots: Vec<CaSlot>,
     ca_system_ids: Vec<u16>,
-    program: Option<CaPmt>,
+    /// Programmes with the number of the stream that needs them, newest last.
+    programs: Vec<(u64, CaPmt)>,
     program_changed: bool,
     program_state: ProgramState,
 }
@@ -136,8 +137,16 @@ impl CamController {
         self.state.lock().unwrap().ca_system_ids.clone()
     }
 
-    pub fn set_program(&self, program: CaPmt) {
-        set_program(&self.state, program);
+    /// Selects a programme in addition to those of other streams.
+    pub fn set_program(&self, stream: u64, program: CaPmt) {
+        set_program(&self.state, stream, program);
+    }
+
+    /// The module hears about it with the next change. Telling it at once could
+    /// disturb the programmes that go on.
+    pub fn remove_program(&self, stream: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.programs.retain(|(owner, _)| *owner != stream);
     }
 
     /// Waits until the module has received the program or cannot handle it.
@@ -155,9 +164,14 @@ impl Drop for CamController {
     }
 }
 
-fn set_program(state: &Mutex<State>, program: CaPmt) {
+fn set_program(state: &Mutex<State>, stream: u64, program: CaPmt) {
     let mut state = state.lock().unwrap();
-    state.program = Some(program);
+    state.programs.retain(|(owner, _)| *owner != stream);
+    let known = state.programs.iter().any(|(_, known)| *known == program);
+    state.programs.push((stream, program));
+    if known && state.program_state == ProgramState::Sent {
+        return;
+    }
     state.program_changed = true;
     state.program_state = ProgramState::Waiting;
 }
@@ -208,7 +222,7 @@ fn drive(link: &impl CaLink, state: &Mutex<State>, stop: &AtomicBool) {
                 state.program_state = ProgramState::Waiting;
             } else if session.is_none() {
                 session = Some(CamSession::new());
-                state.program_changed = state.program.is_some();
+                state.program_changed = !state.programs.is_empty();
             }
         }
         let Some(cam) = &mut session else {
@@ -241,8 +255,13 @@ fn step(
     {
         let mut state = state.lock().unwrap();
         if std::mem::take(&mut state.program_changed) {
-            if let Some(program) = state.program.clone() {
-                cam.set_program(program);
+            let mut programs: Vec<CaPmt> = Vec::new();
+            for (_, program) in &state.programs {
+                programs.retain(|known| known.program_number != program.program_number);
+                programs.push(program.clone());
+            }
+            if !programs.is_empty() {
+                cam.set_programs(programs);
             }
         }
         state.program_state = cam.program_state();
@@ -380,7 +399,7 @@ mod tests {
             scope.spawn(|| drive(&module, &state, &stop));
             let mut results = Vec::new();
             for (number, system) in [(1, 0x95), (2, 0x95), (3, 0x01)] {
-                set_program(&state, program(number, system));
+                set_program(&state, 1, program(number, system));
                 results.push(wait_for_program(&state, Duration::from_secs(5)));
             }
             std::thread::sleep(Duration::from_millis(300));
@@ -400,6 +419,26 @@ mod tests {
         assert_eq!(programs[1][..3], [3, 0, 2]);
         assert_eq!(state.lock().unwrap().ca_system_ids, [0x0D95]);
         assert_eq!(*module.resets.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn streams_share_the_module() {
+        let module = FakeModule::default();
+        let state = Mutex::new(State::default());
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| drive(&module, &state, &stop));
+            for (stream, number) in [(1, 7), (2, 8), (3, 7)] {
+                set_program(&state, stream, program(number, 0x95));
+                wait_for_program(&state, Duration::from_secs(5));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::Relaxed);
+        });
+        // The second one is sent together with the first one, which the third one shares.
+        let programs = module.programs.lock().unwrap();
+        let sent: Vec<&[u8]> = programs.iter().map(|program| &program[..3]).collect();
+        assert_eq!(sent, [[3, 0, 7], [1, 0, 7], [2, 0, 8]]);
     }
 
     #[test]

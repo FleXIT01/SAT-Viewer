@@ -75,7 +75,7 @@ async function update() {
       "Neue Version laden?",
       "SAT-Viewer startet neu und fragt dabei nach deinem Passwort. Meist dauert das etwa eine Minute.",
     ];
-    if (state.recording) question.push("ACHTUNG: Die laufende Aufnahme wird unterbrochen und geht danach in einer neuen Datei weiter.");
+    if (state.recordings.length) question.push("ACHTUNG: Die laufende Aufnahme wird unterbrochen und geht danach in einer neuen Datei weiter.");
     if (!window.confirm(question.join("\n\n"))) return;
     stopPlayback();
     await getJson("/api/update", { method: "POST" });

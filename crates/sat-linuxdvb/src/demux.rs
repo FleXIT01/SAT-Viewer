@@ -141,6 +141,47 @@ impl Demux {
     }
 }
 
+/// Packets of several PIDs. Any number of these can read from one tuner,
+/// while the DVR device allows only one reader.
+pub struct PidStream {
+    demux: Demux,
+}
+
+impl PidStream {
+    pub fn open(path: &Path, pids: &[u16]) -> Result<Self> {
+        let demux = Demux::open(path)?;
+        // Several seconds of HD video bridge slow readers.
+        demux.set_buffer_size(8 * 1024 * 1024)?;
+        let Some((first, others)) = pids.split_first() else {
+            return Err(Error::Tuner("Keine PIDs zum Empfangen".into()));
+        };
+        demux.set_pes_filter(*first, DMX_PES_OTHER)?;
+        for pid in others {
+            demux.add_pid(*pid)?;
+        }
+        demux.start()?;
+        Ok(PidStream { demux })
+    }
+
+    fn read_available(&self, buffer: &mut [u8]) -> Result<usize> {
+        match self.demux.read_chunk(buffer) {
+            // The kernel dropped data and continues with new packets.
+            Err(error) if error.raw_os_error() == Some(libc::EOVERFLOW) => Ok(0),
+            other => Ok(other?),
+        }
+    }
+}
+
+impl sat_core::tuner::TransportStream for PidStream {
+    fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        let read = self.read_available(buffer)?;
+        if read > 0 || !self.demux.wait_readable(500)? {
+            return Ok(read);
+        }
+        self.read_available(buffer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

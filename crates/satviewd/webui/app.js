@@ -6,7 +6,7 @@ const state = {
   current: null,
   player: null,
   epg: null,
-  recording: false,
+  recordings: [],
   panel: "epg",
   view: "live",
   now: new Map(),
@@ -137,6 +137,8 @@ function renderServices() {
     ui.list.appendChild(empty);
     return;
   }
+  const recordedId = state.recordings[0]?.service_id;
+  const recorded = state.services.find((service) => service.id === recordedId);
   for (const [index, service] of services.entries()) {
     const row = document.createElement("div");
     row.className = "row";
@@ -196,6 +198,31 @@ function renderServices() {
       event.stopPropagation();
       startPlayback(service);
     });
+
+    const reachable = !recorded || sameFrequency(recorded, service);
+    row.classList.toggle("unreachable", !reachable);
+    if (!reachable) row.title = `Während der Aufnahme von ${recorded.name} nicht empfangbar`;
+    const small = (text, title, action) => {
+      const button = document.createElement("button");
+      button.className = "button ghost small row-action";
+      button.textContent = text;
+      button.title = title;
+      button.setAttribute("aria-label", `${title}: ${service.name}`);
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        action();
+      });
+      return button;
+    };
+    const running = recordingOf(service);
+    const record = small("●", running ? "Aufnahme stoppen" : "Aufnehmen", () =>
+      toggleRecording(recordingOf(service), service),
+    );
+    record.classList.toggle("recording", Boolean(running));
+    badges.append(record);
+    if (service.video_type === 27) {
+      badges.append(small("▦", "Neben dem laufenden Bild zeigen", () => addPicture(service)));
+    }
 
     row.append(lcn, star, name, badges, play);
     row.addEventListener("click", () => startPlayback(service));
@@ -324,6 +351,7 @@ function stopPlayback() {
   ui.fullscreen.disabled = true;
   ui.external.disabled = !state.current;
   ui.nowPlaying.textContent = "–";
+  arrangePictures();
 }
 
 const RECONNECT_ATTEMPTS = 5;
@@ -331,14 +359,16 @@ const RECONNECT_ATTEMPTS = 5;
 async function startPlayback(service, attempt = 0) {
   if (attempt === 0 && blockedByRecording(service)) return;
   stopPlayback();
+  makeRoomFor(service);
   state.current = service;
+  showRecordButton();
   rememberChannel(service.name);
   renderServices();
   ui.external.disabled = false;
   const controller = new AbortController();
-  const player = { controller, url: null };
+  const player = { controller, url: null, tracks: {} };
   state.player = player;
-  ui.stop.disabled = false;
+  arrangePictures();
   player.loadEpg = () => {
     player.loadEpg = () => {};
     if (attempt === 0) void loadEpg(service);
@@ -363,7 +393,8 @@ async function startPlayback(service, attempt = 0) {
   message(`Verbinde mit ${service.name} …`);
 
   try {
-    await playStream(service, player);
+    if (state.status?.timeshift_hours) await playTimeshift(service, player);
+    else await playStream(service, player);
   } catch (error) {
     if (!controller.signal.aborted) message(String(error.message || error), "error");
   }
@@ -465,8 +496,7 @@ async function playStream(service, player) {
   player.interlaced = Boolean(header.video?.interlaced);
   if (header.video) startPicture(ui.video, el("picture"), player.interlaced);
   ui.overlay.classList.add("hidden");
-  ui.stop.disabled = false;
-  ui.fullscreen.disabled = false;
+  arrangePictures();
   const resolution = header.video ? `${header.video.width}×${header.video.height}` : "Radio";
   ui.nowPlaying.textContent = `${service.name} · ${resolution}`;
   if (unsupportedAudio) {
@@ -495,6 +525,7 @@ async function playStream(service, player) {
 async function playExternal() {
   if (!state.current) return;
   const id = state.current.id;
+  closeTiles();
   stopPlayback();
   if (!state.status?.player) {
     const url = new URL(`/stream/${id}`, window.location.href).href;
@@ -729,7 +760,7 @@ async function loadStatus() {
   try {
     const payload = await getJson("/api/status");
     state.status = payload;
-    showRecording(payload.recording, payload.recording_now, payload.recording_problem);
+    showRecordings(payload.recordings, payload.recording_problem);
     if (payload.conversion_problem && payload.conversion_problem !== state.conversionProblem) {
       message(`MP4: ${payload.conversion_problem}`, "warn");
     }
@@ -768,6 +799,7 @@ async function loadStatus() {
 }
 
 async function scan(mode) {
+  closeTiles();
   stopPlayback();
   try {
     await getJson(`/api/scan?mode=${mode}`, { method: "POST" });
@@ -829,7 +861,7 @@ function switchChannel(step) {
 async function shutDown() {
   const planned = state.timers.filter((timer) => timer.status === "planned").length;
   const warnings = [];
-  if (state.recording) warnings.push("Die laufende Aufnahme endet.");
+  if (state.recordings.length) warnings.push("Die laufenden Aufnahmen enden.");
   if (planned) warnings.push(`${planned} geplante Aufnahmen starten erst, wenn SAT-Viewer wieder läuft.`);
   if (!window.confirm(["SAT-Viewer beenden?", ...warnings].join("\n"))) return;
   stopPlayback();
@@ -878,8 +910,16 @@ ui.search.addEventListener("input", () => {
   renderSelection();
 });
 
-ui.stop.addEventListener("click", stopPlayback);
+ui.stop.addEventListener("click", () => {
+  closeTiles();
+  stopPlayback();
+});
 ui.live.addEventListener("click", () => {
+  if (state.player?.goLive) {
+    state.player.goLive();
+    void ui.video.play().catch(() => {});
+    return;
+  }
   const range = bufferedRange();
   if (!range) return;
   ui.video.currentTime = Math.max(range.start, range.end - 0.5);
@@ -888,7 +928,7 @@ ui.live.addEventListener("click", () => {
 ui.external.addEventListener("click", playExternal);
 ui.fullscreen.addEventListener("click", () => {
   if (document.fullscreenElement) void document.exitFullscreen();
-  else void document.querySelector(".player-frame").requestFullscreen();
+  else void pictures.box.requestFullscreen();
 });
 const playerFrame = document.querySelector(".player-frame");
 let controlsTimer = 0;
@@ -974,12 +1014,15 @@ el("guide-search").addEventListener("input", () => {
   guide.searchTimer = setTimeout(searchGuide, 300);
 });
 
-void loadServices().then(loadNow);
-void loadStatus().then(() => {
-  reportUpdate(state.status?.commit);
-  void checkQuietly(state.status?.commit);
+// The other scripts must be there.
+document.addEventListener("DOMContentLoaded", () => {
+  void loadServices().then(loadNow);
+  void loadStatus().then(() => {
+    reportUpdate(state.status?.commit);
+    void checkQuietly(state.status?.commit);
+  });
+  void loadTimers();
 });
-loadTimers();
 el("update").addEventListener("click", update);
 const statusTimer = setInterval(loadStatus, 5000);
 const nowTimer = setInterval(() => {
