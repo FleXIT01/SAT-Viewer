@@ -76,7 +76,8 @@ Die früheren Host-Optionen `--load`, `--full`, `--tbs-installer` und `--remove`
 
 ### In der VM testen
 
-Der reguläre Viewer-Start mit Tuner ist ausgesetzt. `./scripts/sat-viewer.sh --host-status` liest
+Der reguläre Start `./scripts/sat-viewer.sh` übergibt die Box an den Gast und fragt davor einmalig
+nach. `./scripts/sat-viewer.sh --host-status` liest
 den Host-Kernel und die USB-Geräteliste. Einstellungen und Aufnahmen früherer Läufe liegen im
 Datenverzeichnis `/var/lib/satviewer-vm`.
 

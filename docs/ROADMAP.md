@@ -15,7 +15,7 @@ ist.
   lokalen Browser weiter und speichert Einstellungen, Sender, Timer und Aufnahmen auf dem Host.
 - [x] Livebild, Umschalten und Aufnahme mit der TBS5580 im RAM-Gast kurz geprüft.
 - [ ] Einen gemeldeten Stillstand des Linux-Hosts beim Betrieb mit der echten TBS5580 eingrenzen.
-  Der reguläre Start mit physischer USB-Hardware ist bis dahin ausgesetzt.
+  Der Treiber läuft bis dahin nur im RAM-Gast.
 - Sendersuchlauf mit der TBS5580 auf Astra 19,2° Ost, Abgleich der gefundenen Sender mit einem bekannten
   Receiver.
 - Tuning-Parameter der Startliste gegen die NIT-Realität prüfen (FEC/Modulation/Rolloff), DiSEqC-Pfad mit
@@ -49,9 +49,9 @@ ist.
   in `timers.json`, Prüfung alle 15 Sekunden.
 - [x] Favoriten und Ausblenden von Sendern (Flags in der Senderdatenbank, bleiben beim erneuten Scan).
 - [ ] Wiederkehrende Timer (täglich/wöchentlich) und Serienaufnahmen.
-- [ ] Vollständiger EPG über mehrere Tage (EIT schedule, Table-IDs 0x50–0x5F) statt nur Present/Following;
-  braucht eine eigene Sammel- und Speicherstrategie, weil das den Tuner länger belegt.
-- [ ] Sortierung nach Bouquet, Sender umbenennen, eigene Reihenfolge.
+- [x] EPG über mehrere Tage (EIT schedule) als Tabelle, im Hintergrund gesammelt und gespeichert.
+- [x] Sender umbenennen, eigene Reihenfolge.
+- [ ] Sortierung nach Bouquet.
 
 ## M5 – Mehr Tuner, mehrere Clients
 
@@ -91,6 +91,8 @@ wird deshalb schrittweise und ohne den bestehenden Pfad zu beschädigen ergänzt
 
 - Installationspakete (`.deb`, MSI), Autostart des Daemons.
 - [x] Konfigurationsoberfläche: Reiter *Einstellungen* und `GET`/`PUT /api/config`.
-- Fehlertoleranz: automatische Neuinitialisierung nach Lock-Verlust, Wiederholversuche, Logging.
+- [x] Update-Knopf in der Oberfläche.
+- [x] Neue Verbindung nach Aussetzern während der Browserwiedergabe.
+- Fehlertoleranz bei Aufnahmen nach Lock-Verlust, Logging.
 - Lasttests des HTTP-Streamings, Speicherverbrauch bei langen Aufnahmen.
 - Lizenz final festlegen, Beitragsrichtlinien, Release-Automatisierung.

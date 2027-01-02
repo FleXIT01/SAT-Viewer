@@ -87,7 +87,7 @@ def monitor(process, log, timeout, http_port):
                         print(f"Weboberfläche über die VM-Weiterleitung nicht erreichbar: {error}", file=sys.stderr)
                         return 125
                     serving = True
-                    print(f"SAT-Viewer läuft auf http://127.0.0.1:{http_port}/ (Strg+C zum Beenden).", flush=True)
+                    print(f"SAT-Viewer läuft auf http://127.0.0.1:{http_port}/ (Beenden: Knopf in der Oberfläche oder Strg+C).", flush=True)
 
 
 def run(command, log_path, timeout, http_port):
@@ -133,7 +133,9 @@ def main():
     parser.add_argument("timeout", type=int)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    # Closing the terminal window also stops the guest properly.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, signal.default_int_handler)
     try:
         status = run(args.command, args.log, args.timeout, args.http_port)
     except KeyboardInterrupt:

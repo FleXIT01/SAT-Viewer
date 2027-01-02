@@ -69,12 +69,14 @@ class VmRunnerTest(unittest.TestCase):
             worker = threading.Thread(target=server.serve_forever)
             worker.start()
             try:
-                self.check_viewer_lifecycle(server.server_port)
+                for number in (signal.SIGTERM, signal.SIGHUP):
+                    with self.subTest(signal=number):
+                        self.check_viewer_lifecycle(server.server_port, number)
             finally:
                 server.shutdown()
                 worker.join()
 
-    def check_viewer_lifecycle(self, port):
+    def check_viewer_lifecycle(self, port, number):
         source = textwrap.dedent(r"""
             import sys
             print("SATVIEWER-VM: viewer-ready", flush=True)
@@ -93,7 +95,7 @@ class VmRunnerTest(unittest.TestCase):
                 try:
                     time.sleep(2)
                     self.assertIsNone(process.poll())
-                    process.send_signal(signal.SIGTERM)
+                    process.send_signal(number)
                     output, error = process.communicate(timeout=10)
                     self.assertEqual(process.returncode, 0, error)
                     self.assertIn("SAT-Viewer läuft", output)

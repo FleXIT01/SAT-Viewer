@@ -11,21 +11,27 @@ als Ausweichweg für Formate, die der Browser nicht kann.
 
 ## TBS5580 unter Linux
 
-Nach einem Stillstand des Linux-Hosts sind die Installation und das Laden der TBS-Treiber am Host
-gesperrt. Der reguläre Start mit Hardware bleibt ausgesetzt.
-Die Host-Prüfung liest den Kernel- und USB-Zustand, ohne eine VM zu starten:
-
 ```bash
-./scripts/sat-viewer.sh --host-status
+git clone https://github.com/FleXIT01/SAT-Viewer.git
+cd SAT-Viewer
+./scripts/sat-viewer.sh              # starten, der Browser öffnet sich von selbst
+./scripts/sat-viewer.sh --stop       # beenden, wie der Knopf „Beenden“ in der Oberfläche
+./scripts/sat-viewer.sh --install    # Eintrag im Anwendungsmenü anlegen (--uninstall entfernt ihn)
 ```
 
-Einstellungen, Senderliste, Timer und Aufnahmen aus vorherigen Läufen liegen unter
-`/var/lib/satviewer-vm`. `./scripts/sat-viewer.sh --ohne-tuner` startet die Oberfläche im
-Gast mit einem eigenen Testdatenverzeichnis.
+Der Treiber läuft nur in einer virtuellen Maschine, am Host bleibt er gesperrt. Beim Betrieb der Box am
+Host ist der Rechner früher eingefroren, die Ursache ist nicht geklärt. Deshalb fragt der erste Start einmal
+nach. Das Terminal muss offen bleiben. Der erste Start baut den Treiber und prüft ihn ohne Box, spätere
+Starts nutzen das Ergebnis, solange Kernel und Skripte gleich bleiben.
 
-Die [USB-Vorprüfung](docs/HARDWARE.md#usb-einzelgerät-testen) findet die Box unabhängig
-vom Anschluss. Der experimentelle Einzelgerätetest ist mit einem verbleibenden Risiko
-für den Host verbunden.
+- **Aufnahmen** liegen im Videoordner unter `SAT-Viewer`.
+- **Einstellungen, Senderliste und Timer** liegen unter `/var/lib/satviewer-vm-usb-test`.
+- **Updates:** Der Knopf „Nach Updates suchen“ lädt die neue Version von GitHub und startet neu. Lässt sie
+  sich nicht bauen, startet die bisherige. Die Oberfläche fragt dafür höchstens einmal am Tag bei GitHub nach,
+  solange kein Update wartet.
+
+`--host-status` liest nur den Zustand des Hosts, `--ohne-tuner` startet die Oberfläche mit eigenen Testdaten.
+Weitere Testwege stehen in der [Hardware-Dokumentation](docs/HARDWARE.md#usb-einzelgerät-testen).
 
 ## Was funktioniert
 
@@ -35,12 +41,12 @@ für den Host verbunden.
 | Sendersuchlauf | implementiert: PAT/PMT/SDT/NIT/BAT/EIT-Auswertung, LCN-Sortierung |
 | Senderdatenbank | implementiert: JSON, Zusammenführung, Suche, LCN |
 | Live-Streaming | implementiert: PID-Filter → DVR → HTTP (`/stream/<id>`, MPEG-TS) |
-| Videobild im Browser | implementiert: Remuxer MPEG-TS → fragmented MP4 (`/mse/<id>`), Wiedergabe über MSE |
+| Videobild im Browser | implementiert: Remuxer MPEG-TS → fragmented MP4 (`/mse/<id>`), Wiedergabe über MSE. Geschärfte Vergrößerung, Glättung für Halbbilder (1080i) und neue Verbindung nach Aussetzern. |
 | Zeitversetzte Browser-Wiedergabe | Pause, Zurückspulen im Live-Puffer und Rückkehr zum Live-Bild. Bis zu rund einer Minute, abhängig vom verfügbaren Browserspeicher. |
 | Aufnahme | implementiert: `.ts` auf Platte, Start und Stopp per Weboberfläche, dort höchstens vier Stunden |
-| Timer | implementiert: Anlegen aus der Senderliste oder aus dem EPG, Hintergrundprüfung alle 15 s. Ein fälliger Timer beendet Livebild und Suchlauf. |
-| EPG | implementiert: EIT-Auswertung (Present/Following) für den gewählten Sender, auch während der Wiedergabe |
-| Favoriten und Ausblenden | implementiert: Stern in der Senderliste, ausgeblendete Sender verschwinden |
+| Timer | implementiert: aus dem TV-Programm oder von Hand, mit Vor- und Nachlauf und Warnung bei Überschneidung. Ein fälliger Timer beendet Livebild und Suchlauf. |
+| EPG | implementiert: TV-Programm aller Sender als Tabelle für mehrere Tage. SAT-Viewer sammelt es, wenn der Tuner frei ist, und speichert es. |
+| Favoriten und Ausblenden | implementiert, dazu Umbenennen und eigene Reihenfolge unter *Sender ordnen* |
 | Einstellungen | implementiert: Weboberfläche und `GET`/`PUT /api/config` |
 | CI/CAM (ORF) | implementiert: Modulstatus und Senderauswahl im Modul (EN 50221, CA-PMT) über `/dev/dvb/adapterN/ca0`. Mit TBS5580, Modul (CA-ID 0x6E2) und ORF 2 HD geprüft. |
 | Weboberfläche + HTTP-API | implementiert: Player, Senderliste, EPG, Timer, Aufnahmen, Einstellungen |
@@ -106,8 +112,8 @@ satviewd record <id> --seconds=600 --out=orf1.ts
 satviewd ci                        # CI-Slot-/CAM-Status
 ```
 
-Danach im Browser `http://127.0.0.1:8230` öffnen, links einen Sender anklicken – das Bild erscheint
-im Player. Rechts neben dem Bild liegen die Reiter *Programm*, *Timer*, *Aufnahmen* und *Einstellungen*.
+Danach im Browser `http://127.0.0.1:8230` öffnen und rechts einen Sender anklicken – das Bild erscheint
+im Player. Unter dem Bild liegen die Reiter *Programm*, *Timer*, *Aufnahmen* und *Einstellungen*.
 
 Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 `~/.local/share/satviewer/channels.json` (Windows: `%APPDATA%`). Abweichende Pfade über `--config=<datei>`.
@@ -120,9 +126,11 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 | `GET /api/status` | Adapter, Frontend, Lock/SNR, CAM-Status, Player |
 | `GET /api/doctor` | Umgebungsprüfung als Textbericht (Treiber, Firmware, Geräte, Rechte) |
 | `GET /api/services?all=1` | Senderliste als JSON; ohne `all` ohne ausgeblendete Sender |
-| `POST /api/service?id=<id>&favorite=0\|1&hidden=0\|1` | Favorit/Ausblenden setzen |
+| `POST /api/services/update` | Favorit, Ausblenden, Name und Reihenfolge setzen (JSON: `ids`, `favorite`, `hidden`, `name`, `order`) |
 | `POST /api/scan?mode=stored\|config` | Sendersuchlauf auslösen und Ergebnis zurückgeben |
-| `GET /api/epg?id=<id>` | Programminformationen des Senders (Live-Abfrage über EIT, ca. 6 s) |
+| `GET /api/epg?id=<id>` | Gespeichertes Programm des Senders |
+| `POST /api/epg/refresh` | Programm aller Sender neu laden |
+| `GET /api/guide?from=<unix>&until=<unix>` | Programm aller Sender in einem Zeitraum |
 | `POST /api/play?id=<id>` | Wiedergabe im externen Player starten |
 | `GET /api/config` | Konfiguration, Pfade |
 | `PUT /api/config` | Konfiguration ersetzen (JSON-Rumpf), speichert auf Platte |
@@ -133,6 +141,9 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 | `POST /api/record/stop` | Laufende Aufnahme beenden |
 | `GET /api/recordings` | Aufnahmen im Verzeichnis mit Größe |
 | `GET /api/recordings/download?file=<name>` | Aufnahme als TS-Datei herunterladen |
+| `POST /api/recordings/delete?file=<name>` | Aufnahme löschen |
+| `POST /api/shutdown` | Streams und Aufnahmen abschließen und beenden |
+| `POST /api/update` | Beenden und neue Version laden (nur nach Start über `scripts/sat-viewer.sh`) |
 | `GET /stream/<id>` | MPEG-TS-Livestream (für mpv, VLC, jeden TS-Player) |
 | `GET /mse/<id>` | fragmented MP4 für den Browser-Player (siehe unten) |
 

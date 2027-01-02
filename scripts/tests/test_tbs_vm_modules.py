@@ -7,7 +7,7 @@ from pathlib import Path
 
 VM_SCRIPT = Path(__file__).resolve().parents[1] / "tbs-test-vm.sh"
 VIEWER_SCRIPT = VM_SCRIPT.with_name("sat-viewer.sh")
-ABI = "tbs-2ce787de-paired-v3"
+ABI = "tbs-2ce787de-paired-v4"
 
 
 class VmModulePairTest(unittest.TestCase):
@@ -71,7 +71,6 @@ class VmModulePairTest(unittest.TestCase):
             (VM_SCRIPT, ("--setup", "--usb", "--experimental-usb")),
             (VM_SCRIPT, ("--experimental-usb",)),
             (VIEWER_SCRIPT, ("--experimental-usb",)),
-            (VIEWER_SCRIPT, ()),
         ):
             with self.subTest(script=script.name):
                 result = subprocess.run(
@@ -90,6 +89,22 @@ class VmModulePairTest(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("Host-Stillstand ausgesetzt", result.stderr)
+
+    def test_menu_entry_is_valid_and_removable(self):
+        with tempfile.TemporaryDirectory() as work:
+            env = {**os.environ, "XDG_DATA_HOME": work}
+            entry = Path(work) / "applications/sat-viewer.desktop"
+            for option in ("--install", "--uninstall"):
+                result = subprocess.run(
+                    ["sh", str(VIEWER_SCRIPT), option], env=env,
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if option == "--install":
+                    text = entry.read_text()
+                    self.assertIn(f'Exec="{VIEWER_SCRIPT}" --desktop\n', text)
+                    self.assertIn(f'Exec="{VIEWER_SCRIPT}" --stop\n', text)
+            self.assertFalse(entry.exists())
 
     def test_host_status_does_not_start_viewer(self):
         result = subprocess.run(

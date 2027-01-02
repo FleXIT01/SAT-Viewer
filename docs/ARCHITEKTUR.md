@@ -97,7 +97,7 @@ Linux und Windows gleich.
 Aufbau in Schichten:
 
 - `pes`: TS-Paket → PES. Ein `PidDemuxer` führt pro PID einen eigenen Puffer, prüft den
-  Continuity-Counter (Duplikate werden verworfen) und beachtet `PES_packet_length` als Obergrenze.
+  Continuity-Counter (Duplikate werden verworfen, Pakete neben einer Lücke als beschädigt markiert) und beachtet `PES_packet_length` als Obergrenze.
   `PesAssembler` setzt PES-Köpfe zu vollständigen Zugriffseinheiten zusammen und liest PTS/DTS.
 - `avc`: Annex-B-Split in NAL-Units, SPS-Parser (Auflösung inklusive Crop), Bau von `avcC` und des
   Codec-Strings (`avc1.PPCCLL`). Keyframe ist ausschließlich eine IDR-NAL (Typ 5).
@@ -116,6 +116,11 @@ Bewusste Entscheidungen:
   puffert Samples, bis es geschrieben ist – sonst verwirft der Browser das Fragment.
 - **Schnitt an Keyframes.** Geflusht wird an einer IDR-Grenze; der letzte Keyframe bleibt Start des
   nächsten Fragments, damit kein Fragment mit einem P-Frame beginnt.
+- **Standbild statt Klötzchen.** Nach verlorenen Paketen fehlt dem Decoder die Grundlage für die folgenden
+  Bilder. Der Remuxer lässt sie bis zum nächsten Keyframe weg.
+- **Bildverbesserung im Browser.** `picture.js` zeichnet das Bild über WebGL in Bildschirmauflösung
+  (Catmull-Rom mit Nachschärfung, abschaltbar). Bei Sendern mit `frame_mbs_only_flag = 0` mischt es davor die
+  Zeilen, die ein Kammmuster zeigen.
 - **Eigenes Transportformat.** Die Antwort auf `/mse/<id>` beginnt mit einer JSON-Kopfzeile (Mime-Typ je
   Track, Auflösung, Base64-kodiertes Init-Segment), gefolgt von Frames
   `[u8 Track][u32 Länge][Nutzlast]` (Track 0 = Video, 1 = Audio). Kein Container, kein Multiplexing –
@@ -131,10 +136,9 @@ Bewusste Entscheidungen:
 - Die Weboberfläche (`crates/satviewd/webui`, als `include_str!` im Binary) besteht aus einer Seite mit
   Player, Senderliste und vier Reitern (Programm, Timer, Aufnahmen, Einstellungen). Kein Build-Schritt,
   kein Framework.
-- `GET /api/epg?id=` fährt den Sender für rund sechs Sekunden an und liest EIT (Present/Following,
-  Table-IDs 0x4E–0x6F). Weil das den Tuner belegt, läuft es unter demselben `Mutex` wie Wiedergabe und
-  Aufnahme. Läuft bereits ein Sender desselben Transponders, liest die Route dessen EIT parallel mit,
-  sonst antwortet sie bei belegtem Tuner mit 409. Die Oberfläche lädt das EPG nach dem Bild.
+- Das EPG liegt in `epg.json`. Ein Thread sammelt es je Transponder (EIT, Table-IDs 0x4E–0x6F), wenn der
+  Tuner eine Minute frei war, und gibt ihn sofort ab, sobald ihn jemand braucht. Transponder mit Favoriten
+  kommen zuerst. Während der Wiedergabe liest er den eingestellten Transponder mit.
 - Timer liegen als JSON in `timers.json`; ein Thread prüft alle 15 Sekunden, startet fällige Aufnahmen und
   schreibt den Status zurück (`geplant`, `läuft`, `fertig`, `fehler`).
 - Ein fälliger Timer beendet Livestreams und Suchläufe. Eine manuelle Aufnahme behält den Tuner, der Timer

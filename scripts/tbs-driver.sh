@@ -462,6 +462,13 @@ cat > tbs5580.patch <<'SATVIEWER_PATCH'
 SATVIEWER_PATCH
 patch -l -p0 -i tbs5580.patch
 
+# 8 x 4 KiB hold only about 5 ms of a transponder. Short delays then lose packets.
+sed -i -e '/\.type = USB_BULK,/,/buffersize/{s/\.count = 8,/.count = 10,/;s/\.buffersize = 4096,/.buffersize = 188 * 512,/}' tbs5580.c
+if ! grep -q 'count = 10,' tbs5580.c || ! grep -q 'buffersize = 188 \* 512,' tbs5580.c; then
+    echo "tbs5580.c: USB-Puffer nicht gefunden" >&2
+    exit 1
+fi
+
 echo "si2183: wird mitgebaut (mit Anpassung fuer den Kernel-Baum)"
 cp "$FRONT/si2183.c" "$FRONT/si2183.h" .
 cat > si2183-kernel7.patch <<'SATVIEWER_PATCH'
@@ -659,7 +666,7 @@ patch -l -p0 -i dvb-usb-dvb.patch
 
 # Validate that the initramfs contains the two modules built against one private DVB-USB ABI.
 for source in tbs5580.c dvb-usb-init.c; do
-    printf '\nMODULE_INFO(satviewer_dvb_usb_abi, "tbs-2ce787de-paired-v3");\n' >> "$source"
+    printf '\nMODULE_INFO(satviewer_dvb_usb_abi, "tbs-2ce787de-paired-v4");\n' >> "$source"
 done
 
 echo "ccflags-y := -I$KO -I$USB -I$FRONT -I$TUNER -include linux/version.h" >> Makefile

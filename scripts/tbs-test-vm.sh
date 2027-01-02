@@ -21,11 +21,15 @@
 set -eu
 
 TBS_MODULES="si2183 si2157 av201x dvb_usb dvb_usb_tbs5580"
-TBS_DVB_USB_ABI="tbs-2ce787de-paired-v3"
+TBS_DVB_USB_ABI="tbs-2ce787de-paired-v4"
 TBS_FIRMWARE="dvb-usb-id5580.fw dvb-demod-si2183-b60-01.fw"
 MODE=run
 SETUP=0
 USB_TEST=0
+USB_CONFIRMED=0
+RECORDINGS_DIR=""
+UPDATER=""
+CACHE_ROOT=/var/cache/satviewer
 VFIO_CONTROLLER=""
 KEEP=0
 KERNEL=""
@@ -104,6 +108,8 @@ for argument in "$@"; do
         --print) MODE=print ;;
         --setup) SETUP=1 ;;
         --usb-test) USB_TEST=1 ;;
+        # The caller already asked the user to hand the box to the guest.
+        --usb-confirmed) USB_TEST=1; USB_CONFIRMED=1 ;;
         --usb|--experimental-usb)
             fail "Physische USB-Durchreichung nach einem Host-Stillstand ausgesetzt. Der Test ohne USB bleibt verfügbar." ;;
         --experimental-vfio=*) VFIO_CONTROLLER="${argument#*=}"; [ -n "$VFIO_CONTROLLER" ] || fail "PCI-Adresse fehlt." ;;
@@ -112,6 +118,9 @@ for argument in "$@"; do
         --kvm) KVM=1 ;;
         --viewer=*) VIEWER="${argument#*=}" ;;
         --state-dir=*) STATE_DIR="${argument#*=}" ;;
+        # The caller loads a new version when this script exits with status 10.
+        --updater) UPDATER=1 ;;
+        --recordings-dir=*) RECORDINGS_DIR="${argument#*=}" ;;
         --web-port=*) WEB_PORT="${argument#*=}" ;;
         --timeout=*) RUN_TIMEOUT="${argument#*=}" ;;
         --release=*) RELEASE="${argument#*=}" ;;
@@ -170,7 +179,7 @@ if [ "$USB_TEST" = 1 ]; then
         exit 0
     fi
     if [ "$MODE" = run ]; then
-        [ -t 0 ] || fail "Der USB-Test benötigt ein interaktives Terminal."
+        [ "$USB_CONFIRMED" = 1 ] || [ -t 0 ] || fail "Der USB-Test benötigt ein interaktives Terminal."
         [ -r "$usb_node" ] && [ -w "$usb_node" ] || fail "Für den USB-Test fehlt Zugriff auf $usb_node."
     fi
 fi
@@ -252,6 +261,7 @@ setup_and_test() {
     trap 'rm -rf -- "$setup_dir"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    trap 'exit 129' HUP
 
     if [ ! -r "$MODULES_DIR/modules.dep.bin" ]; then
         [ -d "$MODULES_DIR" ] || fail "Kein Modulbaum für $RELEASE: $MODULES_DIR"
@@ -260,6 +270,11 @@ setup_and_test() {
         MODULE_ROOT="$setup_dir/modules"
         depmod -b "$MODULE_ROOT" "$RELEASE"
     fi
+
+    driver="$(dirname "$0")/tbs-driver.sh"
+    # Any change of the kernel file or the scripts leads to a new build and test.
+    fingerprint="$({ sha256sum < "$KERNEL"; cat "$driver" "$0" "$runner"; } | sha256sum | cut -c1-16)"
+    cache="$CACHE_ROOT/$RELEASE-$fingerprint"
 
     build_needed=0
     if ! paired_dvb_modules; then
@@ -286,10 +301,13 @@ setup_and_test() {
             set -- "$@" "linux-headers-$RELEASE"
         fi
         install_packages "$@"
-        echo "Baue den TBS5580-Treiber und seinen DVB-USB-Kern gemeinsam für $RELEASE."
-        driver="$(dirname "$0")/tbs-driver.sh"
-        sh "$driver" --build-only="$setup_dir/build" --module-root="$MODULE_ROOT" \
-            --release="$RELEASE" --kernel-build="$MODULES_DIR/build"
+        if [ ! -f "$cache/complete" ]; then
+            echo "Baue den TBS5580-Treiber und seinen DVB-USB-Kern gemeinsam für $RELEASE."
+            sh "$driver" --build-only="$setup_dir/build" --module-root="$MODULE_ROOT" \
+                --release="$RELEASE" --kernel-build="$MODULES_DIR/build"
+            rm -rf -- "$cache"
+            (umask 022; mkdir -p -- "$cache"; cp -- "$setup_dir/build/modules/"*.ko "$cache/"; touch "$cache/complete")
+        fi
         if [ "$MODULE_ROOT" != "$setup_dir/modules" ]; then
             mkdir -p "$setup_dir/modules/lib/modules"
             cp -a --reflink=auto -- "$MODULES_DIR" "$setup_dir/modules/lib/modules/"
@@ -297,7 +315,7 @@ setup_and_test() {
         fi
         module_updates="$MODULE_ROOT/lib/modules/$RELEASE/updates/satviewer-tbs"
         mkdir -p "$module_updates"
-        cp -- "$setup_dir/build/modules/"*.ko "$module_updates/"
+        cp -- "$cache/"*.ko "$module_updates/"
         # A host may already have an older TBS module in extra/ or a stock
         # DVB-USB core in kernel/. Prefer the freshly built guest modules.
         printf 'search updates/satviewer-tbs updates built-in\n' > "$setup_dir/depmod.conf"
@@ -340,15 +358,29 @@ setup_and_test() {
     if [ -n "$FIRMWARE_ROOT" ]; then
         set -- "$@" --firmware-root="$FIRMWARE_ROOT"
     fi
-    echo "Starte VM-Test ohne USB."
-    sh "$0" "$@"
+    # The same kernel, scripts and drivers passed this test before.
+    if [ -f "$cache/tested" ]; then
+        echo "Treiber und Kernel sind bereits ohne USB geprüft."
+    else
+        echo "Starte VM-Test ohne USB."
+        sh "$0" "$@"
+        if [ -d "$cache" ]; then
+            touch "$cache/tested"
+        fi
+    fi
     if [ -n "$VIEWER" ]; then
         set -- "$@" --viewer="$VIEWER" --state-dir="$STATE_DIR" --web-port="$WEB_PORT"
+        if [ -n "$RECORDINGS_DIR" ]; then
+            set -- "$@" --recordings-dir="$RECORDINGS_DIR"
+        fi
+        [ -z "$UPDATER" ] || set -- "$@" --updater
     fi
     if [ -n "$VFIO_CONTROLLER" ]; then
         sh "$0" "$@" --experimental-vfio="$VFIO_CONTROLLER"
     elif [ "$USB_TEST" = 1 ]; then
-        sh "$0" "$@" --usb-test
+        usb_option=--usb-test
+        [ "$USB_CONFIRMED" = 0 ] || usb_option=--usb-confirmed
+        sh "$0" "$@" "$usb_option"
     elif [ -n "$VIEWER" ]; then
         sh "$0" "$@"
     fi
@@ -396,7 +428,7 @@ viewer_mode=0
 if [ -n "$VIEWER" ]; then
     viewer_mode=1
     modules="$modules virtio_pci virtio_net 9pnet_virtio 9p"
-    for applet in ip wget sync umount; do
+    for applet in ip wget sync umount mkdir; do
         printf '%s\n' "$applets" | grep -qx "$applet" ||
             fail "Diese BusyBox enthält $applet nicht. Installiere busybox-static."
     done
@@ -435,12 +467,23 @@ if [ "$viewer_mode" = 1 ]; then
         [ "$STATE_DIR" != / ] || fail "Das Datenverzeichnis darf nicht das Wurzelverzeichnis sein."
         exec 9>"$STATE_DIR/.satviewer.lock"
         flock -n 9 || fail "SAT-Viewer nutzt dieses Datenverzeichnis bereits."
+        # Earlier versions kept recordings where only root can read them.
+        for file in "$STATE_DIR"/data/satviewer/recordings/*.ts; do
+            [ -n "$RECORDINGS_DIR" ] && [ -f "$file" ] || continue
+            chmod 0644 "$file"
+            mv -n -- "$file" "$RECORDINGS_DIR/"
+        done
     fi
     share_path="$(printf '%s\n' "$STATE_DIR" | sed 's/,/,,/g')"
     set -- "$@" \
         -netdev "user,id=sat-net,restrict=on,hostfwd=tcp:127.0.0.1:$WEB_PORT-10.0.2.15:8230" \
         -device virtio-net-pci,netdev=sat-net \
         -virtfs "local,path=$share_path,mount_tag=sat-data,security_model=mapped-xattr"
+    if [ -n "$RECORDINGS_DIR" ]; then
+        [ -d "$RECORDINGS_DIR" ] || fail "Aufnahmeordner fehlt: $RECORDINGS_DIR"
+        # Mapped files never get special modes, and the desktop user can read them.
+        set -- "$@" -virtfs "local,path=$(printf '%s\n' "$RECORDINGS_DIR" | sed 's/,/,,/g'),mount_tag=sat-recordings,security_model=mapped-xattr,fmode=0644,dmode=0755"
+    fi
 fi
 if [ "$MODE" = print ]; then
     printf 'QEMU-Argumente (eines pro Zeile):\n'
@@ -461,6 +504,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 mkdir -p "$stage/bin" "$stage/dev" "$stage/proc" "$stage/sys" "$stage/lib/modules/$RELEASE" "$stage/lib/firmware"
 copy_file() {
@@ -507,7 +551,7 @@ if [ "$viewer_mode" = 1 ]; then
         touch "$stage/run/satviewer-tuner-guest"
     fi
     mkdir -p "$stage/state"
-    for applet in ip wget sync umount; do
+    for applet in ip wget sync umount mkdir; do
         ln -s busybox "$stage/bin/$applet"
     done
 fi
@@ -539,8 +583,8 @@ depmod -b "$stage" "$RELEASE"
 [ -r "$stage/lib/modules/$RELEASE/modules.dep.bin" ] || fail "Modulindex für den Gast konnte nicht erzeugt werden."
 
 {
-    printf '#!/bin/sh\nexpected_release=%s\nmodules="%s"\nhas_tuner=%s\nviewer=%s\n' \
-        "$RELEASE" "$modules" "$has_tuner" "$viewer_mode"
+    printf '#!/bin/sh\nexpected_release=%s\nmodules="%s"\nhas_tuner=%s\nviewer=%s\nrecordings=%s\nupdater=%s\n' \
+        "$RELEASE" "$modules" "$has_tuner" "$viewer_mode" "${RECORDINGS_DIR:+1}" "$UPDATER"
     cat <<'GUEST'
 export PATH=/bin
 report() {
@@ -590,6 +634,11 @@ serve_viewer() {
     mount -t 9p -o trans=virtio,version=9p2000.L sat-data /state || return 1
     ip link set lo up && ip addr add 10.0.2.15/24 dev eth0 && ip link set eth0 up || return 1
     export XDG_CONFIG_HOME=/state/config XDG_DATA_HOME=/state/data
+    [ -z "$updater" ] || export SATVIEWER_UPDATER=1
+    if [ -n "$recordings" ]; then
+        mkdir -p /state/data/satviewer/recordings &&
+            mount -t 9p -o trans=virtio,version=9p2000.L sat-recordings /state/data/satviewer/recordings || return 1
+    fi
     if [ ! -f "$XDG_CONFIG_HOME/satviewer/config.json" ]; then
         satviewd config --frontend=1 >/dev/null || return 1
     fi
@@ -616,11 +665,20 @@ serve_viewer() {
         done
     ) </dev/console &
     console_pid=$!
-    wait "$viewer_pid" || true
+    # The viewer ends with status 0 when the user closes it in the browser.
+    viewer_status=0
+    wait "$viewer_pid" || viewer_status=$?
     kill "$console_pid" 2>/dev/null || true
     sync
+    if [ -n "$recordings" ]; then
+        umount /state/data/satviewer/recordings || return 1
+    fi
     umount /state || return 1
-    [ -f /viewer-stopping ]
+    if [ "$viewer_status" = 10 ]; then
+        report update-requested
+        return 0
+    fi
+    [ "$viewer_status" = 0 ] || [ -f /viewer-stopping ]
 }
 
 if test_modules && { [ "$viewer" = 0 ] || serve_viewer; }; then
@@ -644,10 +702,12 @@ fi
 if [ -n "$VFIO_CONTROLLER" ]; then
     check_controller
 elif [ "$USB_TEST" = 1 ]; then
-    echo "Der frühere Host-Stillstand ist ungeklärt. QEMU kann die Box beim Beenden zurücksetzen." >&2
-    printf 'TBS5580 jetzt an die VM übergeben? Zum Start TEST eingeben: ' >&2
-    read -r answer
-    [ "$answer" = TEST ] || fail "USB-Test abgebrochen."
+    if [ "$USB_CONFIRMED" = 0 ]; then
+        echo "Der frühere Host-Stillstand ist ungeklärt. QEMU kann die Box beim Beenden zurücksetzen." >&2
+        printf 'TBS5580 jetzt an die VM übergeben? Zum Start TEST eingeben: ' >&2
+        read -r answer
+        [ "$answer" = TEST ] || fail "USB-Test abgebrochen."
+    fi
     [ "$(check_usb_device)" = "$usb_node" ] || fail "USB-Gerät hat sich geändert."
 fi
 vm_status=0
@@ -682,4 +742,7 @@ if [ "$has_tuner" = 1 ]; then
     echo "DVB-S/S2-Frontend im Gast: /dev/dvb/adapter0/frontend1"
 else
     echo "Alle Module im Gast geladen. USB-Durchreichung war deaktiviert."
+fi
+if printf '%s\n' "$records" | grep -qx "update-requested"; then
+    exit 10
 fi
