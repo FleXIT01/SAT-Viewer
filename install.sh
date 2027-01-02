@@ -35,13 +35,20 @@ main() {
         mkdir -p "$(dirname "$target")"
         git clone --branch main "$source" "$target"
     fi
+    echo "Baue Programm und Treiber. Das dauert einige Minuten und braucht dein Passwort."
+    # sudo reads the password from the terminal, not from this pipe.
+    "$target/scripts/sat-viewer.sh" --prepare </dev/null
     # On Windows, install.ps1 creates the shortcuts.
-    if ! grep -qi microsoft /proc/sys/kernel/osrelease; then
-        "$target/scripts/sat-viewer.sh" --install
-        echo
-        echo "Fertig. Du findest SAT-Viewer im Anwendungsmenü."
+    if grep -qi microsoft /proc/sys/kernel/osrelease; then
+        return 0
     fi
-    echo "Der erste Start dauert einige Minuten, weil er Programm und Treiber baut."
+    "$target/scripts/sat-viewer.sh" --install
+    echo
+    echo "Fertig. Du findest SAT-Viewer im Anwendungsmenü."
+    if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+        echo "SAT-Viewer startet jetzt. Dieses Terminal kannst du schließen."
+        setsid "$target/scripts/sat-viewer.sh" --desktop >/dev/null 2>&1 </dev/null &
+    fi
 }
 
 main

@@ -13,7 +13,8 @@ als Ausweichweg für Formate, die der Browser nicht kann.
 
 ### Linux (Ubuntu ab 24.04, Linux Mint ab 22, Debian ab 13)
 
-Diesen Befehl ins Terminal einfügen. Er braucht dein Passwort und legt SAT-Viewer im Anwendungsmenü an:
+Diesen Befehl einmal ins Terminal einfügen. Er braucht dein Passwort, baut Programm und Treiber, legt
+SAT-Viewer im Anwendungsmenü an und startet es:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/FleXIT01/SAT-Viewer/main/install.sh | sh
@@ -44,7 +45,9 @@ Es darf nur eine TBS5580 angesteckt sein.
 
 Der Treiber läuft nur in einer virtuellen Maschine, am Host bleibt er gesperrt. Beim Betrieb der Box am
 Host ist der Rechner früher eingefroren, die Ursache ist nicht geklärt. Deshalb fragt der erste Start einmal
-nach. Das Terminal muss offen bleiben. Der erste Start baut den Treiber und prüft ihn ohne Box, spätere
+nach. Beim Start über das Anwendungsmenü erscheinen Fortschritt, Passwortabfrage und Fehler in Fenstern,
+ein Terminal ist nicht nötig. Das Protokoll liegt unter `~/.cache/satviewer/start.log`. Aus einem Terminal
+gestartet, muss dieses offen bleiben. Der erste Start baut den Treiber und prüft ihn ohne Box, spätere
 Starts nutzen das Ergebnis, solange Kernel und Skripte gleich bleiben.
 
 - **Aufnahmen** liegen im Videoordner unter `SAT-Viewer`, unter Windows im Videoordner von Ubuntu. Die

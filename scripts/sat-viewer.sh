@@ -3,6 +3,8 @@
 #
 #   ./scripts/sat-viewer.sh              starten und die Oberfläche im Browser öffnen
 #   ./scripts/sat-viewer.sh --stop       beenden
+#   ./scripts/sat-viewer.sh --desktop    ohne Terminal starten, mit Fenstern für Fortschritt und Passwort
+#   ./scripts/sat-viewer.sh --prepare    Werkzeuge installieren, Programm und Treiber vorab bauen
 #   ./scripts/sat-viewer.sh --install    Eintrag im Anwendungsmenü anlegen
 #   ./scripts/sat-viewer.sh --uninstall  Eintrag wieder entfernen
 #   ./scripts/sat-viewer.sh --host-status | --ohne-tuner | --usb-test
@@ -11,7 +13,10 @@ set -eu
 repo="$(cd "$(dirname "$0")/.." && pwd -P)"
 url=http://127.0.0.1:8230
 cargo=cargo
-usage="Aufruf: $0 [--stop | --install | --uninstall | --host-status | --ohne-tuner | --usb-test]"
+risk="SAT-Viewer übergibt die TBS5580 an eine virtuelle Maschine.
+Früher ist der Rechner beim Betrieb der Box eingefroren. Die Ursache ist nicht geklärt.
+Speichere vor dem ersten Start offene Arbeit."
+usage="Aufruf: $0 [--stop | --desktop | --prepare | --install | --uninstall | --host-status | --ohne-tuner | --usb-test]"
 desktop_file="${XDG_DATA_HOME:-$HOME/.local/share}/applications/sat-viewer.desktop"
 consent="${XDG_CONFIG_HOME:-$HOME/.config}/satviewer/box-an-vm-uebergeben"
 
@@ -42,6 +47,15 @@ open_browser() {
         return
     fi
     xdg-open "$url/" >/dev/null 2>&1 || echo "Öffne $url/ im Browser."
+}
+
+# Without a terminal, the desktop asks for the password in its own window.
+as_root() {
+    if [ -n "${SATVIEWER_GUI:-}" ]; then
+        pkexec "$@"
+    else
+        sudo "$@"
+    fi
 }
 
 open_browser_when_ready() {
@@ -94,12 +108,16 @@ install_build_tools() {
     command -v python3 >/dev/null 2>&1 || set -- "$@" python3
     command -v curl >/dev/null 2>&1 || set -- "$@" curl
     command -v modinfo >/dev/null 2>&1 || set -- "$@" kmod
+    if [ "$mode" = --prepare ] && ! in_wsl; then
+        command -v zenity >/dev/null 2>&1 || set -- "$@" zenity
+        command -v pkexec >/dev/null 2>&1 || set -- "$@" pkexec
+    fi
     if ! find_rust; then
         command -v apt-get >/dev/null 2>&1 || {
             echo "SAT-Viewer braucht Rust ab Version 1.77." >&2
             return 1
         }
-        sudo apt-get update
+        as_root apt-get update
         rust=""
         for suffix in "" -1.97 -1.91 -1.89 -1.85 -1.84 -1.83 -1.82 -1.81 -1.80; do
             version="$(apt-cache policy "rustc$suffix" | sed -n 's/^  Candidate: 1\.\([0-9]*\)\..*/\1/p')"
@@ -117,7 +135,7 @@ install_build_tools() {
     fi
     [ "$#" -gt 0 ] || return 0
     echo "Installiere fehlende Werkzeuge: $*"
-    sudo apt-get install -y --no-remove "$@"
+    as_root apt-get install -y --no-remove "$@"
     find_rust
 }
 
@@ -127,9 +145,7 @@ ask_once() {
         echo "Der erste Start braucht ein Terminal für eine Rückfrage." >&2
         exit 1
     fi
-    echo "SAT-Viewer übergibt die TBS5580 an eine virtuelle Maschine."
-    echo "Früher ist der Rechner beim Betrieb der Box eingefroren. Die Ursache ist nicht geklärt."
-    echo "Speichere vor dem ersten Start offene Arbeit."
+    echo "$risk"
     printf 'Einverstanden? Diese Frage kommt nur einmal. JA eingeben: '
     read -r answer
     if [ "$answer" != JA ]; then
@@ -140,22 +156,127 @@ ask_once() {
     : > "$consent"
 }
 
+can_use_windows() {
+    command -v zenity >/dev/null 2>&1 && command -v pkexec >/dev/null 2>&1
+}
+
+write_desktop_entry() {
+    mkdir -p "$(dirname "$desktop_file")"
+    # Inside quotes, desktop files escape these characters twice.
+    program="$(printf '%s' "$repo/scripts/sat-viewer.sh" | sed 's/[\\"`$]/\\\\&/g; s/%/%%/g')"
+    terminal=true
+    ! can_use_windows || terminal=false
+    cat > "$desktop_file" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=SAT-Viewer
+Comment=Satellitenfernsehen mit der TBS5580
+Exec="$program" --desktop
+Icon=video-television
+Terminal=$terminal
+Categories=AudioVideo;Video;TV;
+Actions=stop;
+
+[Desktop Action stop]
+Name=Beenden
+Exec="$program" --stop
+DESKTOP
+    # Show the entry without a new login.
+    update-desktop-database "$(dirname "$desktop_file")" 2>/dev/null || true
+}
+
+# Entries of earlier versions opened a terminal.
+renew_desktop_entry() {
+    if can_use_windows && grep -qxF 'Terminal=true' "$desktop_file" 2>/dev/null &&
+        grep -qF "$repo/scripts/sat-viewer.sh" "$desktop_file"; then
+        write_desktop_entry
+    fi
+}
+
+# Translates the log of a start into one line for the progress window.
+current_step() {
+    awk '
+        /nicht angesteckt/ { step = "Bitte die TBS-Box anstecken und einschalten." }
+        /^Installiere fehlende/ { step = "Fehlende Programme werden installiert …" }
+        /^TBS5580 gefunden/ { step = "TBS-Box gefunden." }
+        /^Baue SAT-Viewer/ { step = "Das Programm wird gebaut …" }
+        /braucht SAT-Viewer dein Passwort/ { step = "Bitte gib dein Passwort ein." }
+        /Voraussetzungen einrichten/ { step = "Der Start wird vorbereitet …" }
+        /^Baue den TBS5580-Treiber/ { step = "Der Treiber wird gebaut. Das dauert einige Minuten …" }
+        /^Starte VM-Test/ { step = "Der Treiber wird geprüft …" }
+        /^TBS5580: .*keine gebundene/ { if (step ~ /vorbereitet|geprüft|gebaut …/) step = "Die TBS-Box startet …" }
+        END { print step ? step : "SAT-Viewer startet …" }
+    ' "$log"
+}
+
+started() {
+    grep -q '^SAT-Viewer läuft auf' "$log"
+}
+
+start_from_desktop() {
+    if request /; then
+        open_browser
+        exit 0
+    fi
+    if ! can_use_windows; then
+        if [ -t 0 ]; then
+            exec "$0"
+        fi
+        echo "Für den Start ohne Terminal fehlt zenity oder pkexec." >&2
+        exit 1
+    fi
+    title="--title=SAT-Viewer"
+    cache="${XDG_CACHE_HOME:-$HOME/.cache}/satviewer"
+    log="$cache/start.log"
+    mkdir -p "$cache"
+    exec 8>"$cache/start.lock"
+    if ! flock -n 8; then
+        zenity --info "$title" --timeout=5 --text="SAT-Viewer startet gerade. Der Browser öffnet sich von selbst." || true
+        exit 0
+    fi
+    if [ ! -f "$consent" ]; then
+        zenity --question "$title" --width=420 --ok-label=Starten --cancel-label=Abbrechen \
+            --text="$risk
+
+Diese Frage kommt nur einmal." || exit 0
+        mkdir -p "$(dirname "$consent")"
+        : > "$consent"
+    fi
+    : > "$log"
+    SATVIEWER_GUI=1 "$0" > "$log" 2>&1 </dev/null 8>&- &
+    child=$!
+    if ! while kill -0 "$child" 2>/dev/null && ! started; do
+        printf '# %s\n' "$(current_step)" 2>/dev/null || break
+        sleep 1
+    done | zenity --progress "$title" --width=420 --pulsate --auto-close --text="SAT-Viewer startet …"; then
+        # Once the virtual machine is starting, closing the window only hides it.
+        if ! started && ! grep -q 'Voraussetzungen einrichten' "$log"; then
+            kill "$child" 2>/dev/null || true
+            exit 0
+        fi
+    fi
+    status=0
+    wait "$child" || status=$?
+    # pkexec returns 126 if the user closes the password window.
+    if [ "$status" != 0 ] && [ "$status" != 126 ]; then
+        zenity --error "$title" --width=520 --no-markup \
+            --text="SAT-Viewer wurde mit einem Fehler beendet.
+
+$(tail -n 6 "$log" | cut -c 1-300)
+
+Protokoll: $log" || true
+    fi
+    exit "$status"
+}
+
 mode="${1:-start}"
 # Set while restarting after an update.
 updated_from="${SATVIEWER_UPDATED_FROM:-}"
 unset SATVIEWER_UPDATED_FROM
 case "$mode" in
     start|--ohne-tuner|--usb-test|--experimental-vfio=*) ;;
-    --desktop)
-        # Keep the window open after an error. Ctrl+C only ends the viewer.
-        trap : INT
-        status=0
-        "$0" || status=$?
-        if [ "$status" != 0 ]; then
-            printf '\nSAT-Viewer wurde mit einem Fehler beendet. Enter schließt das Fenster. '
-            read -r _ || true
-        fi
-        exit "$status" ;;
+    --desktop) start_from_desktop ;;
+    --prepare) ;;
     --stop)
         if ! request /; then
             echo "SAT-Viewer läuft nicht."
@@ -167,26 +288,7 @@ case "$mode" in
         fi
         exit 0 ;;
     --install)
-        mkdir -p "$(dirname "$desktop_file")"
-        # Inside quotes, desktop files escape these characters twice.
-        program="$(printf '%s' "$repo/scripts/sat-viewer.sh" | sed 's/[\\"`$]/\\\\&/g; s/%/%%/g')"
-        cat > "$desktop_file" <<DESKTOP
-[Desktop Entry]
-Type=Application
-Name=SAT-Viewer
-Comment=Satellitenfernsehen mit der TBS5580
-Exec="$program" --desktop
-Icon=video-television
-Terminal=true
-Categories=AudioVideo;Video;TV;
-Actions=stop;
-
-[Desktop Action stop]
-Name=Beenden
-Exec="$program" --stop
-DESKTOP
-        # Show the entry without a new login.
-        update-desktop-database "$(dirname "$desktop_file")" 2>/dev/null || true
+        write_desktop_entry
         echo "SAT-Viewer steht jetzt im Anwendungsmenü: $desktop_file"
         exit 0 ;;
     --uninstall)
@@ -224,7 +326,8 @@ run() {
         echo "Starte $0 als normaler Benutzer. Das Skript fragt bei Bedarf nach sudo." >&2
         return 1
     fi
-    if request /; then
+    renew_desktop_entry
+    if [ "$mode" != --prepare ] && request /; then
         echo "SAT-Viewer läuft bereits."
         open_browser
         return 0
@@ -244,6 +347,7 @@ run() {
             mkdir -p "$recordings"
             echo "Aufnahmen: $recordings"
             set -- --usb-confirmed --state-dir=/var/lib/satviewer-vm-usb-test --recordings-dir="$recordings" ;;
+        --prepare) ;;
         --ohne-tuner) set -- --state-dir=/var/lib/satviewer-vm-demo ;;
         --usb-test)
             "$repo/scripts/tbs-test-vm.sh" --check --usb-test
@@ -262,13 +366,18 @@ run() {
         build
     fi
     echo "Für die virtuelle Maschine braucht SAT-Viewer dein Passwort."
-    sudo -v
+    [ -n "${SATVIEWER_GUI:-}" ] || sudo -v
+    if [ "$mode" = --prepare ]; then
+        # Builds the driver and tests it in a virtual machine without the box.
+        as_root "$repo/scripts/tbs-test-vm.sh" --setup
+        return 0
+    fi
     # After an update, the open page reloads by itself.
     if [ "$mode" = start ] && [ -z "$updated_from" ]; then
         open_browser_when_ready "$$" &
     fi
     status=0
-    sudo "$repo/scripts/tbs-test-vm.sh" --setup "$@" --updater --viewer="$repo/target/release/satviewd" ||
+    as_root "$repo/scripts/tbs-test-vm.sh" --setup "$@" --updater --viewer="$repo/target/release/satviewd" ||
         status=$?
     if [ "$status" = 10 ]; then
         update
