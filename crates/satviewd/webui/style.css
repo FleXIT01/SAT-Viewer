@@ -133,6 +133,17 @@ input[type="search"] {
   font-size: 12px;
 }
 
+.updating {
+  max-width: 34rem;
+  margin: 15vh auto;
+  padding: 0 1rem;
+  text-align: center;
+}
+
+.updating progress {
+  width: 100%;
+}
+
 .button.recording {
   border-color: #e5484d;
   color: #ff8a8a;

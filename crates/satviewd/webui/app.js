@@ -966,7 +966,10 @@ el("guide-search").addEventListener("input", () => {
 });
 
 void loadServices().then(loadNow);
-void loadStatus().then(() => checkQuietly(state.status?.commit));
+void loadStatus().then(() => {
+  reportUpdate(state.status?.commit);
+  void checkQuietly(state.status?.commit);
+});
 loadTimers();
 el("update").addEventListener("click", update);
 const statusTimer = setInterval(loadStatus, 5000);
@@ -975,4 +978,5 @@ const nowTimer = setInterval(() => {
   if (state.view === "guide") void loadGuide();
   if (state.panel === "timers") void loadTimers();
   if (state.panel === "recordings") void loadRecordings();
+  void checkQuietly(state.status?.commit);
 }, 30000);

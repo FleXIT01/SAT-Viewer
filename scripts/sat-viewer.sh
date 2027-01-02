@@ -208,9 +208,14 @@ renew_desktop_entry() {
     fi
 }
 
+title="--title=SAT-Viewer"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/satviewer"
+log="$cache/start.log"
+
 # Translates the log of a start into one line for the progress window.
 current_step() {
     awk '
+        /^Lade die neue Version/ { step = "Die neue Version wird geladen …" }
         /nicht angesteckt/ { step = "Bitte die TBS-Box anstecken und einschalten." }
         /^Installiere fehlende/ { step = "Fehlende Programme werden installiert …" }
         /^TBS5580 gefunden/ { step = "TBS-Box gefunden." }
@@ -225,7 +230,20 @@ current_step() {
 }
 
 started() {
-    grep -q '^SAT-Viewer läuft auf' "$log"
+    # After an update, only the new start counts.
+    awk '
+        /^Lade die neue Version/ { started = 0 }
+        /^SAT-Viewer läuft auf/ { started = 1 }
+        END { exit !started }
+    ' "$log"
+}
+
+# Shows the progress of a start until it is done. Fails if the user closes the window.
+show_progress() {
+    while kill -0 "$1" 2>/dev/null && ! started; do
+        printf '# %s\n' "$(current_step)" 2>/dev/null || break
+        sleep 1
+    done | zenity --progress "$title" --width=420 --pulsate --auto-close --text="$2"
 }
 
 start_from_desktop() {
@@ -241,9 +259,6 @@ start_from_desktop() {
         echo "Für den Start ohne Terminal fehlt zenity oder pkexec." >&2
         exit 1
     fi
-    title="--title=SAT-Viewer"
-    cache="${XDG_CACHE_HOME:-$HOME/.cache}/satviewer"
-    log="$cache/start.log"
     mkdir -p "$cache"
     exec 8>"$cache/start.lock"
     if ! flock -n 8; then
@@ -261,10 +276,7 @@ Diese Frage kommt nur einmal." || exit 0
     : > "$log"
     SATVIEWER_GUI=1 "$0" > "$log" 2>&1 </dev/null 8>&- &
     child=$!
-    if ! while kill -0 "$child" 2>/dev/null && ! started; do
-        printf '# %s\n' "$(current_step)" 2>/dev/null || break
-        sleep 1
-    done | zenity --progress "$title" --width=420 --pulsate --auto-close --text="SAT-Viewer startet …"; then
+    if ! show_progress "$child" "SAT-Viewer startet …"; then
         # Once the virtual machine is starting, closing the window only hides it.
         if ! started && ! grep -q 'Voraussetzungen einrichten' "$log"; then
             kill "$child" 2>/dev/null || true
@@ -274,7 +286,10 @@ Diese Frage kommt nur einmal." || exit 0
     status=0
     wait "$child" || status=$?
     # pkexec returns 126 if the user closes the password window.
-    if [ "$status" != 0 ] && [ "$status" != 126 ]; then
+    if [ "$status" = 126 ] && grep -q '^Lade die neue Version' "$log"; then
+        zenity --info "$title" --width=420 \
+            --text="Das Update ist geladen, aber ohne Passwort startet SAT-Viewer nicht. Klicke im Anwendungsmenü auf SAT-Viewer." || true
+    elif [ "$status" != 0 ] && [ "$status" != 126 ]; then
         zenity --error "$title" --width=520 --no-markup \
             --text="SAT-Viewer wurde mit einem Fehler beendet.
 
@@ -326,6 +341,9 @@ build() {
 # Loads the published version and starts again, with the old one if that fails.
 update() {
     echo "Lade die neue Version."
+    if [ -n "${SATVIEWER_GUI:-}" ]; then
+        show_progress "$$" "SAT-Viewer wird aktualisiert …" >/dev/null 2>&1 &
+    fi
     SATVIEWER_UPDATED_FROM="$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)"
     export SATVIEWER_UPDATED_FROM
     if [ "$(git -C "$repo" symbolic-ref --short HEAD 2>/dev/null)" != main ] ||

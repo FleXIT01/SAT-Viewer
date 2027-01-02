@@ -34,8 +34,9 @@ War WSL noch nicht eingerichtet, verlangt der Befehl einen Neustart. Führe ihn 
 ### Updates
 
 In SAT-Viewer auf „Nach Updates suchen“ klicken. Das lädt die neue Version von GitHub und startet neu. Lässt
-sie sich nicht bauen, startet die bisherige. Die Oberfläche fragt höchstens einmal am Tag bei GitHub nach,
-solange kein Update wartet. Auch der Installationsbefehl aktualisiert eine vorhandene Installation.
+sie sich nicht bauen, startet die bisherige. Die Oberfläche fragt höchstens einmal in der Stunde bei GitHub
+nach, ob es etwas Neues gibt. Ein Fenster zeigt den Fortschritt und fragt nach dem Passwort. Auch
+der Installationsbefehl aktualisiert eine vorhandene Installation.
 
 ## Benutzung mit der TBS5580
 
