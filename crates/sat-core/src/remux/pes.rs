@@ -9,6 +9,8 @@ pub struct PesPacket {
     pub pts: Option<u64>,
     pub dts: Option<u64>,
     pub payload: Vec<u8>,
+    /// Transport packets were lost within or next to this packet.
+    pub damaged: bool,
 }
 
 fn read_timestamp(data: &[u8]) -> Option<u64> {
@@ -57,6 +59,7 @@ pub fn parse_pes(pid: u16, data: &[u8]) -> Option<PesPacket> {
         pts,
         dts,
         payload: data[header_length..end].to_vec(),
+        damaged: false,
     })
 }
 
@@ -65,6 +68,7 @@ pub struct PesAssembler {
     pid: u16,
     buffer: Vec<u8>,
     continuity: Option<u8>,
+    damaged: bool,
 }
 
 impl PesAssembler {
@@ -73,6 +77,7 @@ impl PesAssembler {
             pid,
             buffer: Vec::with_capacity(64 * 1024),
             continuity: None,
+            damaged: false,
         }
     }
 
@@ -83,6 +88,7 @@ impl PesAssembler {
     pub fn reset(&mut self) {
         self.buffer.clear();
         self.continuity = None;
+        self.damaged = false;
     }
 
     pub fn push_packet(&mut self, packet: &[u8]) -> Option<PesPacket> {
@@ -103,8 +109,10 @@ impl PesAssembler {
             return None;
         }
         let mut offset = 4;
+        let mut announced = false;
         if adaptation == 3 {
             offset = 5 + packet[4] as usize;
+            announced = packet[4] > 0 && packet[5] & 0x80 != 0;
             if offset > TS_PACKET_SIZE {
                 return None;
             }
@@ -116,10 +124,13 @@ impl PesAssembler {
         if self.continuity == Some(continuity) {
             return None;
         }
+        if let Some(previous) = self.continuity {
+            self.damaged |= !announced && continuity != (previous + 1) & 0x0F;
+        }
         let mut completed = None;
         if pusi {
             if !self.buffer.is_empty() {
-                completed = parse_pes(self.pid, &self.buffer);
+                completed = self.finish();
             }
             self.buffer.clear();
             self.buffer.extend_from_slice(payload);
@@ -137,9 +148,14 @@ impl PesAssembler {
         if self.buffer.is_empty() {
             return None;
         }
-        let packet = parse_pes(self.pid, &self.buffer);
+        let packet = self.finish();
         self.buffer.clear();
         packet
+    }
+
+    fn finish(&mut self) -> Option<PesPacket> {
+        let damaged = std::mem::take(&mut self.damaged);
+        parse_pes(self.pid, &self.buffer).map(|packet| PesPacket { damaged, ..packet })
     }
 }
 

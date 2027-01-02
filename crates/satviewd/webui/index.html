@@ -12,7 +12,12 @@
         <span class="logo">SAT</span>
         <span class="name">SAT-Viewer</span>
       </div>
-      <nav class="tabs" id="tabs">
+      <nav class="tabs views" id="views" aria-label="Ansicht">
+        <button class="tab active" data-view="live">Fernsehen</button>
+        <button class="tab" data-view="guide">TV-Programm</button>
+        <button class="tab" data-view="channels">Sender ordnen</button>
+      </nav>
+      <nav class="tabs" id="tabs" aria-label="Senderauswahl">
         <button class="tab active" data-filter="tv">TV</button>
         <button class="tab" data-filter="radio">Radio</button>
         <button class="tab" data-filter="favorites">Favoriten</button>
@@ -20,15 +25,45 @@
       </nav>
       <div class="actions">
         <input id="search" type="search" placeholder="Sender suchen" autocomplete="off" />
-        <button id="scan-stored" class="button">Suchlauf</button>
-        <button id="scan-config" class="button ghost">Starttransponder</button>
+        <button id="update" class="button ghost">Nach Updates suchen</button>
+        <button id="shutdown" class="button ghost">Beenden</button>
       </div>
     </header>
 
-    <main>
+    <section class="view hidden" id="view-guide">
+      <div class="toolbar">
+        <nav class="tabs" id="guide-days" aria-label="Tag"></nav>
+        <button id="guide-now" class="button ghost">Jetzt</button>
+        <button id="guide-evening" class="button ghost">20:15</button>
+        <button id="guide-refresh" class="button ghost">Alles laden</button>
+        <button class="button new-timer">Aufnahme programmieren</button>
+      </div>
+      <div class="hint" id="guide-hint"></div>
+      <div class="guide-grid" id="guide-grid"></div>
+    </section>
+
+    <section class="view hidden" id="view-channels">
+      <div class="toolbar">
+        <button id="sort-usual" class="button">Übliche Reihenfolge</button>
+        <button id="sort-name" class="button ghost">Nach Name</button>
+        <button id="hide-unusable" class="button ghost">Unbrauchbare ausblenden</button>
+        <label><input type="checkbox" id="show-hidden" /> Ausgeblendete zeigen</label>
+        <span class="spacer"></span>
+        <button id="scan-stored" class="button ghost">Sendersuchlauf</button>
+        <button id="scan-config" class="button ghost">Kurzer Suchlauf</button>
+      </div>
+      <div class="hint">
+        <span class="count" id="channel-count">0</span> Sender. Zieh sie mit der Maus, nutze die Pfeile oder tippe den Platz ein.
+      </div>
+      <div class="hint" id="channel-hint" role="status"></div>
+      <div id="channel-list"></div>
+    </section>
+
+    <main id="view-live">
       <section class="player-column">
         <div class="player-frame">
-          <video id="video" playsinline controls></video>
+          <video id="video" playsinline controls controlslist="nofullscreen"></video>
+          <canvas id="picture" class="hidden"></canvas>
           <div class="player-overlay" id="player-overlay">
             <div class="player-hint">
               Sender aus der Liste wählen – das Bild erscheint hier.
@@ -36,10 +71,13 @@
           </div>
         </div>
         <div class="player-controls">
+          <button id="previous" class="button ghost" title="Voriger Sender (Bild auf)">◀</button>
+          <button id="next" class="button ghost" title="Nächster Sender (Bild ab)">▶</button>
           <button id="stop" class="button ghost" disabled>Stopp</button>
           <button id="live" class="button ghost" disabled>Zurück zu Live</button>
           <button id="fullscreen" class="button ghost" disabled>Vollbild</button>
           <button id="external" class="button ghost" disabled>Im externen Player</button>
+          <label><input type="checkbox" id="sharpen" /> Bild schärfen</label>
           <span class="now-playing" id="now-playing">–</span>
         </div>
 
@@ -60,13 +98,14 @@
           <div class="subpanel hidden" id="panel-timers">
             <div class="panel-title">Timer</div>
             <div class="list compact" id="timer-list"></div>
-            <div class="hint" id="timer-hint">Timer entstehen über die Programmliste („Timer“).</div>
+            <div class="hint" id="timer-hint">SAT-Viewer muss zur Aufnahmezeit laufen. Eine geplante Aufnahme beendet das Livebild.</div>
+            <button class="button small new-timer">Aufnahme programmieren</button>
           </div>
 
           <div class="subpanel hidden" id="panel-recordings">
             <div class="panel-title">Aufnahmen</div>
             <div class="list compact" id="recording-list"></div>
-            <div class="hint" id="recording-hint">Aufnahmen liegen im Aufnahmeverzeichnis des Daemons.</div>
+            <div class="hint" id="recording-hint">Die Dateien lassen sich mit VLC oder mpv abspielen.</div>
           </div>
 
           <div class="subpanel hidden" id="panel-settings">
@@ -115,6 +154,39 @@
       Verschlüsselte Sender benötigen ein CI/CAM-Modul mit gültiger Karte im CI-Slot der TBS5580.
     </footer>
 
+    <dialog id="event-dialog">
+      <h2 id="event-title"></h2>
+      <p class="hint" id="event-time"></p>
+      <p class="event-text" id="event-text"></p>
+      <form method="dialog" class="dialog-actions">
+        <button type="button" id="event-record" class="button"></button>
+        <button type="button" id="event-watch" class="button ghost">Jetzt ansehen</button>
+        <button class="button ghost">Schließen</button>
+      </form>
+    </dialog>
+
+    <dialog id="timer-dialog">
+      <h2>Aufnahme programmieren</h2>
+      <form class="settings" id="timer-form">
+        <label class="wide">Titel <input name="title" type="text" placeholder="frei wählbar" /></label>
+        <label class="wide">Sender <select name="service" required></select></label>
+        <label>Datum <input name="date" type="date" required /></label>
+        <label>Beginn <input name="start" type="time" required /></label>
+        <label>Ende <input name="end" type="time" required /></label>
+        <label>Minuten davor <input name="before" type="number" min="0" max="120" required /></label>
+        <label>Minuten danach <input name="after" type="number" min="0" max="240" required /></label>
+        <div class="settings-actions">
+          <button type="submit" class="button">Speichern</button>
+          <button type="button" id="timer-cancel" class="button ghost">Abbrechen</button>
+        </div>
+      </form>
+      <p class="hint" data-kind="error" id="timer-error" role="alert"></p>
+    </dialog>
+
+    <script src="/guide.js"></script>
+    <script src="/channels.js"></script>
+    <script src="/picture.js"></script>
+    <script src="/update.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>

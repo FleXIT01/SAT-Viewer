@@ -145,6 +145,10 @@ impl Config {
         self.data_dir.join("timers.json")
     }
 
+    pub fn epg_path(&self) -> PathBuf {
+        self.data_dir.join("epg.json")
+    }
+
     pub fn recordings_dir(&self) -> PathBuf {
         self.data_dir.join("recordings")
     }

@@ -14,7 +14,15 @@ pub fn satellites() -> Vec<Satellite> {
 
 pub fn startup_transponders() -> Vec<Transponder> {
     let position = 192;
-    let entries: [(u64, Polarization, u32, Fec, DeliverySystem); 5] = [
+    let entries: [(u64, Polarization, u32, Fec, DeliverySystem); 6] = [
+        // ORF 1 HD, ServusTV HD
+        (
+            11_302_750_000,
+            Polarization::Horizontal,
+            22_000_000,
+            Fec::F2_3,
+            DeliverySystem::DvbS2,
+        ),
         (
             11_494_000_000,
             Polarization::Horizontal,
@@ -92,7 +100,7 @@ mod tests {
     #[test]
     fn startup_list_is_well_formed() {
         let transponders = startup_transponders();
-        assert_eq!(transponders.len(), 5);
+        assert_eq!(transponders.len(), 6);
         for transponder in &transponders {
             assert!(transponder.symbol_rate >= 2_000_000);
             assert_eq!(transponder.orbital_position_tenths, Some(192));
@@ -106,6 +114,6 @@ mod tests {
     fn serialised_list_is_human_readable() {
         let text = serialise_transponders(&startup_transponders());
         assert!(text.contains("12692 H 22000 5/6"));
-        assert!(text.lines().count() == 5);
+        assert!(text.lines().count() == 6);
     }
 }

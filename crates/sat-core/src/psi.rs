@@ -20,6 +20,7 @@ pub const DESCRIPTOR_CA: u8 = 0x09;
 pub const DESCRIPTOR_SATELLITE_DELIVERY_SYSTEM: u8 = 0x43;
 pub const DESCRIPTOR_SERVICE: u8 = 0x48;
 pub const DESCRIPTOR_SHORT_EVENT: u8 = 0x4D;
+pub const DESCRIPTOR_EXTENDED_EVENT: u8 = 0x4E;
 pub const DESCRIPTOR_LOGICAL_CHANNEL: u8 = 0x83;
 
 pub fn crc32_mpeg(data: &[u8]) -> u32 {
@@ -507,19 +508,37 @@ impl<'a> EitEvent<'a> {
             .find(|d| d.tag == DESCRIPTOR_SHORT_EVENT)
             .and_then(|d| parse_short_event_descriptor(d.data))
     }
+
+    /// Encoded parts of the long description, in order.
+    pub fn extended_texts(&self) -> Vec<&'a [u8]> {
+        self.descriptors
+            .iter()
+            .filter(|d| d.tag == DESCRIPTOR_EXTENDED_EVENT)
+            .filter_map(|d| {
+                let items = *d.data.get(4)? as usize;
+                let length = *d.data.get(5 + items)? as usize;
+                d.data.get(6 + items..6 + items + length)
+            })
+            .collect()
+    }
 }
 
-pub fn parse_eit(service_id_hint: u16, payload: &[u8]) -> Vec<EitEvent<'_>> {
-    let mut out = Vec::new();
-    if payload.len() < 6 {
-        return out;
+#[derive(Debug, Clone, PartialEq)]
+pub struct EitInfo<'a> {
+    pub service_id: u16,
+    pub transport_stream_id: u16,
+    pub original_network_id: u16,
+    pub events: Vec<EitEvent<'a>>,
+}
+
+pub fn parse_eit<'a>(section: &Section<'a>) -> Option<EitInfo<'a>> {
+    let payload = section.payload;
+    if !(TABLE_ID_EIT_PF_ACTUAL..=0x6F).contains(&section.table_id) || payload.len() < 6 {
+        return None;
     }
-    let service_id = if service_id_hint == 0 {
-        u16::from_be_bytes([payload[0], payload[1]])
-    } else {
-        service_id_hint
-    };
-    let mut offset = if service_id_hint == 0 { 2 } else { 0 };
+    let mut events = Vec::new();
+    // Two ids, segment_last_section_number and last_table_id come before the events.
+    let mut offset = 6;
     while payload.len() >= offset + 12 {
         let event_id = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
         let mut start = [0u8; 5];
@@ -534,8 +553,8 @@ pub fn parse_eit(service_id_hint: u16, payload: &[u8]) -> Vec<EitEvent<'_>> {
         if payload.len() < desc_end {
             break;
         }
-        out.push(EitEvent {
-            service_id,
+        events.push(EitEvent {
+            service_id: section.table_id_extension,
             event_id,
             start_time_bcd: start,
             duration_bcd: duration,
@@ -544,7 +563,12 @@ pub fn parse_eit(service_id_hint: u16, payload: &[u8]) -> Vec<EitEvent<'_>> {
         });
         offset = desc_end;
     }
-    out
+    Some(EitInfo {
+        service_id: section.table_id_extension,
+        transport_stream_id: u16::from_be_bytes([payload[0], payload[1]]),
+        original_network_id: u16::from_be_bytes([payload[2], payload[3]]),
+        events,
+    })
 }
 
 pub const MJD_UNIX_EPOCH: u32 = 40_587;
@@ -786,8 +810,9 @@ mod tests {
 
     #[test]
     fn eit_short_event_and_time_conversion() {
-        let mut payload = vec![0x13, 0x2F];
+        let mut payload = vec![0x04, 0x4D, 0x00, 0x01, 0x00, 0x4E];
         let mut desc = vec![0x4D, 0x08, b'd', b'e', b'u', 0x03, b'Z', b'I', b'B', 0x00];
+        desc.extend_from_slice(&[0x4E, 0x08, 0x00, b'd', b'e', b'u', 0x00, 0x02, b'O', b'K']);
         let desc_len = desc.len();
         payload.extend_from_slice(&[0x00, 0x2A]);
         payload.extend_from_slice(&[0xEB, 0x96, 0x12, 0x30, 0x00]);
@@ -795,9 +820,13 @@ mod tests {
         payload.push(0xF0 | ((desc_len >> 8) as u8 & 0x0F));
         payload.push(desc_len as u8);
         payload.append(&mut desc);
-        let events = parse_eit(0, &payload);
-        assert_eq!(events.len(), 1);
-        let event = &events[0];
+        let data = build_section(0x50, 0x132F, 0, 0, 0, &payload).unwrap();
+        let eit = parse_eit(&Section::parse(PID_EIT, &data).unwrap()).unwrap();
+        assert_eq!(eit.transport_stream_id, 0x044D);
+        assert_eq!(eit.original_network_id, 1);
+        assert_eq!(eit.events.len(), 1);
+        let event = &eit.events[0];
+        assert_eq!(event.extended_texts(), vec![b"OK"]);
         assert_eq!(event.service_id, 0x132F);
         assert_eq!(event.event_id, 0x2A);
         let short = event.short_event().unwrap();

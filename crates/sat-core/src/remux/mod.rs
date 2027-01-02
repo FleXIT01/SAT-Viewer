@@ -22,6 +22,7 @@ pub struct VideoDescription {
     pub codec: String,
     pub width: u32,
     pub height: u32,
+    pub interlaced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,10 +58,11 @@ impl StreamDescription {
     pub fn to_json(&self) -> String {
         let video = match &self.video {
             Some(video) => format!(
-                "{{\"mime\":\"{}\",\"width\":{},\"height\":{}}}",
+                "{{\"mime\":\"{}\",\"width\":{},\"height\":{},\"interlaced\":{}}}",
                 self.video_mime().unwrap_or_default(),
                 video.width,
-                video.height
+                video.height,
+                video.interlaced
             ),
             None => "null".to_string(),
         };
@@ -122,6 +124,8 @@ pub struct Remuxer {
     audio_samples: Vec<Sample>,
     origin: Option<u64>,
     first_video_pts: Option<u64>,
+    clock: Option<u64>,
+    video_damaged: bool,
     description: StreamDescription,
     video_init_written: bool,
     audio_init_written: bool,
@@ -148,6 +152,8 @@ impl Remuxer {
             audio_samples: Vec::new(),
             origin: None,
             first_video_pts: None,
+            clock: None,
+            video_damaged: false,
             description: StreamDescription::default(),
             video_init_written: false,
             audio_init_written: false,
@@ -207,11 +213,33 @@ impl Remuxer {
         }
     }
 
+    /// Continues the 33-bit clock, which restarts every 26.5 hours.
+    fn unwrap_time(&mut self, time: u64) -> u64 {
+        const RANGE: u64 = 1 << 33;
+        let last = self.clock.unwrap_or(RANGE + time);
+        let ahead = time.wrapping_sub(last) % RANGE;
+        let unwrapped = if ahead < RANGE / 2 {
+            last + ahead
+        } else {
+            (last + ahead).saturating_sub(RANGE)
+        };
+        self.clock = Some(unwrapped);
+        unwrapped
+    }
+
     fn on_video(&mut self, packet: PesPacket) {
+        if packet.damaged {
+            // Later pictures build on this one. Hold the last good picture
+            // until the next complete one instead of showing blocks.
+            self.video_damaged = true;
+            self.dropped += 1;
+            return;
+        }
         let Some(pts) = packet.pts else {
             return;
         };
-        let dts = packet.dts.unwrap_or(pts);
+        let dts = self.unwrap_time(packet.dts.unwrap_or(pts));
+        let pts = self.unwrap_time(pts);
         let nal_units = split_annex_b(&packet.payload);
         if nal_units.is_empty() {
             return;
@@ -233,6 +261,7 @@ impl Remuxer {
                 codec: codec_string(info),
                 width: info.width,
                 height: info.height,
+                interlaced: info.interlaced,
             });
         }
         let keyframe = is_keyframe(&nal_units);
@@ -242,6 +271,14 @@ impl Remuxer {
                 return;
             }
             self.origin = Some(dts);
+            self.first_video_pts = Some(pts);
+        }
+        if self.video_damaged {
+            if !keyframe {
+                self.dropped += 1;
+                return;
+            }
+            self.video_damaged = false;
             self.first_video_pts = Some(pts);
         }
         let base = self.origin.unwrap();
@@ -262,9 +299,16 @@ impl Remuxer {
     }
 
     fn on_audio(&mut self, packet: PesPacket) {
+        if packet.damaged {
+            if let Some(mp2) = &mut self.mp2 {
+                mp2.discard_input();
+            }
+            return;
+        }
         let Some(pts) = packet.pts else {
             return;
         };
+        let pts = self.unwrap_time(pts);
         let converted;
         let (pts, data) = if let Some(mp2) = &mut self.mp2 {
             let Some((start, encoded)) = mp2.convert(pts, &packet.payload) else {
@@ -983,6 +1027,39 @@ mod tests {
             .map(|sample| sample.keyframe)
             .unwrap_or(true));
         assert!(remuxer.video_samples.len() < 90);
+    }
+
+    #[test]
+    fn lost_packets_hide_pictures_until_the_next_keyframe() {
+        let mut remuxer = Remuxer::new(Some(0x100), None);
+        let mut out = Vec::new();
+        let mut cc = 0u8;
+        for index in 0..8u64 {
+            let kind = if index % 4 == 0 { 0x65 } else { 0x41 };
+            let mut slice = vec![kind];
+            slice.resize(600, 0xC0 | index as u8);
+            let data = pes(
+                0xE0,
+                90_000 + index * 3_600,
+                &annex_b(&[sps_720p(), pps(), slice]),
+            );
+            let mut stream = ts_payload(0x100, &data, &mut cc);
+            if index == 1 {
+                stream.drain(188..376);
+            }
+            remuxer.push_ts(&stream, &mut out);
+        }
+        remuxer.flush(&mut out);
+        // Pictures 1 to 3 are missing. Everything from the keyframe 4 on is there.
+        assert_eq!(remuxer.dropped_samples(), 3);
+    }
+
+    #[test]
+    fn clock_continues_after_its_33_bit_restart() {
+        let mut remuxer = Remuxer::new(Some(0x100), None);
+        let before = remuxer.unwrap_time((1 << 33) - 100);
+        assert_eq!(remuxer.unwrap_time(50), before + 150);
+        assert_eq!(remuxer.unwrap_time((1 << 33) - 50), before + 50);
     }
 
     #[test]

@@ -8,6 +8,9 @@ const state = {
   epg: null,
   recording: false,
   panel: "epg",
+  view: "live",
+  now: new Map(),
+  timers: [],
 };
 
 const el = (id) => document.getElementById(id);
@@ -105,9 +108,10 @@ function formatDuration(seconds) {
   return `${minutes} min`;
 }
 
-function visibleServices() {
+function visibleServices(includeHidden = false) {
   const needle = state.search.trim().toLowerCase();
   return state.services.filter((service) => {
+    if (service.hidden && !includeHidden) return false;
     const inFilter =
       state.filter === "all" ||
       (state.filter === "tv" && service.tv) ||
@@ -133,14 +137,14 @@ function renderServices() {
     ui.list.appendChild(empty);
     return;
   }
-  for (const service of services) {
+  for (const [index, service] of services.entries()) {
     const row = document.createElement("div");
     row.className = "row";
     if (state.current && state.current.id === service.id) row.classList.add("active");
 
     const lcn = document.createElement("span");
     lcn.className = "lcn";
-    lcn.textContent = service.lcn === null || service.lcn === undefined ? "–" : String(service.lcn);
+    lcn.textContent = String(index + 1);
 
     const star = document.createElement("button");
     star.className = `star${service.favorite ? " on" : ""}`;
@@ -148,12 +152,19 @@ function renderServices() {
     star.textContent = service.favorite ? "★" : "☆";
     star.addEventListener("click", async (event) => {
       event.stopPropagation();
-      await setFlags(service.id, { favorite: !service.favorite });
+      await updateServices({ ids: [service.id], favorite: !service.favorite });
     });
 
     const name = document.createElement("span");
     name.className = "name";
     name.textContent = service.name;
+    const event = currentEvent(state.now.get(service.id));
+    if (event) {
+      const line = document.createElement("small");
+      line.className = "on-now";
+      line.textContent = `${clock(event.start_unix)} ${event.name}`;
+      name.appendChild(line);
+    }
 
     const badges = document.createElement("span");
     badges.className = "badges";
@@ -161,6 +172,13 @@ function renderServices() {
       const badge = document.createElement("span");
       badge.className = "badge cam";
       badge.textContent = "CAM";
+      badges.appendChild(badge);
+    }
+    if (service.has_video && service.video_type !== 27) {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = "Extern";
+      badge.title = "Der Browser kann dieses Bildformat nicht abspielen. Nutze VLC oder mpv.";
       badges.appendChild(badge);
     }
     if (service.radio) {
@@ -187,27 +205,17 @@ function renderServices() {
 
 async function loadServices() {
   try {
-    const payload = await getJson("/api/services");
+    const payload = await getJson("/api/services?all=1");
     state.services = payload.services || [];
     renderServices();
+    if (state.view === "channels") renderChannels();
+    if (state.view === "guide") renderGuide();
     if (state.current) {
       const refreshed = state.services.find((service) => service.id === state.current.id);
       if (refreshed) state.current = refreshed;
     }
   } catch (error) {
     message(`Senderliste nicht ladbar: ${error}`, "error");
-  }
-}
-
-async function setFlags(id, flags) {
-  const params = new URLSearchParams({ id: String(id) });
-  if (flags.favorite !== undefined) params.set("favorite", flags.favorite ? "1" : "0");
-  if (flags.hidden !== undefined) params.set("hidden", flags.hidden ? "1" : "0");
-  try {
-    await getJson(`/api/service?${params.toString()}`, { method: "POST" });
-    await loadServices();
-  } catch (error) {
-    message(`Änderung fehlgeschlagen: ${error}`, "error");
   }
 }
 
@@ -221,16 +229,24 @@ function bufferedRange() {
   return { start: ranges.start(last), end: ranges.end(last) };
 }
 
+// Lost packets leave a hole in the buffer, at which the browser would wait forever.
+function skipGap() {
+  const { buffered, currentTime } = ui.video;
+  for (let index = 0; index < buffered.length; index += 1) {
+    if (currentTime >= buffered.start(index) && currentTime < buffered.end(index) - 0.1) return;
+    if (buffered.start(index) > currentTime) {
+      if (index > 0) ui.video.currentTime = buffered.start(index) + 0.01;
+      return;
+    }
+  }
+}
+
 function attachBuffer(mediaSource, mime, player) {
   const sourceBuffer = mediaSource.addSourceBuffer(mime);
   const queue = [];
   let retainedSeconds = TIMESHIFT_SECONDS;
 
-  const fail = () => {
-    if (state.player !== player) return;
-    stopPlayback();
-    message("Der Browser konnte den Live-Puffer nicht fortsetzen.", "error");
-  };
+  const fail = () => interrupt(player, "Der Browser konnte den Live-Puffer nicht fortsetzen.");
 
   const trim = (seconds) => {
     const ranges = sourceBuffer.buffered;
@@ -258,6 +274,7 @@ function attachBuffer(mediaSource, mime, player) {
 
   sourceBuffer.addEventListener("updateend", () => {
     if (state.player !== player) return;
+    skipGap();
     const ranges = ui.video.buffered;
     ui.live.disabled = !ranges.length;
     if (ranges.length && ui.video.readyState > 0 && ui.video.currentTime < ranges.start(0)) {
@@ -278,7 +295,15 @@ function attachBuffer(mediaSource, mime, player) {
   };
 }
 
+// Ends this connection. startPlayback then decides whether to connect again.
+function interrupt(player, reason) {
+  if (state.player !== player) return;
+  player.failure = reason;
+  player.controller.abort();
+}
+
 function stopPlayback() {
+  stopPicture();
   if (state.player) {
     try {
       state.player.controller.abort();
@@ -299,7 +324,9 @@ function stopPlayback() {
   ui.nowPlaying.textContent = "–";
 }
 
-async function startPlayback(service) {
+const RECONNECT_ATTEMPTS = 5;
+
+async function startPlayback(service, attempt = 0) {
   stopPlayback();
   state.current = service;
   renderServices();
@@ -310,12 +337,14 @@ async function startPlayback(service) {
   ui.stop.disabled = false;
   player.loadEpg = () => {
     player.loadEpg = () => {};
-    void loadEpg(service);
+    if (attempt === 0) void loadEpg(service);
   };
-  state.epg?.abort();
-  ui.epgTitle.textContent = `Programm – ${service.name}`;
-  ui.epgHint.textContent = "Das Programm folgt nach dem Bild.";
-  ui.epgList.innerHTML = "";
+  if (attempt === 0) {
+    state.epg?.abort();
+    ui.epgTitle.textContent = `Programm – ${service.name}`;
+    ui.epgHint.textContent = "Das Programm folgt nach dem Bild.";
+    ui.epgList.innerHTML = "";
+  }
 
   if (!window.MediaSource) {
     message(
@@ -333,12 +362,24 @@ async function startPlayback(service) {
     await playStream(service, player);
   } catch (error) {
     if (!controller.signal.aborted) message(String(error.message || error), "error");
-  } finally {
-    if (state.player === player) {
-      stopPlayback();
-      player.loadEpg();
-    }
   }
+  // Another channel or the stop button has replaced this player.
+  if (state.player !== player) return;
+  if (player.failure) message(player.failure, "error");
+  player.loadEpg();
+  if (!player.startedAt && attempt === 0) {
+    stopPlayback();
+    return;
+  }
+  // A minute of undisturbed playback counts as a fresh start.
+  const next = player.startedAt && Date.now() - player.startedAt > 60000 ? 1 : attempt + 1;
+  if (next > RECONNECT_ATTEMPTS) {
+    stopPlayback();
+    return;
+  }
+  message(`Empfang unterbrochen. Neuer Versuch ${next} von ${RECONNECT_ATTEMPTS} …`, "warn");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  if (state.player === player) void startPlayback(service, next);
 }
 
 // The server notices a closed stream or a finished EPG query with a delay.
@@ -409,6 +450,9 @@ async function playStream(service, player) {
     buffers[1](base64ToBytes(header.audio.init));
   }
 
+  player.startedAt = Date.now();
+  player.interlaced = Boolean(header.video?.interlaced);
+  if (header.video) startPicture(ui.video, el("picture"), player.interlaced);
   ui.overlay.classList.add("hidden");
   ui.stop.disabled = false;
   ui.fullscreen.disabled = false;
@@ -541,60 +585,49 @@ async function loadEpg(service) {
   ui.epgHint.textContent = "Lade Programm …";
   ui.epgList.innerHTML = "";
   try {
-    const payload = await getJson(`/api/epg?id=${service.id}`, { signal });
-    if (signal.aborted) return;
-    if (!payload.ok) {
-      ui.epgHint.textContent = payload.error || "Kein Programm verfügbar";
-      return;
-    }
-    const events = payload.events || [];
-    if (events.length === 0) {
-      ui.epgHint.textContent = "Keine Programminformation empfangen (EPG wird nicht gesendet oder Tuner belegt).";
-      return;
-    }
-    ui.epgHint.textContent = `${events.length} Sendungen`;
-    for (const event of events) {
-      const row = document.createElement("div");
-      row.className = "row epg-row";
-      const time = document.createElement("span");
-      time.className = "epg-time";
-      time.textContent = formatTime(event.start_unix);
-      const title = document.createElement("span");
-      title.className = "epg-name";
-      title.textContent = event.name || "(ohne Titel)";
-      const duration = document.createElement("span");
-      duration.className = "epg-duration";
-      duration.textContent = formatDuration(event.duration_seconds);
-      const timer = document.createElement("button");
-      timer.className = "button ghost small";
-      timer.textContent = "Timer";
-      timer.addEventListener("click", () => addTimer(service, event));
-      row.append(time, title, duration, timer);
-      if (event.text) row.title = event.text;
-      ui.epgList.appendChild(row);
+    for (;;) {
+      const payload = await getJson(`/api/epg?id=${service.id}`, { signal });
+      if (signal.aborted) return;
+      if (payload.events.length || !payload.loading) {
+        renderEpg(service, payload.events);
+        // The first answer may come while the tables are still being received.
+        if (!state.status?.epg?.running) return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      if (signal.aborted) return;
     }
   } catch (error) {
-    if (!signal.aborted) ui.epgHint.textContent = `Programm nicht ladbar: ${error}`;
+    if (!signal.aborted) ui.epgHint.textContent = `Programm nicht ladbar: ${error.message || error}`;
   }
 }
 
-async function addTimer(service, event) {
-  try {
-    const params = new URLSearchParams({
-      id: String(service.id),
-      start: String(event.start_unix),
-      duration: String(event.duration_seconds || 0),
-    });
-    const payload = await getJson(`/api/timers?${params.toString()}`, { method: "POST" });
-    if (payload.ok) {
-      message(`Timer #${payload.timer_id} für „${event.name}“ gespeichert`, "ok");
-      await loadTimers();
-    } else {
-      message(payload.error || "Timer nicht gespeichert", "error");
-    }
-  } catch (error) {
-    message(`Timer fehlgeschlagen: ${error}`, "error");
+function renderEpg(service, events) {
+  ui.epgHint.textContent = events.length
+    ? `${events.length} Sendungen`
+    : "Dieser Sender überträgt keine Programmdaten.";
+  const { scrollTop } = ui.epgList;
+  ui.epgList.innerHTML = "";
+  for (const event of events) {
+    const row = document.createElement("div");
+    row.className = "row epg-row";
+    const time = document.createElement("span");
+    time.className = "epg-time";
+    time.textContent = formatTime(event.start_unix);
+    const title = document.createElement("button");
+    title.className = "epg-name link";
+    title.textContent = event.name || "(ohne Titel)";
+    title.addEventListener("click", () => openEvent(service, event));
+    const duration = document.createElement("span");
+    duration.className = "epg-duration";
+    duration.textContent = formatDuration(event.duration_seconds);
+    const timer = document.createElement("button");
+    timer.className = "button ghost small";
+    timer.textContent = "Aufnehmen";
+    timer.addEventListener("click", () => openTimerDialog(service, event));
+    row.append(time, title, duration, timer);
+    ui.epgList.appendChild(row);
   }
+  ui.epgList.scrollTop = scrollTop;
 }
 
 const TIMER_STATUS = {
@@ -609,6 +642,7 @@ async function loadTimers() {
   try {
     const payload = await getJson("/api/timers");
     const timers = payload.timers || [];
+    state.timers = timers;
     ui.timerList.innerHTML = "";
     if (timers.length === 0) {
       ui.timerList.innerHTML = '<div class="empty">Keine Timer geplant.</div>';
@@ -622,7 +656,9 @@ async function loadTimers() {
       time.textContent = formatTime(timer.start_unix);
       const name = document.createElement("span");
       name.className = "epg-name";
-      name.textContent = `${timer.name || "Sender"} – ${timer.service || timer.service_id}`;
+      const channel = timer.service || "unbekannter Sender";
+      name.textContent = timer.name === channel ? channel : `${timer.name} – ${channel}`;
+      name.title = `${formatDuration(timer.duration_seconds)}${timer.note ? ` · ${timer.note}` : ""}`;
       const status = document.createElement("span");
       status.className = "epg-duration";
       status.textContent = TIMER_STATUS[timer.status] || timer.status;
@@ -630,10 +666,7 @@ async function loadTimers() {
       const remove = document.createElement("button");
       remove.className = "button ghost small";
       remove.textContent = "Löschen";
-      remove.addEventListener("click", async () => {
-        await getJson(`/api/timers/delete?timer=${timer.id}`, { method: "POST" });
-        await loadTimers();
-      });
+      remove.addEventListener("click", () => deleteTimer(timer));
       row.append(time, name, status, remove);
       ui.timerList.appendChild(row);
     }
@@ -657,6 +690,10 @@ async function loadRecordings() {
       const name = document.createElement("span");
       name.className = "epg-name";
       name.textContent = file.name;
+      name.title = file.name;
+      const time = document.createElement("span");
+      time.className = "epg-time";
+      time.textContent = formatTime(file.modified_unix);
       const size = document.createElement("span");
       size.className = "epg-duration";
       size.textContent = `${(file.size / (1024 * 1024)).toFixed(1)} MB`;
@@ -665,12 +702,29 @@ async function loadRecordings() {
       download.href = `/api/recordings/download?file=${encodeURIComponent(file.name)}`;
       download.download = file.name;
       download.textContent = "Herunterladen";
-      row.append(name, size, download);
+      const remove = document.createElement("button");
+      remove.className = "button ghost small";
+      remove.textContent = "Löschen";
+      remove.addEventListener("click", () => deleteRecording(file.name));
+      const actions = document.createElement("span");
+      actions.className = "badges";
+      actions.append(download, remove);
+      row.append(time, name, size, actions);
       ui.recordingList.appendChild(row);
     }
   } catch (error) {
     ui.recordingList.textContent = `Aufnahmen nicht ladbar: ${error}`;
   }
+}
+
+async function deleteRecording(name) {
+  if (!window.confirm(`„${name}“ endgültig löschen?`)) return;
+  try {
+    await getJson(`/api/recordings/delete?file=${encodeURIComponent(name)}`, { method: "POST" });
+  } catch (error) {
+    message(error.message || String(error), "error");
+  }
+  await loadRecordings();
 }
 
 function fillSettings(payload) {
@@ -746,7 +800,7 @@ async function loadStatus() {
     const payload = await getJson("/api/status");
     state.status = payload;
     showRecording(payload.recording);
-    if (payload.streaming && !payload.adapters.length) return;
+    if (state.view === "guide") renderGuideStatus();
     if (payload.lock) {
       ui.lock.textContent = payload.lock.lock ? "vorhanden" : "kein Lock";
       const snr = payload.lock.snr;
@@ -780,26 +834,69 @@ async function loadStatus() {
 
 async function scan(mode) {
   stopPlayback();
-  message(mode === "stored" ? "Netzwerksuchlauf läuft. Das kann mehrere Minuten dauern …" : "Starttransponder werden geprüft …");
+  channelMessage(mode === "stored" ? "Netzwerksuchlauf läuft. Das kann mehrere Minuten dauern …" : "Starttransponder werden geprüft …");
   ui.scanStored.disabled = true;
   ui.scanConfig.disabled = true;
   try {
     const payload = await getJson(`/api/scan?mode=${mode}`, { method: "POST" });
     const report = payload.report || {};
     const errors = (report.errors || []).length;
-    message(
+    channelMessage(
       `Suchlauf: ${report.locked_transponders}/${report.scanned_transponders} Transponder, ` +
         `${report.discovered_services} Sender, neu ${report.merge?.added || 0}` +
-        (errors ? `, ${errors} Fehler` : ""),
-      errors ? "warn" : "ok",
+        (errors ? `, ${errors} ohne Empfang` : ""),
     );
     await loadServices();
     await loadStatus();
   } catch (error) {
-    message(`Suchlauf fehlgeschlagen: ${error}`, "error");
+    channelMessage(`Suchlauf fehlgeschlagen: ${error.message || error}`);
   } finally {
     ui.scanStored.disabled = false;
     ui.scanConfig.disabled = false;
+  }
+}
+
+function showView(name) {
+  state.view = name;
+  for (const button of el("views").querySelectorAll(".tab")) {
+    button.classList.toggle("active", button.dataset.view === name);
+  }
+  for (const view of ["live", "guide", "channels"]) {
+    el(`view-${view}`).classList.toggle("hidden", view !== name);
+  }
+  if (name === "guide") void loadGuide(guide.day === 0 ? "now" : "evening");
+  if (name === "channels") renderChannels();
+}
+
+function renderSelection() {
+  renderServices();
+  if (state.view === "guide") renderGuide();
+  if (state.view === "channels") renderChannels();
+}
+
+function switchChannel(step) {
+  const services = visibleServices();
+  if (!services.length) return;
+  const index = services.findIndex((service) => service.id === state.current?.id);
+  const next = index < 0 ? 0 : (index + step + services.length) % services.length;
+  void startPlayback(services[next]);
+}
+
+async function shutDown() {
+  const planned = state.timers.filter((timer) => timer.status === "planned").length;
+  const warnings = [];
+  if (state.recording) warnings.push("Die laufende Aufnahme endet.");
+  if (planned) warnings.push(`${planned} geplante Aufnahmen starten erst, wenn SAT-Viewer wieder läuft.`);
+  if (!window.confirm(["SAT-Viewer beenden?", ...warnings].join("\n"))) return;
+  stopPlayback();
+  try {
+    await getJson("/api/shutdown", { method: "POST" });
+    clearInterval(statusTimer);
+    clearInterval(nowTimer);
+    document.body.innerHTML =
+      '<div class="empty">SAT-Viewer ist beendet. Du kannst diese Seite schließen.</div>';
+  } catch (error) {
+    message(`Beenden fehlgeschlagen: ${error.message || error}`, "error");
   }
 }
 
@@ -823,7 +920,7 @@ ui.tabs.addEventListener("click", (event) => {
   for (const tab of ui.tabs.querySelectorAll(".tab")) {
     tab.classList.toggle("active", tab === target);
   }
-  renderServices();
+  renderSelection();
 });
 
 ui.subtabs.addEventListener("click", (event) => {
@@ -834,7 +931,7 @@ ui.subtabs.addEventListener("click", (event) => {
 
 ui.search.addEventListener("input", () => {
   state.search = ui.search.value;
-  renderServices();
+  renderSelection();
 });
 
 ui.stop.addEventListener("click", stopPlayback);
@@ -846,18 +943,34 @@ ui.live.addEventListener("click", () => {
 });
 ui.external.addEventListener("click", playExternal);
 ui.fullscreen.addEventListener("click", () => {
-  if (ui.video.requestFullscreen) ui.video.requestFullscreen();
+  if (document.fullscreenElement) void document.exitFullscreen();
+  else void document.querySelector(".player-frame").requestFullscreen();
+});
+const playerFrame = document.querySelector(".player-frame");
+let controlsTimer = 0;
+playerFrame.addEventListener("mousemove", () => {
+  playerFrame.classList.add("controls");
+  clearTimeout(controlsTimer);
+  controlsTimer = setTimeout(() => playerFrame.classList.remove("controls"), 2500);
 });
 ui.settingsForm.addEventListener("submit", saveSettings);
 el("settings-reload").addEventListener("click", loadSettings);
 el("settings-doctor").addEventListener("click", runDoctor);
 ui.scanStored.addEventListener("click", () => scan("stored"));
 ui.scanConfig.addEventListener("click", () => scan("config"));
+ui.video.addEventListener("waiting", skipGap);
+el("sharpen").checked = sharpeningWanted();
+el("sharpen").addEventListener("change", (event) => {
+  localStorage.setItem("sharpen", event.target.checked ? "1" : "0");
+  stopPicture();
+  if (state.player?.startedAt) startPicture(ui.video, el("picture"), state.player.interlaced);
+});
 ui.video.addEventListener("error", () => {
   if (!state.player) return;
-  const reason = ui.video.error?.message;
-  stopPlayback();
-  message(reason || "Der Browser konnte den Videodatenstrom nicht übernehmen.", "error");
+  interrupt(
+    state.player,
+    ui.video.error?.message || "Der Browser konnte den Videodatenstrom nicht übernehmen.",
+  );
 });
 
 const recordButton = document.createElement("button");
@@ -870,7 +983,44 @@ if (location.hash.replace("#", "") === "einstellungen") {
   showPanel("settings");
 }
 
-loadServices();
-loadStatus();
+el("views").addEventListener("click", (event) => {
+  const target = event.target.closest(".tab");
+  if (target) showView(target.dataset.view);
+});
+el("previous").addEventListener("click", () => switchChannel(-1));
+el("next").addEventListener("click", () => switchChannel(1));
+document.addEventListener("keydown", (event) => {
+  if (state.view !== "live" || event.target.closest?.("input, select, dialog")) return;
+  if (event.key !== "PageUp" && event.key !== "PageDown") return;
+  event.preventDefault();
+  switchChannel(event.key === "PageUp" ? -1 : 1);
+});
+el("shutdown").addEventListener("click", shutDown);
+el("guide-now").addEventListener("click", () => {
+  guide.day = 0;
+  void loadGuide("now");
+});
+el("guide-evening").addEventListener("click", () => scrollGuideTo("evening"));
+el("guide-refresh").addEventListener("click", refreshGuide);
+for (const button of document.querySelectorAll(".new-timer")) {
+  button.addEventListener("click", () => openTimerDialog());
+}
+el("timer-form").addEventListener("submit", saveTimer);
+el("timer-cancel").addEventListener("click", () => el("timer-dialog").close());
+el("sort-usual").addEventListener("click", () =>
+  sortServices(byUsualOrder, "Sortiert: ORF und österreichische Sender zuerst."),
+);
+el("sort-name").addEventListener("click", () => sortServices(byName, "Nach Name sortiert."));
+el("hide-unusable").addEventListener("click", hideUnusable);
+el("show-hidden").addEventListener("change", renderChannels);
+
+void loadServices().then(loadNow);
+void loadStatus().then(() => checkQuietly(state.status?.commit));
 loadTimers();
-setInterval(loadStatus, 5000);
+el("update").addEventListener("click", update);
+const statusTimer = setInterval(loadStatus, 5000);
+const nowTimer = setInterval(() => {
+  void loadNow();
+  if (state.view === "guide") void loadGuide();
+  if (state.panel === "timers") void loadTimers();
+}, 30000);

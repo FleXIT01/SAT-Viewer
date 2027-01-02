@@ -66,6 +66,33 @@ pub struct EpgEntry {
     pub text: String,
 }
 
+impl EpgEntry {
+    pub fn from_eit(event: &psi::EitEvent<'_>) -> Option<Self> {
+        let short = event.short_event()?;
+        let (start, duration) = psi::bcd_time_to_unix(event.start_time_bcd, event.duration_bcd)?;
+        let mut text = charset::decode(short.text);
+        let extended: String = event
+            .extended_texts()
+            .into_iter()
+            .map(charset::decode)
+            .collect();
+        if !extended.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&extended);
+        }
+        Some(EpgEntry {
+            service_id: event.service_id,
+            event_id: event.event_id,
+            start_unix: start,
+            duration_seconds: duration,
+            name: charset::decode(short.event_name),
+            text,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanOutcome {
     pub transponder: Transponder,
@@ -305,21 +332,9 @@ impl ScanCollector {
                 }
             }
             psi::TABLE_ID_EIT_PF_ACTUAL => {
-                for event in psi::parse_eit(0, section.payload) {
-                    if let Some(short) = event.short_event() {
-                        if let Some((start, duration)) =
-                            psi::bcd_time_to_unix(event.start_time_bcd, event.duration_bcd)
-                        {
-                            self.epg.push(EpgEntry {
-                                service_id: event.service_id,
-                                event_id: event.event_id,
-                                start_unix: start,
-                                duration_seconds: duration,
-                                name: charset::decode(short.event_name),
-                                text: charset::decode(short.text),
-                            });
-                        }
-                    }
+                if let Some(eit) = psi::parse_eit(&section) {
+                    self.epg
+                        .extend(eit.events.iter().filter_map(EpgEntry::from_eit));
                 }
             }
             _ => {}
@@ -356,6 +371,8 @@ impl ScanCollector {
                 last_seen_unix: now_unix,
                 favorite: false,
                 hidden: false,
+                custom_name: None,
+                position: None,
             };
             services.push(service);
         }

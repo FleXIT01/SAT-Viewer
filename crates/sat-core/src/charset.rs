@@ -236,7 +236,23 @@ fn strip_utf16_padding(bytes: &[u8]) -> &[u8] {
     &bytes[..end]
 }
 
+/// Decodes DVB text and removes its control codes, such as emphasis marks.
 pub fn decode(bytes: &[u8]) -> String {
+    clean(&decode_table(bytes))
+}
+
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .filter_map(|character| match character {
+            '\u{8A}' | '\u{E08A}' | '\n' => Some('\n'),
+            '\u{E080}'..='\u{E09F}' => None,
+            other if other.is_control() => None,
+            other => Some(other),
+        })
+        .collect()
+}
+
+fn decode_table(bytes: &[u8]) -> String {
     let Some((&first, rest)) = bytes.split_first() else {
         return String::new();
     };

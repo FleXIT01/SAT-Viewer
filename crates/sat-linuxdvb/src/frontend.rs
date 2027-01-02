@@ -230,9 +230,14 @@ impl Frontend {
 
     pub fn status_bits(&self) -> Result<u32> {
         let mut bits: u32 = 0;
-        ioctl::read_into(self.fd(), ioctl::ior::<u32>(b'o', 69), &mut bits)
-            .map_err(|err| Error::Tuner(format!("FE_READ_STATUS fehlgeschlagen: {err}")))?;
-        Ok(bits)
+        match ioctl::read_into(self.fd(), ioctl::ior::<u32>(b'o', 69), &mut bits) {
+            Ok(()) => Ok(bits),
+            // The demodulator is asleep or still starting, so there is no lock yet.
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
+            Err(err) => Err(Error::Tuner(format!(
+                "FE_READ_STATUS fehlgeschlagen: {err}"
+            ))),
+        }
     }
 
     pub fn read_stat(&self, cmd: u32) -> Result<Option<(u8, u64)>> {

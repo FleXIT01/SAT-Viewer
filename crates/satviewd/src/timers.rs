@@ -67,11 +67,7 @@ impl TimerStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        sat_core::channels::save_json(path, self)
     }
 
     pub fn add(
@@ -94,6 +90,27 @@ impl TimerStore {
             note: None,
         });
         self.timers.last_mut().expect("gerade eingefügt")
+    }
+
+    /// Names of the unfinished timers that overlap the given one. There is one tuner.
+    pub fn conflicts(&self, id: u32) -> Vec<String> {
+        let end = |timer: &Timer| match timer.duration_seconds {
+            0 => u64::MAX,
+            seconds => timer.start_unix.saturating_add(seconds),
+        };
+        let Some(new) = self.timers.iter().find(|timer| timer.id == id) else {
+            return Vec::new();
+        };
+        self.timers
+            .iter()
+            .filter(|timer| {
+                timer.id != id
+                    && matches!(timer.status, TimerStatus::Planned | TimerStatus::Running)
+                    && timer.start_unix < end(new)
+                    && new.start_unix < end(timer)
+            })
+            .map(|timer| timer.name.clone())
+            .collect()
     }
 
     pub fn remove(&mut self, id: u32) -> bool {
@@ -184,6 +201,17 @@ mod tests {
         assert!(store.expire(160));
         assert_eq!(store.timers[0].status, TimerStatus::Failed);
         assert_eq!(store.timers[1].status, TimerStatus::Planned);
+    }
+
+    #[test]
+    fn overlapping_timers_are_reported() {
+        let mut store = TimerStore::default();
+        store.add(1, "A", 100, 60);
+        store.add(1, "B", 160, 60);
+        let id = store.add(1, "C", 150, 10).id;
+        assert_eq!(store.conflicts(id), ["A"]);
+        store.timers[0].status = TimerStatus::Done;
+        assert!(store.conflicts(id).is_empty());
     }
 
     #[test]

@@ -485,6 +485,12 @@ pub struct Service {
     pub favorite: bool,
     #[serde(default)]
     pub hidden: bool,
+    /// Name given by the user. A scan keeps it.
+    #[serde(default)]
+    pub custom_name: Option<String>,
+    /// Place in the order chosen by the user.
+    #[serde(default)]
+    pub position: Option<u32>,
 }
 
 impl Service {
@@ -524,7 +530,9 @@ impl Service {
     }
 
     pub fn display_name(&self) -> String {
-        if self.name.is_empty() {
+        if let Some(name) = &self.custom_name {
+            name.clone()
+        } else if self.name.is_empty() {
             format!("Service {}", self.service_id)
         } else {
             self.name.clone()
@@ -687,6 +695,8 @@ mod tests {
             last_seen_unix: 0,
             favorite: false,
             hidden: false,
+            custom_name: None,
+            position: None,
         };
         assert!(service.is_tv());
         assert!(service.requires_cam());

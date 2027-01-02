@@ -136,6 +136,8 @@ pub struct SpsInfo {
     pub width: u32,
     pub height: u32,
     pub chroma_format_idc: u32,
+    /// The pictures may consist of two fields taken at different times.
+    pub interlaced: bool,
 }
 
 pub fn parse_sps(nal: &[u8]) -> Option<SpsInfo> {
@@ -225,6 +227,7 @@ pub fn parse_sps(nal: &[u8]) -> Option<SpsInfo> {
         width,
         height,
         chroma_format_idc,
+        interlaced: frame_mbs_only == 0,
     })
 }
 

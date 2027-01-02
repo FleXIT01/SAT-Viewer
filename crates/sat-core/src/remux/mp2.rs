@@ -13,6 +13,9 @@ pub(super) struct Mp2Audio {
     rate: u32,
 }
 
+/// 100 ms at 90 kHz.
+const MAX_DRIFT: u64 = 9_000;
+
 impl Mp2Audio {
     pub fn new() -> Result<Self> {
         let decoder = MpaDecoder::try_new(
@@ -27,6 +30,10 @@ impl Mp2Audio {
             next_pts: None,
             rate: 0,
         })
+    }
+
+    pub fn discard_input(&mut self) {
+        self.pending.clear();
     }
 
     pub fn convert(&mut self, pts: u64, payload: &[u8]) -> Option<(u64, Vec<u8>)> {
@@ -55,7 +62,7 @@ impl Mp2Audio {
                 self.rate = spec.rate;
                 self.encoder = Some(
                     Encoder::new(EncoderParams {
-                        bit_rate: BitRate::Cbr(if channels == 1 { 64000 } else { 128000 }),
+                        bit_rate: BitRate::Cbr(if channels == 1 { 96000 } else { 192000 }),
                         sample_rate: self.rate,
                         transport: Transport::Adts,
                         channels: if channels == 1 {
@@ -85,7 +92,11 @@ impl Mp2Audio {
         if output.is_empty() {
             return None;
         }
-        let start = self.next_pts.unwrap_or(pts);
+        // After lost packets, follow the broadcast again so that sound and picture match.
+        let start = match self.next_pts {
+            Some(next) if next.abs_diff(pts) < MAX_DRIFT => next,
+            _ => pts,
+        };
         let frames = super::aac::parse_adts(&output);
         self.next_pts = Some(start + frames.len() as u64 * 1024 * 90_000 / u64::from(self.rate));
         Some((start, output))

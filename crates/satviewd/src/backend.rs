@@ -3,7 +3,7 @@ use sat_core::channels::{ChannelDatabase, MergeStats};
 use sat_core::error::{Error, Result};
 use sat_core::model::{LockInfo, Service, Transponder};
 use sat_core::remux::{Output, Remuxer, StreamDescription, TrackKind};
-use sat_core::scan::{scan_transponder, EpgEntry, ScanOptions, ScanOutcome};
+use sat_core::scan::{scan_transponder, ScanOptions, ScanOutcome};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,7 +123,9 @@ pub fn stream_pids(service: &Service) -> Vec<u16> {
 
 pub fn scan_sources(config: &Config, database: &ChannelDatabase) -> Vec<Transponder> {
     let mut transponders: Vec<Transponder> = database.transponders();
-    for transponder in &config.transponders {
+    // Older configuration files lack later additions to the start list.
+    let start_list = sat_core::presets::startup_transponders();
+    for transponder in config.transponders.iter().chain(&start_list) {
         if transponders
             .iter()
             .all(|known| known.key() != transponder.key())
@@ -180,6 +182,7 @@ pub fn media_header(
             "mime": description.video_mime().unwrap_or_default(),
             "width": video.width,
             "height": video.height,
+            "interlaced": video.interlaced,
             "init": base64_encode(init)
         }),
         _ => serde_json::Value::Null,
@@ -217,6 +220,7 @@ mod imp {
         AdapterLayout, CamController, Demux, Frontend, LinuxDvr, LinuxSectionSource, LinuxTuner,
         Lnb, DEFAULT_ROOT,
     };
+    use std::collections::HashSet;
     use std::io::Write;
     use std::path::Path;
     use std::sync::Mutex;
@@ -490,7 +494,9 @@ mod imp {
                 break;
             }
             report.scanned_transponders += 1;
-            let outcome = scan_one(config, &layout, &transponder, &scan_options);
+            // The tuner sometimes misses the first attempt.
+            let outcome = scan_one(config, &layout, &transponder, &scan_options)
+                .or_else(|_| scan_one(config, &layout, &transponder, &scan_options));
             match outcome {
                 Ok(outcome) => {
                     report.locked_transponders += 1;
@@ -590,76 +596,52 @@ mod imp {
         })
     }
 
-    pub fn epg_for(config: &Config, service: &Service) -> Result<Vec<EpgEntry>> {
+    /// Passes on all programme data of a transponder. Without `transponder`
+    /// it reads from the one that is already tuned.
+    pub fn collect_epg(
+        config: &Config,
+        transponder: Option<&Transponder>,
+        should_stop: &dyn Fn() -> bool,
+        on_events: &mut dyn FnMut(&psi::EitInfo<'_>),
+    ) -> Result<()> {
         check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
-        let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
-        let lock = tune_for_lock(&mut tuner, &service.transponder)?;
-        if !lock.lock {
-            return Err(Error::Tuner(format!(
-                "Kein Lock auf {} – EPG nicht abrufbar",
-                service.transponder.describe()
-            )));
-        }
-        read_epg(config, service)
-    }
-
-    /// Reads the EPG from the transponder that is already tuned.
-    pub fn read_epg(config: &Config, service: &Service) -> Result<Vec<EpgEntry>> {
-        check_dvb_access()?;
-        let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
+        let _tuner = match transponder {
+            Some(transponder) => {
+                let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
+                if !tune_for_lock(&mut tuner, transponder)?.lock {
+                    return Err(Error::Tuner(format!(
+                        "Kein Lock auf {} – EPG nicht abrufbar",
+                        transponder.describe()
+                    )));
+                }
+                Some(tuner)
+            }
+            None => None,
+        };
         let mut source = LinuxSectionSource::open(&layout.demux(config.demux_base))?;
         source.watch_pid(psi::PID_EIT)?;
-        let deadline = Instant::now() + Duration::from_secs(6);
-        let mut events: Vec<EpgEntry> = Vec::new();
-        while Instant::now() < deadline {
-            match source.next_section(Duration::from_millis(300)) {
-                Ok(Some(raw)) => {
-                    let Some(section) = raw.parse() else {
-                        continue;
-                    };
-                    if !(0x4E..=0x6F).contains(&section.table_id) {
-                        continue;
-                    }
-                    let hint = if (0x50..=0x5F).contains(&section.table_id) {
-                        section.table_id_extension
-                    } else {
-                        0
-                    };
-                    for event in psi::parse_eit(hint, section.payload) {
-                        if event.service_id != service.service_id {
-                            continue;
-                        }
-                        let Some(short) = event.short_event() else {
-                            continue;
-                        };
-                        let Some((start, duration)) =
-                            psi::bcd_time_to_unix(event.start_time_bcd, event.duration_bcd)
-                        else {
-                            continue;
-                        };
-                        if events
-                            .iter()
-                            .any(|existing| existing.event_id == event.event_id)
-                        {
-                            continue;
-                        }
-                        events.push(EpgEntry {
-                            service_id: event.service_id,
-                            event_id: event.event_id,
-                            start_unix: start,
-                            duration_seconds: duration,
-                            name: sat_core::charset::decode(short.event_name),
-                            text: sat_core::charset::decode(short.text),
-                        });
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => break,
+        let started = Instant::now();
+        let mut last_new = started;
+        let mut seen = HashSet::new();
+        while started.elapsed() < Duration::from_secs(40)
+            && last_new.elapsed() < Duration::from_secs(10)
+            && !should_stop()
+        {
+            // A full buffer loses sections, but the tables repeat.
+            let Ok(Some(raw)) = source.next_section(Duration::from_millis(300)) else {
+                continue;
+            };
+            if seen.contains(&raw.data) {
+                continue;
+            }
+            if let Some(eit) = raw.parse().and_then(|section| psi::parse_eit(&section)) {
+                on_events(&eit);
+                last_new = Instant::now();
+                seen.insert(raw.data);
             }
         }
-        events.sort_by_key(|event| event.start_unix);
-        Ok(events)
+        Ok(())
     }
 
     pub fn stream_mse(
@@ -892,11 +874,12 @@ mod imp {
         Err(Error::Unsupported(MESSAGE.to_string()))
     }
 
-    pub fn epg_for(_config: &Config, _service: &Service) -> Result<Vec<EpgEntry>> {
-        Err(Error::Unsupported(MESSAGE.to_string()))
-    }
-
-    pub fn read_epg(_config: &Config, _service: &Service) -> Result<Vec<EpgEntry>> {
+    pub fn collect_epg(
+        _config: &Config,
+        _transponder: Option<&Transponder>,
+        _should_stop: &dyn Fn() -> bool,
+        _on_events: &mut dyn FnMut(&sat_core::psi::EitInfo<'_>),
+    ) -> Result<()> {
         Err(Error::Unsupported(MESSAGE.to_string()))
     }
 
@@ -964,6 +947,8 @@ mod tests {
             last_seen_unix: 0,
             favorite: false,
             hidden: false,
+            custom_name: None,
+            position: None,
         }
     }
 
@@ -1042,6 +1027,7 @@ mod protocol_tests {
                 codec: "avc1.4d401f".to_string(),
                 width: 1280,
                 height: 720,
+                interlaced: false,
             }),
             audio: Some(AudioDescription {
                 codec: "mp4a.40.2".to_string(),

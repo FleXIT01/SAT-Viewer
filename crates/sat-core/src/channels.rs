@@ -29,6 +29,36 @@ impl Default for ChannelDatabase {
     }
 }
 
+/// Network tables and start lists differ slightly in the frequency they name.
+fn is_same_service(a: &Service, b: &Service) -> bool {
+    a.service_id == b.service_id
+        && (a.transponder.key() == b.transponder.key()
+            || (a.transport_stream_id == b.transport_stream_id
+                && a.transponder.polarization == b.transponder.polarization
+                && a.transponder.stream_id == b.transponder.stream_id
+                && a.transponder
+                    .frequency_hz
+                    .abs_diff(b.transponder.frequency_hz)
+                    <= 2_000_000))
+}
+
+pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    save_text(path, &serde_json::to_string_pretty(value)?)
+}
+
+/// Replaces the file in one step, so that an interruption keeps the old one.
+pub fn save_text(path: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let temporary = temporary_path(path);
+    fs::write(&temporary, text)?;
+    fs::rename(&temporary, path)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MergeStats {
     pub added: usize,
@@ -40,7 +70,13 @@ impl ChannelDatabase {
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
             Ok(text) => {
-                let database: ChannelDatabase = serde_json::from_str(&text)?;
+                let mut database: ChannelDatabase = serde_json::from_str(&text)?;
+                // Older versions stored control codes.
+                for service in &mut database.services {
+                    service.name = crate::charset::clean(&service.name);
+                    service.provider = crate::charset::clean(&service.provider);
+                }
+                database.remove_duplicates();
                 Ok(database)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -49,16 +85,7 @@ impl ChannelDatabase {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let text = serde_json::to_string_pretty(self)?;
-        let temporary = temporary_path(path);
-        fs::write(&temporary, text)?;
-        fs::rename(&temporary, path)?;
-        Ok(())
+        save_json(path, self)
     }
 
     pub fn merge_outcome(&mut self, outcome: &ScanOutcome, now_unix: u64) -> MergeStats {
@@ -82,10 +109,10 @@ impl ChannelDatabase {
             }
         }
         for service in &outcome.services {
-            let existing = self.services.iter_mut().find(|candidate| {
-                candidate.service_id == service.service_id
-                    && candidate.transponder.key() == service.transponder.key()
-            });
+            let existing = self
+                .services
+                .iter_mut()
+                .find(|candidate| is_same_service(candidate, service));
             match existing {
                 Some(target) => {
                     let changed = target.name != service.name
@@ -128,6 +155,28 @@ impl ChannelDatabase {
         stats
     }
 
+    /// Merges entries that an earlier version stored twice.
+    fn remove_duplicates(&mut self) {
+        let mut services: Vec<Service> = Vec::with_capacity(self.services.len());
+        for service in self.services.drain(..) {
+            match services
+                .iter_mut()
+                .find(|known| is_same_service(known, &service))
+            {
+                Some(known) => {
+                    let favorite = known.favorite || service.favorite;
+                    // Network id 0 marks tuning data that did not come from the network.
+                    if known.original_network_id == 0 && service.original_network_id != 0 {
+                        *known = service;
+                    }
+                    known.favorite = favorite;
+                }
+                None => services.push(service),
+            }
+        }
+        self.services = services;
+    }
+
     pub fn visible(&self) -> Vec<&Service> {
         self.sorted()
             .into_iter()
@@ -155,10 +204,37 @@ impl ChannelDatabase {
         true
     }
 
+    /// Numbers the given services in this order. The others follow.
+    pub fn set_order(&mut self, ids: &[u32]) {
+        for service in &mut self.services {
+            service.position = ids
+                .iter()
+                .position(|id| *id == service.id)
+                .map(|index| index as u32 + 1);
+        }
+    }
+
+    /// Takes over what the user set in `current` while a scan was running.
+    pub fn keep_user_settings(&mut self, current: &ChannelDatabase) {
+        for service in &mut self.services {
+            if let Some(known) = current.by_id(service.id) {
+                service.favorite = known.favorite;
+                service.hidden = known.hidden;
+                service.custom_name = known.custom_name.clone();
+                service.position = known.position;
+            }
+        }
+    }
+
     pub fn sorted(&self) -> Vec<&Service> {
         let mut services: Vec<&Service> = self.services.iter().collect();
-        services
-            .sort_by_key(|service| (service.lcn.unwrap_or(u16::MAX), service.name.to_lowercase()));
+        services.sort_by_key(|service| {
+            (
+                service.position.unwrap_or(u32::MAX),
+                service.lcn.unwrap_or(u16::MAX),
+                service.display_name().to_lowercase(),
+            )
+        });
         services
     }
 
@@ -271,6 +347,8 @@ mod tests {
             last_seen_unix: 0,
             favorite: false,
             hidden: false,
+            custom_name: None,
+            position: None,
         }
     }
 
@@ -367,5 +445,51 @@ mod tests {
         assert_eq!(database.transponders().len(), 1);
         assert!(database.remove_service(service(1, "ORF1", Some(2)).id));
         assert_eq!(database.services.len(), 1);
+    }
+
+    #[test]
+    fn slightly_different_frequencies_are_the_same_service() {
+        let mut database = ChannelDatabase::default();
+        database.merge_outcome(&outcome(vec![service(1, "ORF1", None)]), 1);
+        let mut shifted = service(1, "ORF1", None);
+        shifted.transponder.frequency_hz += 250_000;
+        assert_eq!(
+            database
+                .merge_outcome(&outcome(vec![shifted.clone()]), 2)
+                .added,
+            0
+        );
+        shifted.favorite = true;
+        database.services.push(shifted);
+        database.remove_duplicates();
+        assert_eq!(database.services.len(), 1);
+        assert!(database.services[0].favorite);
+    }
+
+    #[test]
+    fn user_order_and_names_survive_a_scan() {
+        let mut current = ChannelDatabase::default();
+        let scanned = outcome(vec![
+            service(1, "Alpha", None),
+            service(2, "Beta", None),
+            service(3, "Gamma", None),
+        ]);
+        current.merge_outcome(&scanned, 1);
+        let id = |database: &ChannelDatabase, name: &str| {
+            let found = database.services.iter().find(|s| s.name == name);
+            found.unwrap().id
+        };
+        let (beta, gamma) = (id(&current, "Beta"), id(&current, "Gamma"));
+        let mut after_scan = current.clone();
+        current.set_order(&[gamma, beta]);
+        current.services[0].custom_name = Some("Eigener Name".into());
+        after_scan.merge_outcome(&scanned, 2);
+        after_scan.keep_user_settings(&current);
+        let names: Vec<String> = after_scan
+            .sorted()
+            .iter()
+            .map(|service| service.display_name())
+            .collect();
+        assert_eq!(names, vec!["Gamma", "Beta", "Eigener Name"]);
     }
 }

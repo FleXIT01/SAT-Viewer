@@ -1,22 +1,27 @@
 use crate::backend;
 use crate::config::Config;
 use crate::doctor;
+use crate::epg::{self, EpgStore};
 use crate::player;
 use crate::timers::{Timer, TimerStatus, TimerStore};
 use sat_core::channels::ChannelDatabase;
 use sat_core::error::{Error, Result};
-use sat_core::model::Service;
+use sat_core::model::{Service, Transponder};
 use sat_core::scan::ScanOptions;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const INDEX_HTML: &str = include_str!("../webui/index.html");
 pub const APP_JS: &str = include_str!("../webui/app.js");
+pub const GUIDE_JS: &str = include_str!("../webui/guide.js");
+pub const PICTURE_JS: &str = include_str!("../webui/picture.js");
+pub const UPDATE_JS: &str = include_str!("../webui/update.js");
+pub const CHANNELS_JS: &str = include_str!("../webui/channels.js");
 pub const STYLE_CSS: &str = include_str!("../webui/style.css");
 const MAX_BODY: usize = 256 * 1024;
 
@@ -25,10 +30,26 @@ pub struct ServerState {
     pub config_path: PathBuf,
     pub database: Mutex<ChannelDatabase>,
     streaming: Mutex<()>,
+    busy: AtomicBool,
     /// Key of the transponder in use, so that its EPG can be read meanwhile.
-    tuned: Mutex<Option<String>>,
+    tuned: Mutex<Option<Tuned>>,
+    last_use: Mutex<Instant>,
+    /// Number of background tasks that try to hold or hold the tuner.
+    background: AtomicUsize,
+    /// Number of user requests waiting for a background task to stop.
+    wanted: AtomicUsize,
+    /// Adapter and CI state from the last time the tuner was free.
+    hardware: Mutex<Option<(Instant, Value)>>,
+    epg: Mutex<EpgStore>,
+    epg_running: AtomicBool,
+    /// The user asked for the whole guide, so do not wait for an idle tuner.
+    epg_requested: AtomicBool,
+    /// Transponder whose programme the user wants to see next.
+    epg_next: Mutex<Option<Transponder>>,
+    shutting_down: AtomicBool,
     /// Id of the running timer, 0 for a manual recording.
     recording: Mutex<Option<u32>>,
+    recording_file: Mutex<Option<String>>,
     stop_recording: AtomicBool,
     /// A due timer needs the tuner. Live streams and scans give way.
     timer_waiting: AtomicBool,
@@ -36,27 +57,60 @@ pub struct ServerState {
     timers: Mutex<()>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct Tuned {
+    transponder: String,
+    since: Instant,
+}
+
 /// Exclusive use of the tuner.
 struct TunerGuard<'a> {
-    tuned: &'a Mutex<Option<String>>,
+    state: &'a ServerState,
     _lock: MutexGuard<'a, ()>,
 }
 
 impl Drop for TunerGuard<'_> {
     fn drop(&mut self) {
-        *self.tuned.lock().unwrap() = None;
+        *self.state.tuned.lock().unwrap() = None;
+        self.state.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Use of the tuner that ends as soon as somebody else needs it.
+struct BackgroundGuard<'a> {
+    state: &'a ServerState,
+    tuner: Option<TunerGuard<'a>>,
+}
+
+impl Drop for BackgroundGuard<'_> {
+    fn drop(&mut self) {
+        // Free the tuner first. Waiting requests give up when no task is left.
+        self.tuner = None;
+        self.state.background.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 impl ServerState {
     pub fn new(config: Config, database: ChannelDatabase, config_path: PathBuf) -> Self {
+        let epg = EpgStore::load(&config.epg_path());
         ServerState {
             config: Mutex::new(config),
             config_path,
             database: Mutex::new(database),
             streaming: Mutex::new(()),
+            busy: AtomicBool::new(false),
             tuned: Mutex::new(None),
+            last_use: Mutex::new(Instant::now()),
+            background: AtomicUsize::new(0),
+            wanted: AtomicUsize::new(0),
+            hardware: Mutex::new(None),
+            epg: Mutex::new(epg),
+            epg_running: AtomicBool::new(false),
+            epg_requested: AtomicBool::new(false),
+            epg_next: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
             recording: Mutex::new(None),
+            recording_file: Mutex::new(None),
             stop_recording: AtomicBool::new(false),
             timer_waiting: AtomicBool::new(false),
             timers: Mutex::new(()),
@@ -69,19 +123,63 @@ impl ServerState {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        *self.tuned.lock().unwrap() = service.map(|service| service.transponder.key());
+        self.busy.store(true, Ordering::SeqCst);
+        *self.tuned.lock().unwrap() = service.map(|service| Tuned {
+            transponder: service.transponder.key(),
+            since: Instant::now(),
+        });
         Some(TunerGuard {
-            tuned: &self.tuned,
+            state: self,
             _lock: lock,
         })
     }
 
-    /// Like `lock_tuner`, but leaves the tuner to a due timer.
+    /// Like `lock_tuner`, but leaves the tuner to a due timer and waits for
+    /// background tasks to give way.
     fn use_tuner(&self, service: Option<&Service>) -> Option<TunerGuard<'_>> {
-        if self.timer_waiting() {
+        self.wanted.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let guard = loop {
+            if self.timer_waiting() || self.shutting_down() {
+                break None;
+            }
+            // Read the count first: a task frees the tuner before it is counted out.
+            let background = self.background.load(Ordering::SeqCst) > 0;
+            let guard = self.lock_tuner(service);
+            if guard.is_some() || !background || Instant::now() >= deadline {
+                break guard;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        self.wanted.fetch_sub(1, Ordering::SeqCst);
+        *self.last_use.lock().unwrap() = Instant::now();
+        guard
+    }
+
+    fn use_in_background(&self) -> Option<BackgroundGuard<'_>> {
+        self.background.fetch_add(1, Ordering::SeqCst);
+        let mut guard = BackgroundGuard {
+            state: self,
+            tuner: None,
+        };
+        if self.must_give_way() {
             return None;
         }
-        self.lock_tuner(service)
+        guard.tuner = self.lock_tuner(None);
+        guard.tuner.is_some().then_some(guard)
+    }
+
+    fn must_give_way(&self) -> bool {
+        self.wanted.load(Ordering::SeqCst) > 0 || self.timer_waiting() || self.shutting_down()
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Whether a stream, a recording or a scan holds the tuner.
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst) && self.background.load(Ordering::SeqCst) == 0
     }
 
     fn timer_waiting(&self) -> bool {
@@ -107,10 +205,14 @@ impl ServerState {
     fn record(&self, id: u32, service: &Service, path: &Path, seconds: u64) -> Result<u64> {
         self.stop_recording.store(false, Ordering::Relaxed);
         *self.recording.lock().unwrap() = Some(id);
+        *self.recording_file.lock().unwrap() = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
         let result = backend::record_service(&self.config(), service, path, seconds, &|| {
-            self.stop_recording.load(Ordering::Relaxed)
+            self.stop_recording.load(Ordering::Relaxed) || self.shutting_down()
         });
         *self.recording.lock().unwrap() = None;
+        *self.recording_file.lock().unwrap() = None;
         result.map(|summary| summary.bytes)
     }
 
@@ -179,6 +281,7 @@ pub fn serve(state: Arc<ServerState>) -> Result<()> {
     println!("SAT-Viewer-Daemon läuft auf http://{address}");
     println!("Weboberfläche: http://{address}/ – Einstellungen: http://{address}/#einstellungen");
     spawn_timer_worker(Arc::clone(&state));
+    spawn_epg_worker(Arc::clone(&state));
     for connection in listener.incoming() {
         match connection {
             Ok(stream) => {
@@ -252,7 +355,7 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
     let method = request.method.as_str();
     let is_page = matches!(
         request.path.as_str(),
-        "/" | "/index.html" | "/app.js" | "/style.css"
+        "/" | "/index.html" | "/app.js" | "/guide.js" | "/channels.js" | "/style.css"
     );
     if !is_page && !request.is_trusted(&state.config().http.bind) {
         return send_text(
@@ -274,6 +377,30 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             "application/javascript; charset=utf-8",
             APP_JS.as_bytes(),
         ),
+        "/guide.js" => send_bytes(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            GUIDE_JS.as_bytes(),
+        ),
+        "/picture.js" => send_bytes(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            PICTURE_JS.as_bytes(),
+        ),
+        "/update.js" => send_bytes(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            UPDATE_JS.as_bytes(),
+        ),
+        "/channels.js" => send_bytes(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            CHANNELS_JS.as_bytes(),
+        ),
         "/style.css" => send_bytes(
             &mut stream,
             200,
@@ -290,26 +417,32 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             let payload = services_json(&database, exclude_hidden);
             send_json(&mut stream, 200, &payload)
         }
-        "/api/service" => {
+        "/api/services/update" => {
             if method != "POST" {
                 return send_text(&mut stream, 405, "Nur POST");
             }
-            let id = query_param(&request.query, "id").and_then(|value| value.parse::<u32>().ok());
-            let favorite = query_param(&request.query, "favorite").and_then(parse_bool);
-            let hidden = query_param(&request.query, "hidden").and_then(parse_bool);
-            let Some(id) = id else {
-                return send_text(&mut stream, 400, "Parameter id fehlt");
+            let update: ServiceUpdate = match serde_json::from_str(&request.body) {
+                Ok(update) => update,
+                Err(error) => {
+                    return send_json(
+                        &mut stream,
+                        400,
+                        &json!({ "ok": false, "error": format!("Ungültige Anfrage: {error}") }),
+                    )
+                }
             };
             let mut database = state.database.lock().unwrap();
-            if !database.set_flags(id, favorite, hidden) {
-                return send_json(
+            update.apply(&mut database);
+            let saved = database.save(&state.config().database_path());
+            drop(database);
+            match saved {
+                Ok(()) => send_json(&mut stream, 200, &json!({ "ok": true })),
+                Err(error) => send_json(
                     &mut stream,
-                    404,
-                    &json!({ "ok": false, "error": "Sender unbekannt" }),
-                );
+                    500,
+                    &json!({ "ok": false, "error": error.to_string() }),
+                ),
             }
-            let _ = database.save(&state.config().database_path());
-            send_json(&mut stream, 200, &json!({ "ok": true }))
         }
         "/api/scan" => {
             if method != "POST" {
@@ -338,16 +471,10 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 &transponders,
                 &options,
                 &mut scanned_database,
-                &|| state.timer_waiting(),
+                &|| state.timer_waiting() || state.shutting_down(),
             );
             let mut database = state.database.lock().unwrap();
-            for service in &database.services {
-                scanned_database.set_flags(
-                    service.id,
-                    Some(service.favorite),
-                    Some(service.hidden),
-                );
-            }
+            scanned_database.keep_user_settings(&database);
             if let Err(error) = scanned_database.save(&config.database_path()) {
                 return send_json(
                     &mut stream,
@@ -359,54 +486,75 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             send_json(&mut stream, 200, &json!({ "ok": true, "report": report }))
         }
         "/api/epg" => {
-            match query_param(&request.query, "id").and_then(|value| value.parse::<u32>().ok()) {
-                Some(id) => {
-                    let service = {
-                        let database = state.database.lock().unwrap();
-                        database.by_id(id).cloned()
-                    };
-                    match service {
-                        Some(service) => {
-                            let config = state.config();
-                            let guard = state.use_tuner(Some(&service));
-                            let tuned = guard.is_none()
-                                && state.tuned.lock().unwrap().as_ref()
-                                    == Some(&service.transponder.key());
-                            if guard.is_none() && !tuned {
-                                return send_json(
-                                    &mut stream,
-                                    409,
-                                    &json!({ "ok": false, "error": "Tuner ist belegt (Wiedergabe oder Aufnahme läuft)" }),
-                                );
-                            }
-                            let events = if tuned {
-                                backend::read_epg(&config, &service)
-                            } else {
-                                backend::epg_for(&config, &service)
-                            };
-                            drop(guard);
-                            match events {
-                                Ok(events) => send_json(
-                                    &mut stream,
-                                    200,
-                                    &json!({ "ok": true, "service": service.display_name(), "events": events }),
-                                ),
-                                Err(error) => send_json(
-                                    &mut stream,
-                                    200,
-                                    &json!({ "ok": false, "error": error.to_string() }),
-                                ),
-                            }
-                        }
-                        None => send_json(
-                            &mut stream,
-                            404,
-                            &json!({ "ok": false, "error": "Sender unbekannt" }),
-                        ),
-                    }
-                }
-                None => send_text(&mut stream, 400, "Parameter id fehlt"),
+            let id = query_param(&request.query, "id").and_then(|value| value.parse::<u32>().ok());
+            let service = id.and_then(|id| state.database.lock().unwrap().by_id(id).cloned());
+            let Some(service) = service else {
+                return send_json(
+                    &mut stream,
+                    404,
+                    &json!({ "ok": false, "error": "Sender unbekannt" }),
+                );
+            };
+            let now = sat_core::scan::now();
+            let transponder = service.transponder.key();
+            let epg = state.epg.lock().unwrap();
+            let events = epg.events(&service, now as i64, i64::MAX);
+            // Ask again only after a while if the transponder sent nothing.
+            let loading = events.is_empty() && epg.is_stale(&transponder, 600, now);
+            if loading {
+                *state.epg_next.lock().unwrap() = Some(service.transponder.clone());
             }
+            let payload = json!({
+                "ok": true,
+                "service": service.display_name(),
+                "events": events,
+                "loading": loading
+            });
+            drop(epg);
+            send_json(&mut stream, 200, &payload)
+        }
+        "/api/epg/refresh" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            state.epg.lock().unwrap().expire();
+            state.epg_requested.store(true, Ordering::SeqCst);
+            send_json(&mut stream, 200, &json!({ "ok": true }))
+        }
+        "/api/guide" => {
+            let time = |name: &str| {
+                query_param(&request.query, name).and_then(|value| value.parse::<i64>().ok())
+            };
+            let (Some(from), Some(until)) = (time("from"), time("until")) else {
+                return send_text(&mut stream, 400, "Parameter from und until fehlen");
+            };
+            let payload = guide_json(state, from, until);
+            send_json(&mut stream, 200, &payload)
+        }
+        "/api/shutdown" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            send_json(&mut stream, 200, &json!({ "ok": true }))?;
+            drop(stream);
+            shut_down(state);
+            std::process::exit(0);
+        }
+        "/api/update" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            if !updater_available() {
+                return send_json(
+                    &mut stream,
+                    409,
+                    &json!({ "ok": false, "error": "SAT-Viewer wurde nicht über scripts/sat-viewer.sh gestartet." }),
+                );
+            }
+            send_json(&mut stream, 200, &json!({ "ok": true }))?;
+            drop(stream);
+            shut_down(state);
+            std::process::exit(EXIT_FOR_UPDATE);
         }
         "/api/play" => {
             if method != "POST" {
@@ -565,14 +713,28 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                         &json!({ "ok": false, "error": "Sender unbekannt" }),
                     );
                 };
+                let title = query_param(&request.query, "title")
+                    .map(|title| title.trim().to_string())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| service.display_name());
+                if duration > 0 && start.saturating_add(duration) <= sat_core::scan::now() {
+                    return send_json(
+                        &mut stream,
+                        400,
+                        &json!({ "ok": false, "error": "Die Aufnahmezeit ist schon vorbei" }),
+                    );
+                }
+                let mut conflicts = Vec::new();
                 let added = state.update_timers(|store| {
-                    Some(store.add(id, &service.display_name(), start, duration).id)
+                    let id = store.add(id, &title, start, duration).id;
+                    conflicts = store.conflicts(id);
+                    Some(id)
                 });
                 match added {
                     Ok(timer_id) => send_json(
                         &mut stream,
                         200,
-                        &json!({ "ok": true, "timer_id": timer_id }),
+                        &json!({ "ok": true, "timer_id": timer_id, "conflicts": conflicts }),
                     ),
                     Err(error) => send_json(
                         &mut stream,
@@ -689,13 +851,37 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                     if !metadata.is_file() || !recording_name(name) {
                         continue;
                     }
+                    let modified = metadata
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|age| age.as_secs());
                     files.push(json!({
                         "name": name,
                         "size": metadata.len(),
+                        "modified_unix": modified,
                     }));
                 }
             }
+            files.sort_by_key(|file| std::cmp::Reverse(file["modified_unix"].as_u64()));
             send_json(&mut stream, 200, &json!({ "recordings": files }))
+        }
+        "/api/recordings/delete" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let Some(name) =
+                query_param(&request.query, "file").filter(|name| recording_name(name))
+            else {
+                return send_text(&mut stream, 400, "Ungültiger Aufnahmename");
+            };
+            if state.recording_file.lock().unwrap().as_ref() == Some(&name) {
+                return send_text(&mut stream, 409, "Diese Aufnahme läuft noch");
+            }
+            match std::fs::remove_file(state.config().recordings_dir().join(name)) {
+                Ok(()) => send_json(&mut stream, 200, &json!({ "ok": true })),
+                Err(error) => send_text(&mut stream, 500, &format!("Nicht gelöscht: {error}")),
+            }
         }
         "/api/recordings/download" => {
             if method != "GET" {
@@ -766,7 +952,7 @@ fn stream_ts(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resul
     let mut failure = None;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let result = backend::stream_service(&config, &service, &mut |chunk| {
-        if state.timer_waiting() {
+        if state.timer_waiting() || state.shutting_down() {
             return Ok(false);
         }
         if !started {
@@ -816,7 +1002,7 @@ fn stream_mse(state: &Arc<ServerState>, stream: &mut TcpStream, id: u32) -> Resu
     let mut failure = None;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let result = backend::stream_mse(&config, &service, &mut |chunk| {
-        if state.timer_waiting() {
+        if state.timer_waiting() || state.shutting_down() {
             return Ok(false);
         }
         if !started {
@@ -896,21 +1082,26 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
     state.timer_waiting.store(true, Ordering::Relaxed);
     let guard = loop {
         let guard = state.lock_tuner(Some(&service));
-        if guard.is_some() || timer.remaining(now()).is_none() {
+        if guard.is_some() || timer.remaining(now()).is_none() || state.shutting_down() {
             break guard;
         }
         std::thread::sleep(Duration::from_millis(200));
     };
     state.timer_waiting.store(false, Ordering::Relaxed);
+    if state.shutting_down() {
+        return Ok(());
+    }
     let (Some(_guard), Some(seconds)) = (guard, timer.remaining(now())) else {
         finish(&|timer| timer.fail("Verpasst, der Tuner war belegt"))?;
         return Ok(());
     };
-    let name = format!(
-        "{}-{}.ts",
-        backend::sanitize(&service.display_name()),
-        now()
-    );
+    let channel = service.display_name();
+    let title = if timer.name.is_empty() || timer.name == channel {
+        channel
+    } else {
+        format!("{}-{channel}", timer.name)
+    };
+    let name = format!("{}-{}.ts", backend::sanitize(&title), now());
     let started = finish(&|timer| {
         timer.status = TimerStatus::Running;
         timer.file = Some(name.clone());
@@ -921,6 +1112,10 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
     }
     let path = state.config().recordings_dir().join(&name);
     let result = state.record(timer.id, &service, &path, seconds);
+    if state.shutting_down() {
+        // Keep it as running, so that the next start records the rest.
+        return result.map(|_| ());
+    }
     finish(&|timer| match &result {
         Ok(_) => timer.status = TimerStatus::Done,
         Err(error) => timer.fail(&error.to_string()),
@@ -928,28 +1123,212 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
     result.map(|_| ())
 }
 
+fn spawn_epg_worker(state: Arc<ServerState>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if let Err(error) = collect_next_epg(&state) {
+            eprintln!("Programmdaten: {error}");
+        }
+    });
+}
+
+/// Reads the programme of the received transponder, or of the next one while
+/// nobody uses the tuner.
+fn collect_next_epg(state: &ServerState) -> Result<()> {
+    let now = sat_core::scan::now();
+    let config = state.config();
+    let tuned = state.tuned.lock().unwrap().clone();
+    if let Some(tuned) = tuned {
+        let key = &tuned.transponder;
+        // Give the picture time to start.
+        if tuned.since.elapsed() < Duration::from_secs(4)
+            || !state.epg.lock().unwrap().is_stale(key, 1_800, now)
+        {
+            return Ok(());
+        }
+        let is_over = || state.tuned.lock().unwrap().as_ref() != Some(&tuned);
+        return collect_epg(state, &config, key, None, &is_over);
+    }
+
+    let requested = state.epg_requested.load(Ordering::SeqCst);
+    let idle = state.last_use.lock().unwrap().elapsed() > Duration::from_secs(60);
+    let next = match state.epg_next.lock().unwrap().take() {
+        Some(transponder) => Some(transponder),
+        None if requested || idle => pending_transponders(state).into_iter().next(),
+        None => None,
+    };
+    let Some(transponder) = next else {
+        state.epg_requested.store(false, Ordering::SeqCst);
+        return Ok(());
+    };
+    let Some(_guard) = state.use_in_background() else {
+        return Ok(());
+    };
+    let give_way = || state.must_give_way();
+    collect_epg(
+        state,
+        &config,
+        &transponder.key(),
+        Some(&transponder),
+        &give_way,
+    )
+}
+
+fn collect_epg(
+    state: &ServerState,
+    config: &Config,
+    key: &str,
+    transponder: Option<&Transponder>,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<()> {
+    state.epg_running.store(true, Ordering::SeqCst);
+    let result = backend::collect_epg(config, transponder, should_stop, &mut |eit| {
+        state.epg.lock().unwrap().merge(eit);
+    });
+    state.epg_running.store(false, Ordering::SeqCst);
+    let mut epg = state.epg.lock().unwrap();
+    // Also count failures, so that a weak transponder does not block the others.
+    if !should_stop() {
+        epg.finish_collection(key, sat_core::scan::now());
+    }
+    let text = epg.to_json()?;
+    // The guide can take megabytes. Requests may read it while it is written.
+    drop(epg);
+    sat_core::channels::save_text(&config.epg_path(), &text)?;
+    result
+}
+
+/// Transponders with outdated programme data, those with favourites first.
+fn pending_transponders(state: &ServerState) -> Vec<Transponder> {
+    let now = sat_core::scan::now();
+    let database = state.database.lock().unwrap();
+    let epg = state.epg.lock().unwrap();
+    let mut pending: Vec<(Transponder, usize, usize)> = Vec::new();
+    for service in &database.services {
+        if service.hidden || !(service.is_tv() || service.is_radio()) {
+            continue;
+        }
+        let key = service.transponder.key();
+        if !epg.is_stale(&key, epg::REFRESH_SECONDS, now) {
+            continue;
+        }
+        let favorite = usize::from(service.favorite);
+        match pending.iter_mut().find(|entry| entry.0.key() == key) {
+            Some(entry) => {
+                entry.1 += favorite;
+                entry.2 += 1;
+            }
+            None => pending.push((service.transponder.clone(), favorite, 1)),
+        }
+    }
+    pending.sort_by_key(|entry| std::cmp::Reverse((entry.1, entry.2)));
+    pending.into_iter().map(|entry| entry.0).collect()
+}
+
+fn guide_json(state: &ServerState, from: i64, until: i64) -> Value {
+    let database = state.database.lock().unwrap();
+    let epg = state.epg.lock().unwrap();
+    let services: Vec<Value> = database
+        .visible()
+        .into_iter()
+        .filter_map(|service| {
+            let events = epg.events(service, from, until);
+            (!events.is_empty()).then(|| json!({ "id": service.id, "events": events }))
+        })
+        .collect();
+    json!({ "services": services })
+}
+
+#[derive(serde::Deserialize)]
+struct ServiceUpdate {
+    /// Services to change.
+    #[serde(default)]
+    ids: Vec<u32>,
+    favorite: Option<bool>,
+    hidden: Option<bool>,
+    /// An empty name restores the received one.
+    name: Option<String>,
+    /// New order of the list. An empty list restores the default order.
+    order: Option<Vec<u32>>,
+}
+
+impl ServiceUpdate {
+    fn apply(self, database: &mut ChannelDatabase) {
+        for id in self.ids {
+            database.set_flags(id, self.favorite, self.hidden);
+            let service = database.services.iter_mut().find(|item| item.id == id);
+            if let (Some(service), Some(name)) = (service, &self.name) {
+                let name = name.trim();
+                service.custom_name = (!name.is_empty()).then(|| name.to_string());
+            }
+        }
+        if let Some(order) = self.order {
+            database.set_order(&order);
+        }
+    }
+}
+
+/// Asks scripts/sat-viewer.sh to load the new version and start again.
+const EXIT_FOR_UPDATE: i32 = 10;
+
+fn updater_available() -> bool {
+    std::env::var_os("SATVIEWER_UPDATER").is_some()
+}
+
+/// Ends streams and recordings and waits until the files are complete.
+fn shut_down(state: &ServerState) {
+    state.shutting_down.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while state.streaming.try_lock().is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Wait for writers of these files.
+    let _database = state.database.lock();
+    let _timers = state.timers.lock();
+    let _epg = state.epg.lock();
+    println!("SAT-Viewer beendet.");
+}
+
+/// Adapters and CI state. They can only be read while the tuner is free.
+fn hardware_json(state: &ServerState, config: &Config) -> Value {
+    let cached = state.hardware.lock().unwrap().clone();
+    if let Some((time, hardware)) = &cached {
+        if time.elapsed() < Duration::from_secs(15) {
+            return hardware.clone();
+        }
+    }
+    let Some(_guard) = state.use_in_background() else {
+        return cached.map(|(_, hardware)| hardware).unwrap_or(json!({}));
+    };
+    let hardware = json!({
+        "adapters": backend::probe(config).unwrap_or_default(),
+        "cam": backend::ci_slots(config).unwrap_or_default(),
+    });
+    *state.hardware.lock().unwrap() = Some((Instant::now(), hardware.clone()));
+    hardware
+}
+
 fn status_json(state: &Arc<ServerState>) -> Value {
     let config = state.config();
-    let guard = state.lock_tuner(None);
-    let (adapters, cam, lock) = if guard.is_some() {
-        (
-            backend::probe(&config).unwrap_or_default(),
-            backend::ci_slots(&config).unwrap_or_default(),
-            backend::measure(&config).ok(),
-        )
-    } else {
-        (Vec::new(), Vec::new(), None)
-    };
-    let streaming = guard.is_none();
-    drop(guard);
+    let hardware = hardware_json(state, &config);
+    let streaming = state.is_busy();
+    let lock = streaming.then(|| backend::measure(&config).ok()).flatten();
+    let epg_pending = pending_transponders(state).len();
     let player = player::detect_player(&config);
     let database = state.database.lock().unwrap();
     let recording = state.recording.lock().unwrap().is_some();
     json!({
         "platform": backend::platform(),
-        "adapters": adapters,
-        "cam": cam,
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("SATVIEWER_COMMIT"),
+        "can_update": updater_available(),
+        "adapters": hardware["adapters"],
+        "cam": hardware["cam"],
         "lock": lock,
+        "epg": {
+            "running": state.epg_running.load(Ordering::SeqCst),
+            "pending": epg_pending,
+        },
         "player": player,
         "services": database.services.len(),
         "updated_unix": database.updated_unix,
@@ -984,6 +1363,10 @@ fn services_json(database: &ChannelDatabase, exclude_hidden: bool) -> Value {
                 "radio": service.is_radio(),
                 "scrambled": service.scrambled,
                 "ca_system_ids": service.ca_system_ids,
+                "received_name": service.name,
+                "position": service.position,
+                "video_type": service.streams.iter().find(|item| Some(item.pid) == service.video_pid()).map(|item| item.stream_type),
+                "playable": !service.streams.is_empty(),
                 "favorite": service.favorite,
                 "hidden": service.hidden,
                 "transponder": service.transponder.describe(),
@@ -996,14 +1379,6 @@ fn services_json(database: &ChannelDatabase, exclude_hidden: bool) -> Value {
         })
         .collect();
     json!({ "services": services })
-}
-
-fn parse_bool(value: String) -> Option<bool> {
-    match value.as_str() {
-        "1" | "true" | "ja" => Some(true),
-        "0" | "false" | "nein" => Some(false),
-        _ => None,
-    }
 }
 
 fn send_bytes(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
@@ -1188,6 +1563,8 @@ mod tests {
             last_seen_unix: 0,
             favorite: true,
             hidden: false,
+            custom_name: None,
+            position: None,
         }
     }
 
@@ -1249,20 +1626,79 @@ mod tests {
         let (state, _) = timer_state("tuned");
         let service = sample_service();
         let guard = state.use_tuner(Some(&service)).unwrap();
-        assert_eq!(
-            *state.tuned.lock().unwrap(),
-            Some(service.transponder.key())
-        );
+        let tuned = state.tuned.lock().unwrap().clone();
+        assert_eq!(tuned.unwrap().transponder, service.transponder.key());
         drop(guard);
         assert!(state.tuned.lock().unwrap().is_none());
     }
 
     #[test]
-    fn booleans_are_parsed() {
-        assert_eq!(parse_bool("true".to_string()), Some(true));
-        assert_eq!(parse_bool("1".to_string()), Some(true));
-        assert_eq!(parse_bool("0".to_string()), Some(false));
-        assert_eq!(parse_bool("vielleicht".to_string()), None);
+    fn background_work_gives_way_to_the_user() {
+        let (state, _) = timer_state("background");
+        let background = state.use_in_background().unwrap();
+        assert!(!state.is_busy());
+        let user = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || state.use_tuner(None).is_some())
+        };
+        while !state.must_give_way() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.use_in_background().is_none());
+        drop(background);
+        assert!(user.join().unwrap());
+        let live = state.use_tuner(None).unwrap();
+        assert!(state.is_busy());
+        assert!(state.use_tuner(None).is_none());
+        drop(live);
+    }
+
+    #[test]
+    fn service_updates_change_names_visibility_and_order() {
+        let mut database = ChannelDatabase::default();
+        let first = sample_service();
+        let second = Service {
+            id: 2,
+            name: "ZDF".into(),
+            lcn: None,
+            ..first.clone()
+        };
+        database.services = vec![first, second];
+        let update = |database: &mut ChannelDatabase, body: &str| {
+            serde_json::from_str::<ServiceUpdate>(body)
+                .unwrap()
+                .apply(database)
+        };
+        update(
+            &mut database,
+            r#"{"ids":[2],"name":" Zwei ","hidden":true,"order":[2,1]}"#,
+        );
+        assert_eq!(database.sorted()[0].display_name(), "Zwei");
+        assert_eq!(database.visible().len(), 1);
+        update(&mut database, r#"{"ids":[2],"name":"","order":[]}"#);
+        assert_eq!(database.sorted()[1].display_name(), "ZDF");
+        assert!(database.services[1].hidden);
+    }
+
+    #[test]
+    fn transponders_with_favourites_are_read_first() {
+        let (state, _) = timer_state("epg-order");
+        let favorite = sample_service();
+        let mut other = favorite.clone();
+        other.favorite = false;
+        other.transponder.frequency_hz += 100_000_000;
+        let keys = [favorite.transponder.key(), other.transponder.key()];
+        state.database.lock().unwrap().services = vec![other.clone(), other, favorite];
+        let pending = |state: &ServerState| -> Vec<String> {
+            pending_transponders(state)
+                .iter()
+                .map(Transponder::key)
+                .collect()
+        };
+        assert_eq!(pending(&state), keys);
+        let now = sat_core::scan::now();
+        state.epg.lock().unwrap().finish_collection(&keys[0], now);
+        assert_eq!(pending(&state), keys[1..]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 mod backend;
 mod config;
 mod doctor;
+mod epg;
 mod httpd;
 mod player;
 mod timers;
