@@ -1,27 +1,10 @@
 #!/bin/sh
-# SAT-Viewer – TBS5580 unter Linux einrichten
+# SAT-Viewer – TBS5580 (734c:5580) für den Linux-Gast bauen
 #
-# Standard: Es wird nur uebersetzt, nichts geladen. Das Laden eines
-# Geraetetreibers kann den Kernel aufhaengen; deshalb nur ausdruecklich mit
-# --load. Uebersetzt wird der Geraetetreiber (tbs5580.c) plus die Bausteine,
-# die der laufende Kernel nicht mitbringt; dvb-core und V4L2 bleiben unberuehrt.
-#
-# Aufruf:
-#   sudo ./scripts/tbs-driver.sh            # nur uebersetzen und installieren
-#   sudo ./scripts/tbs-driver.sh --load     # zusaetzlich Module laden (Risiko: Kernel haengt)
-#   sudo ./scripts/tbs-driver.sh --remove   # eigene Module wieder entfernen
-#   sudo ./scripts/tbs-driver.sh --full     # media_build mit minimaler DVB-Konfiguration
-#   sudo ./scripts/tbs-driver.sh --tbs-installer   # nur TBS-Installer drv-tbs.sh
+# Ausschließlich für den RAM-Gast. Keine Installation oder Modulaktivierung am Host.
+# Aufruf: ./scripts/tbs-driver.sh --build-only=NEUES_VERZEICHNIS
 set -eu
 
-FIRMWARE_URL="http://www.tbsdtv.com/download/document/linux/tbs-tuner-firmwares_v1.0.tar.bz2"
-TBS_INSTALLER_URL="https://www.tbsdtv.com/download/document/linux/drv-tbs.sh"
-USB_ID="734c:5580"
-WORK="/usr/src/tbsdriver"
-MODE="tiny"
-LOAD=0
-MODULES=""
-KO=""
 BUILD_ONLY=""
 MODULE_ROOT=/
 KREL="$(uname -r)"
@@ -29,10 +12,9 @@ KBUILD=""
 
 for argument in "$@"; do
     case "$argument" in
-        --full) MODE="full" ;;
-        --tbs-installer) MODE="installer" ;;
-        --load) LOAD=1 ;;
-        --remove) MODE="remove" ;;
+        --full|--tbs-installer|--load|--remove)
+            echo "Host-Treiberbetrieb nach einem Host-Stillstand ausgesetzt. Nur --build-only ist verfügbar." >&2
+            exit 1 ;;
         --build-only=*)
             BUILD_ONLY="${argument#*=}"
             [ -n "$BUILD_ONLY" ] || { echo "--build-only braucht ein neues Zielverzeichnis." >&2; exit 1; }
@@ -41,7 +23,7 @@ for argument in "$@"; do
         --release=*) KREL="${argument#*=}" ;;
         --kernel-build=*) KBUILD="${argument#*=}" ;;
         -h|--help)
-            sed -n '2,16p' "$0"
+            sed -n '2,4p' "$0"
             exit 0
             ;;
         *)
@@ -55,80 +37,29 @@ case "$KREL" in
     ''|*[!0-9A-Za-z._+-]*) echo "Ungültige Kernelversion: $KREL" >&2; exit 1 ;;
 esac
 
-if [ -n "$BUILD_ONLY" ]; then
-    [ "$MODE" = tiny ] && [ "$LOAD" = 0 ] || {
-        echo "--build-only lässt sich nur mit dem Mini-Build verwenden." >&2
-        exit 1
-    }
-    mkdir -- "$BUILD_ONLY"
-    BUILD_ONLY="$(cd "$BUILD_ONLY" && pwd -P)"
-    WORK="$BUILD_ONLY/work"
-elif [ "$MODULE_ROOT" != / ] || [ "$KREL" != "$(uname -r)" ] || [ -n "$KBUILD" ]; then
-    echo "--module-root, --release und --kernel-build setzen --build-only voraus." >&2
+[ -n "$BUILD_ONLY" ] || {
+    echo "Host-Treiberbetrieb nach einem Host-Stillstand ausgesetzt. Für den Gast --build-only=NEUES_VERZEICHNIS verwenden." >&2
     exit 1
-elif [ "$(id -u)" != 0 ]; then
-    echo "Bitte mit Root-Rechten starten: sudo $0" >&2
-    exit 1
-fi
-
+}
+mkdir -- "$BUILD_ONLY"
+BUILD_ONLY="$(cd "$BUILD_ONLY" && pwd -P)"
+WORK="$BUILD_ONLY/work"
 KBUILD="${KBUILD:-${MODULE_ROOT%/}/lib/modules/$KREL/build}"
-KMAJ="${KREL%%.*}"
-KREST="${KREL#*.}"
-KMIN="${KREST%%.*}"
-
-echo "Kernel: $KREL"
-echo "Modus:  $MODE"
-echo
-
-case "$KMAJ" in
-    ''|*[!0-9]*) echo "Kernelversion nicht lesbar, weiter auf eigenes Risiko" >&2 ;;
-    *)
-        if [ "$KMAJ" -gt 6 ] || { [ "$KMAJ" -eq 6 ] && [ "$KMIN" -gt 14 ]; }; then
-            echo "Hinweis: TBS pflegt die Quellen bis 6.14. Der Mini-Build uebersetzt nur den"
-            echo "Geraetetreiber und umgeht damit die meisten Bruchstellen; ein Restrisiko bleibt."
-            echo
-        fi
-        ;;
-esac
 
 have_module() {
     modinfo -b "$MODULE_ROOT" -k "$KREL" -F filename "$1" >/dev/null 2>&1
 }
 
-ensure_firmware() {
-    if [ -f /lib/firmware/dvb-usb-id5580.fw ] && [ -f /lib/firmware/dvb-demod-si2183-b60-01.fw ]; then
-        echo "Firmware: vorhanden"
-        return
-    fi
-    echo "Firmware: wird nach /lib/firmware entpackt"
-    (
-        cd /tmp
-        if command -v curl >/dev/null 2>&1; then
-            curl -sSfL -o tbs-firmwares.tar.bz2 "$FIRMWARE_URL"
-        else
-            wget -O tbs-firmwares.tar.bz2 "$FIRMWARE_URL"
-        fi
-        tar jxvf tbs-firmwares.tar.bz2 -C /lib/firmware/
-    )
-}
-
 ensure_sources() {
     mkdir -p "$WORK"
     cd "$WORK"
-    if [ -n "$BUILD_ONLY" ]; then
-        echo "Quellen: geprüfter Stand von TBS linux_media"
-        git init -q media
-        git -C media remote add origin https://github.com/tbsdtv/linux_media.git
-        git -C media sparse-checkout set drivers/media/usb/dvb-usb \
-            drivers/media/dvb-frontends drivers/media/tuners
-        GIT_TERMINAL_PROMPT=0 git -C media fetch --depth=1 --filter=blob:none origin 2ce787de9f6e81b4294692a45de15596ae2e1322
-        GIT_TERMINAL_PROMPT=0 git -C media -c advice.detachedHead=false checkout --detach FETCH_HEAD
-    elif [ ! -d media ]; then
-        echo "Quellen: linux_media wird geklont"
-        git clone --depth=1 https://github.com/tbsdtv/linux_media.git -b latest ./media
-    else
-        echo "Quellen: $WORK/media wird verwendet"
-    fi
+    echo "Quellen: geprüfter Stand von TBS linux_media"
+    git init -q media
+    git -C media remote add origin https://github.com/tbsdtv/linux_media.git
+    git -C media sparse-checkout set drivers/media/usb/dvb-usb \
+        drivers/media/dvb-frontends drivers/media/tuners
+    GIT_TERMINAL_PROMPT=0 git -C media fetch --depth=1 --filter=blob:none origin 2ce787de9f6e81b4294692a45de15596ae2e1322
+    GIT_TERMINAL_PROMPT=0 git -C media -c advice.detachedHead=false checkout --detach FETCH_HEAD
 }
 
 require_headers() {
@@ -138,196 +69,7 @@ require_headers() {
     fi
 }
 
-blacklist_write() {
-    mkdir -p /etc/modprobe.d
-    cat > /etc/modprobe.d/satviewer-tbs.conf <<'SATVIEWER_BLACKLIST'
-# SAT-Viewer: TBS5580-Treiber nicht automatisch laden.
-# Ein automatisch geladenes Modul kann den Kernel aufhaengen; laden nur von Hand.
-blacklist dvb_usb_tbs5580
-SATVIEWER_BLACKLIST
-}
-
-blacklist_remove() {
-    rm -f /etc/modprobe.d/satviewer-tbs.conf
-}
-
-verify_module() {
-    module_file="$1"
-    name="$(basename "$module_file" .ko)"
-    if [ ! -f "$module_file" ]; then
-        echo "  $name: nicht vorhanden"
-        return 1
-    fi
-    magic="$(modinfo -F vermagic "$module_file" 2>/dev/null | awk '{print $1}')"
-    if [ "$magic" != "$KREL" ]; then
-        echo "  $name: vermagic '$magic' passt nicht zu Kernel '$KREL'"
-        return 1
-    fi
-    depends="$(modinfo -F depends "$module_file" 2>/dev/null || true)"
-    missing=""
-    old_ifs="$IFS"
-    IFS=','
-    for dependency in $depends; do
-        if [ -n "$dependency" ] && ! modinfo -F filename "$dependency" >/dev/null 2>&1; then
-            missing="$missing $dependency"
-        fi
-    done
-    IFS="$old_ifs"
-    if [ -n "$missing" ]; then
-        echo "  $name: Abhaengigkeit fehlt:$missing"
-        return 1
-    fi
-    echo "  $name: vermagic ok, Abhaengigkeiten ok"
-    return 0
-}
-
-verify_abi() {
-    if [ -z "$KO" ] || [ ! -r /sys/kernel/btf/dvb_usb ] || ! command -v bpftool >/dev/null 2>&1; then
-        echo "  ABI-Vergleich: uebersprungen (bpftool oder BTF fehlt)"
-        return 0
-    fi
-    wanted="dvb_usb_device_properties"
-    size_of() {
-        bpftool btf dump file "$1" format raw 2>/dev/null |
-            awk -v n="$wanted" '$0 ~ ("STRUCT \x27" n "\x27") {
-                for (i = 1; i <= NF; i++) if ($i ~ /^size=/) { sub(/size=/, "", $i); print $i; exit }
-            }'
-    }
-    kernel_size="$(size_of /sys/kernel/btf/dvb_usb)"
-    module_size="$(size_of "$KO/dvb-usb-tbs5580.ko")"
-    if [ -z "$kernel_size" ] || [ -z "$module_size" ]; then
-        echo "  ABI-Vergleich: uebersprungen (keine BTF-Daten, pahole fehlt?)"
-        return 0
-    fi
-    if [ "$kernel_size" != "$module_size" ]; then
-        echo "  ABI-Vergleich: struct $wanted ist im Kernel $kernel_size Byte, im Modul $module_size Byte" >&2
-        return 1
-    fi
-    echo "  ABI-Vergleich: struct $wanted beidseitig $kernel_size Byte"
-    return 0
-}
-
-verify_all() {
-    problems=0
-    echo
-    echo "== Pruefung vor dem Laden =="
-    for module in $MODULES; do
-        verify_module "/lib/modules/$KREL/extra/$module.ko" || problems=$((problems + 1))
-    done
-    verify_abi || problems=$((problems + 1))
-    return $problems
-}
-
-finish() {
-    depmod -a
-    blacklist_write
-    echo "Module installiert: /lib/modules/$KREL/extra"
-    echo "Automatisches Laden ist gesperrt (/etc/modprobe.d/satviewer-tbs.conf)"
-    verify_all || {
-        echo >&2
-        echo "Pruefung fehlgeschlagen - es wird nichts geladen." >&2
-        echo "Module wieder entfernen: sudo $0 --remove" >&2
-        return 1
-    }
-    if [ "$LOAD" != 1 ]; then
-        echo
-        echo "Es wurde nichts geladen. Laden erst mit --load, und besser in einer Textkonsole,"
-        echo "weil ein fehlerhaftes Modul den Rechner aufhaengen kann:"
-        echo "  sudo $0 --load"
-        echo "Nach einem haengenden Laden: neu starten und"
-        echo "  sudo ls /sys/fs/pstore/ ; sudo cat /sys/fs/pstore/dmesg-ramoops-0 | tail -60"
-        echo "  sudo journalctl -k -b -1 | tail -60"
-        echo "Module wieder entfernen: sudo $0 --remove"
-        return
-    fi
-    echo
-    echo "== Laden (kann den Kernel aufhaengen) =="
-    for component in si2183 si2157 av201x; do
-        if [ -f "/lib/modules/$KREL/extra/$component.ko" ]; then
-            echo "lade $component"
-            modprobe "$component" || { echo "$component liess sich nicht laden" >&2; return 1; }
-        fi
-    done
-    echo "lade dvb_usb_tbs5580"
-    modprobe dvb_usb_tbs5580 || { echo "dvb_usb_tbs5580 liess sich nicht laden, siehe dmesg" >&2; return 1; }
-    sleep 2
-    echo
-    echo "== Kontrolle =="
-    lsusb -d "$USB_ID" 2>/dev/null || echo "Box nicht am USB-Bus sichtbar"
-    if [ -d /dev/dvb/adapter0 ]; then
-        ls -l /dev/dvb/adapter0/
-        echo "Fertig. Weiter mit: satviewd doctor && satviewd scan"
-    else
-        echo "Noch kein /dev/dvb. Naechster Blick: dmesg | tail -30"
-        echo "Danach: satviewd doctor"
-    fi
-}
-
-remove_modules() {
-    for module in dvb_usb_tbs5580 si2183 si2157 av201x; do
-        modprobe -r "$module" 2>/dev/null || true
-    done
-    for module in dvb-usb-tbs5580 si2183 si2157 av201x; do
-        rm -f "/lib/modules/$KREL/extra/$module.ko"
-    done
-    blacklist_remove
-    depmod -a
-    echo "Eigene Module entfernt, Autoload-Sperre aufgehoben."
-}
-
-if [ "$MODE" = "remove" ]; then
-    remove_modules
-    exit 0
-fi
-
-if [ "$MODE" = "installer" ]; then
-    echo "== TBS-Installer drv-tbs.sh =="
-    if curl -sSf "$TBS_INSTALLER_URL" -o /tmp/drv-tbs.sh; then
-        sh /tmp/drv-tbs.sh || {
-            echo "Der TBS-Installer ist gescheitert; Diagnose: sh -x /tmp/drv-tbs.sh" >&2
-            echo "Danach ohne Option starten: sudo $0" >&2
-            exit 1
-        }
-    else
-        echo "drv-tbs.sh nicht ladbar" >&2
-        exit 1
-    fi
-    ensure_firmware
-    echo
-    echo "Der TBS-Installer laedt Module selbst. Kontrolle:"
-    echo "  lsmod | grep -E 'tbs|dvb_usb' ; ls /dev/dvb/adapter0/ ; dmesg | tail -20"
-    exit 0
-fi
-
-if [ "$MODE" = "full" ]; then
-    require_headers
-    ensure_sources
-    ensure_firmware
-    cd "$WORK"
-    [ -d media_build ] || git clone https://github.com/tbsdtv/media_build.git
-    cd media_build
-    make dir DIR=../media
-    cd v4l
-    cat > .config <<'SATVIEWER_CONFIG'
-CONFIG_MODULES=y
-CONFIG_MEDIA_SUPPORT=m
-CONFIG_MEDIA_DIGITAL_TV_SUPPORT=y
-CONFIG_MEDIA_USB_SUPPORT=y
-CONFIG_MEDIA_SUBDRV_AUTOSELECT=n
-CONFIG_DVB_CORE=m
-CONFIG_DVB_USB=m
-CONFIG_DVB_SI2183=m
-CONFIG_MEDIA_TUNER_AV201X=m
-CONFIG_DVB_USB_TBS5580=m
-SATVIEWER_CONFIG
-    make -j"$(nproc)"
-    make install
-    finish
-    exit 0
-fi
-
 require_headers
-
 if ! command -v patch >/dev/null 2>&1; then
     echo "Das Programm patch fehlt: apt install patch" >&2
     exit 1
@@ -336,17 +78,9 @@ fi
 if ! have_module dvb_core; then
     echo "Dieser Kernel bringt kein dvb_core mit (CONFIG_DVB_CORE fehlt)." >&2
     echo "Ohne DVB-Kern kann kein Geraetetreiber laden - bitte einen Kernel mit DVB-Unterstuetzung nutzen" >&2
-    echo "oder --full verwenden, das dvb-core mitbaut." >&2
     exit 1
 fi
 
-if [ -z "$BUILD_ONLY" ] && have_module dvb_usb; then
-    echo "Der TBS5580-Treiber und der vorhandene DVB-USB-Kern können inkompatibel sein." >&2
-    echo "Prüfe den gemeinsamen Build im RAM-Gast ohne USB: sudo ./scripts/tbs-test-vm.sh --setup" >&2
-    exit 1
-fi
-
-[ -n "$BUILD_ONLY" ] || ensure_firmware
 ensure_sources
 
 USB="$WORK/media/drivers/media/usb/dvb-usb"
@@ -374,9 +108,8 @@ MODULES="dvb-usb-tbs5580"
 } > Makefile
 cp "$USB/tbs5580.c" "$USB/tbs5580.h" .
 
-if [ -n "$BUILD_ONLY" ]; then
-    # Release both locks after interrupted I2C transfers and reject incomplete USB I/O.
-    cat > tbs5580-i2c.patch <<'SATVIEWER_PATCH'
+# Release both locks after interrupted I2C transfers and reject incomplete USB I/O.
+cat > tbs5580.patch <<'SATVIEWER_PATCH'
 --- tbs5580.c
 +++ tbs5580.c
 @@ -65 +65,3 @@
@@ -402,21 +135,27 @@ if [ -n "$BUILD_ONLY" ]; then
 +	if (ret >= 0)
 +		ret = tbs5580_op_rw(d->udev, 0xa5, 0, 0, rbuf, 1,
 +				    TBS5580_READ_MSG);
-@@ -295,0 +294 @@
+@@ -277,2 +275,3 @@
+-	ret = tbs5580_op_rw(d->udev, 0xa6, 0, 0,
+-						buf, 2, TBS5580_WRITE_MSG);
++	if (ret >= 0)
++		ret = tbs5580_op_rw(d->udev, 0xa6, 0, 0, buf, 2,
++				    TBS5580_WRITE_MSG);
+@@ -295,0 +295 @@
 +	int ret;
-@@ -302,2 +301 @@
+@@ -302,2 +302 @@
 -	tbs5580_op_rw(d->udev, 0xa8, 0, 0,
 -					buf, 3, TBS5580_READ_MSG);
 +	ret = tbs5580_op_rw(d->udev, 0xa8, 0, 0, buf, 3, TBS5580_READ_MSG);
-@@ -305,0 +304,2 @@
+@@ -305,0 +305,2 @@
 +	if (ret < 0)
 +		return 0;
-@@ -374,2 +374,2 @@
+@@ -374,2 +375,2 @@
 -static int tbs5580_i2c_transfer(struct i2c_adapter *adap,
 -					struct i2c_msg msg[], int num)
 +static int tbs5580_i2c_transfer(struct i2c_adapter *adap,
 +				struct i2c_msg msg[], int num)
-@@ -378,6 +378,5 @@
+@@ -378,6 +379,5 @@
 -	struct tbs5580_state *state = (struct tbs5580_state *)d->priv;
 -	int i = 0;
 -	u8 buf6[20];
@@ -428,7 +167,7 @@ if [ -n "$BUILD_ONLY" ]; then
 +	int ret;
 +
 +	if (!d || !d->priv)
-@@ -385,4 +384,9 @@
+@@ -385,4 +385,9 @@
 -	mutex_lock(&state->ca_mutex);
 -	if (mutex_lock_interruptible(&d->i2c_mutex) < 0)
 -		return -EAGAIN;
@@ -442,7 +181,7 @@ if [ -n "$BUILD_ONLY" ]; then
 +		goto unlock_ca;
 +
 +	ret = -EOPNOTSUPP;
-@@ -391,11 +395,14 @@
+@@ -391,11 +396,14 @@
 -		buf6[0]=msg[1].len;//lenth
 -		buf6[1]=msg[0].addr<<1;//demod addr
 -		//register
@@ -468,7 +207,7 @@ if [ -n "$BUILD_ONLY" ]; then
 +		if (ret >= 0)
 +			ret = tbs5580_op_rw(d->udev, 0x91, 0, 0, msg[1].buf,
 +					    msg[1].len, TBS5580_READ_MSG);
-@@ -404,21 +411,8 @@
+@@ -404,29 +412,2 @@
 -		switch (msg[0].addr) {
 -			case 0x67:
 -			case 0x62:
@@ -490,31 +229,31 @@ if [ -n "$BUILD_ONLY" ]; then
 -				tbs5580_op_rw(d->udev, 0x91, 0, 0,
 -					inbuf, buf6[0], TBS5580_READ_MSG);
 -				memcpy(msg[0].buf, inbuf, msg[0].len);
-+		if (!msg[0].len) {
-+			ret = -EINVAL;
-+			break;
-+		}
-+		if (msg[0].addr == TBS5580_VOLTAGE_CTRL) {
-+			if (msg[0].len != 1 || (msg[0].flags & I2C_M_RD)) {
-+				ret = -EINVAL;
-+				break;
-@@ -426 +420,4 @@
+-			}
 -			//msleep(3);
-+			command[0] = 3;
-+			command[1] = msg[0].buf[0];
-+			ret = tbs5580_op_rw(d->udev, 0x8a, 0, 0, command, 2,
-+					    TBS5580_WRITE_MSG);
-@@ -428,5 +425,2 @@
+-			break;
 -			case (TBS5580_VOLTAGE_CTRL):
 -				buf6[0] = 3;
 -				buf6[1] = msg[0].buf[0];
 -				tbs5580_op_rw(d->udev, 0x8a, 0, 0,
 -						buf6, 2, TBS5580_WRITE_MSG);
++		if (!msg[0].len) {
++			ret = -EINVAL;
+@@ -435 +416,36 @@
+-
++		if (msg[0].addr == TBS5580_VOLTAGE_CTRL) {
++			if (msg[0].len != 1 || (msg[0].flags & I2C_M_RD)) {
++				ret = -EINVAL;
++				break;
++			}
++			command[0] = 3;
++			command[1] = msg[0].buf[0];
++			ret = tbs5580_op_rw(d->udev, 0x8a, 0, 0, command, 2,
++					    TBS5580_WRITE_MSG);
++			break;
 +		}
 +		if (msg[0].addr != 0x67 && msg[0].addr != 0x62 && msg[0].addr != 0x61)
-@@ -434,2 +428,23 @@
--		}
--
++			break;
 +		if (msg[0].flags & I2C_M_RD) {
 +			if (msg[0].len > sizeof(command)) {
 +				ret = -EINVAL;
@@ -538,15 +277,15 @@ if [ -n "$BUILD_ONLY" ]; then
 +			ret = tbs5580_op_rw(d->udev, 0x80, 0, 0, command,
 +					    msg[0].len + 2, TBS5580_WRITE_MSG);
 +		}
-@@ -439,0 +455 @@
+@@ -439,0 +456 @@
 +unlock_ca:
-@@ -441 +457 @@
+@@ -441 +458 @@
 -	return num;
 +	return ret < 0 ? ret : num;
-@@ -465,0 +482,2 @@
+@@ -465,0 +483,2 @@
 +	int ret;
 +
-@@ -469,4 +487,4 @@
+@@ -469,4 +488,4 @@
 -
 -	i2c_transfer(&udev_adap->dev->i2c_adap, msg, 1);
 -
@@ -555,22 +294,177 @@ if [ -n "$BUILD_ONLY" ]; then
 +	if (ret < 0)
 +		return ret;
 +	return ret == 1 ? 0 : -EIO;
-@@ -487,2 +505,3 @@
+@@ -487,9 +506,7 @@
 -		ret = tbs5580_op_rw(d->udev, 0x91, 0, 0,
 -					ibuf, 1, TBS5580_READ_MSG);
+-			if (ret < 0) {
+-				err("read eeprom failed.");
+-				return -1;
+-			} else {
+-				eepromline[i%16] = ibuf[0];
+-				eeprom[i] = ibuf[0];
+-			}
 +		if (ret >= 0)
 +			ret = tbs5580_op_rw(d->udev, 0x91, 0, 0, ibuf, 1,
 +					    TBS5580_READ_MSG);
++		if (ret < 0)
++			return ret;
++		eepromline[i % 16] = ibuf[0];
++		eeprom[i] = ibuf[0];
+@@ -512 +529 @@
+-	struct i2c_adapter *adapter;
++	struct i2c_adapter *adapter = NULL;
+@@ -536 +553,4 @@
+-	if (!i2c_client_has_driver(client_demod))
++	if (!i2c_client_has_driver(client_demod)) {
++		if (!IS_ERR_OR_NULL(client_demod))
++			i2c_unregister_device(client_demod);
++		adap->fe_adap[0].fe = NULL;
+@@ -537,0 +558,6 @@
++	}
++	if (!adapter || !adap->fe_adap[0].fe) {
++		i2c_unregister_device(client_demod);
++		adap->fe_adap[0].fe = NULL;
++		return -ENODEV;
++	}
+@@ -540,0 +567 @@
++		adap->fe_adap[0].fe = NULL;
+@@ -543 +570 @@
+-	st->i2c_client_demod = client_demod;
++
+@@ -570,3 +597,3 @@
+-		module_put(client_demod->dev.driver->owner);
+-		i2c_unregister_device(client_demod);
+-		return -ENODEV;
++		if (!IS_ERR_OR_NULL(client_tuner))
++			i2c_unregister_device(client_tuner);
++		goto fail_demod;
+@@ -576,6 +603,4 @@
+-		module_put(client_demod->dev.driver->owner);
+-		i2c_unregister_device(client_demod);
+-		return -ENODEV;
+-	}
+-
+-	st->i2c_client_tuner = client_tuner;
++		goto fail_demod;
++	}
++
++
+@@ -592,2 +617,4 @@
+-			return -ENODEV;
+-		}
++		module_put(client_tuner->dev.driver->owner);
++		i2c_unregister_device(client_tuner);
++		goto fail_demod;
++	}
+@@ -612,0 +640,2 @@
++	st->i2c_client_demod = client_demod;
++	st->i2c_client_tuner = client_tuner;
+@@ -620,0 +650,7 @@
++
++fail_demod:
++	adap->fe_adap[0].fe2 = NULL;
++	module_put(client_demod->dev.driver->owner);
++	i2c_unregister_device(client_demod);
++	adap->fe_adap[0].fe = NULL;
++	return -ENODEV;
+@@ -633,11 +669,18 @@
+-	u8 *b, *p;
+-	int ret = 0, i;
+-	u8 reset;
+-	const struct firmware *fw;
+-	switch (dev->descriptor.idProduct) {
+-	case 0x5580:
+-		ret = request_firmware(&fw, tbs5580_properties.firmware, &dev->dev);
+-		if (ret != 0) {
+-			err("did not find the firmware file. (%s) "
+-			"Please see linux/Documentation/dvb/ for more details "
+-			"on firmware-problems.", tbs5580_properties.firmware);
++	int ret, i;
++	u8 reset = 1;
++
++	/* The DVB-USB core owns the firmware and releases it after this callback. */
++	if (!frmwr || !frmwr->size || frmwr->size > 0x10000 || frmwr->size % 0x40)
++		return -EINVAL;
++
++	ret = tbs5580_op_rw(dev, 0xa0, 0x7f92, 0, &reset, 1, TBS5580_WRITE_MSG);
++	if (ret < 0)
++		return ret;
++	ret = tbs5580_op_rw(dev, 0xa0, 0xe600, 0, &reset, 1, TBS5580_WRITE_MSG);
++	if (ret < 0)
++		return ret;
++
++	for (i = 0; i < frmwr->size; i += 0x40) {
++		ret = tbs5580_op_rw(dev, 0xa0, i, 0, (u8 *)frmwr->data + i,
++				    0x40, TBS5580_WRITE_MSG);
++		if (ret < 0)
+@@ -645,41 +688,11 @@
+-		}
+-		break;
+-	default:
+-		fw = frmwr;
+-		break;
+-	}
+-	info("start downloading TBS5580 firmware");
+-	p = kmalloc(fw->size, GFP_KERNEL);
+-	reset = 1;
+-	/*stop the CPU*/
+-	tbs5580_op_rw(dev, 0xa0, 0x7f92, 0, &reset, 1, TBS5580_WRITE_MSG);
+-	tbs5580_op_rw(dev, 0xa0, 0xe600, 0, &reset, 1, TBS5580_WRITE_MSG);
+-
+-	if (p != NULL) {
+-		memcpy(p, fw->data, fw->size);
+-		for (i = 0; i < fw->size; i += 0x40) {
+-			b = (u8 *) p + i;
+-			if (tbs5580_op_rw(dev, 0xa0, i, 0, b , 0x40,
+-					TBS5580_WRITE_MSG) != 0x40) {
+-				err("error while transferring firmware");
+-				ret = -EINVAL;
+-				break;
+-			}
+-		}
+-		/* restart the CPU */
+-		reset = 0;
+-		if (ret || tbs5580_op_rw(dev, 0xa0, 0x7f92, 0, &reset, 1,
+-					TBS5580_WRITE_MSG) != 1) {
+-			err("could not restart the USB controller CPU.");
+-			ret = -EINVAL;
+-		}
+-		if (ret || tbs5580_op_rw(dev, 0xa0, 0xe600, 0, &reset, 1,
+-					TBS5580_WRITE_MSG) != 1) {
+-			err("could not restart the USB controller CPU.");
+-			ret = -EINVAL;
+-		}
+-
+-		msleep(100);
+-		kfree(p);
+-	}
+-	return ret;
++	}
++
++	reset = 0;
++	ret = tbs5580_op_rw(dev, 0xa0, 0x7f92, 0, &reset, 1, TBS5580_WRITE_MSG);
++	if (ret < 0)
++		return ret;
++	ret = tbs5580_op_rw(dev, 0xa0, 0xe600, 0, &reset, 1, TBS5580_WRITE_MSG);
++	if (ret < 0)
++		return ret;
++	msleep(100);
++	return 0;
+@@ -733,5 +746,2 @@
+-	if (0 == dvb_usb_device_init(intf, &tbs5580_properties,
+-			THIS_MODULE, NULL, adapter_nr)) {
+-		return 0;
+-	}
+-	return -ENODEV;
++	return dvb_usb_device_init(intf, &tbs5580_properties,
++				   THIS_MODULE, NULL, adapter_nr);
 SATVIEWER_PATCH
-    patch -l -p0 -i tbs5580-i2c.patch
-fi
+patch -l -p0 -i tbs5580.patch
 
-if [ -z "$BUILD_ONLY" ] && have_module si2183; then
-    echo "si2183: kommt aus dem Kernel"
-else
-    echo "si2183: wird mitgebaut (mit Anpassung fuer den Kernel-Baum)"
-    cp "$FRONT/si2183.c" "$FRONT/si2183.h" .
-    cat > si2183-kernel7.patch <<'SATVIEWER_PATCH'
+echo "si2183: wird mitgebaut (mit Anpassung fuer den Kernel-Baum)"
+cp "$FRONT/si2183.c" "$FRONT/si2183.h" .
+cat > si2183-kernel7.patch <<'SATVIEWER_PATCH'
 --- si2183.c
 +++ si2183.c
 @@ -1439,47 +1439,6 @@
@@ -689,22 +583,18 @@ else
  
  
 SATVIEWER_PATCH
-    if patch -p0 -i si2183-kernel7.patch >/dev/null; then
-        echo "si2183: dvb_frontend_ops auf den Kernel-Stand gebracht"
-    else
-        echo "si2183: Anpassung liess sich nicht anwenden (TBS-Quellen geaendert?)" >&2
-        exit 1
-    fi
-    echo "obj-m += si2183.o" >> Makefile
-    MODULES="$MODULES si2183"
-fi
-
-if [ -z "$BUILD_ONLY" ] && have_module av201x; then
-    echo "av201x: kommt aus dem Kernel"
+if patch -p0 -i si2183-kernel7.patch >/dev/null; then
+    echo "si2183: dvb_frontend_ops auf den Kernel-Stand gebracht"
 else
-    echo "av201x: wird mitgebaut (mit Anpassung fuer den Kernel-Baum)"
-    cp "$TUNER/av201x.c" "$TUNER/av201x.h" .
-    cat > av201x-kernel7.patch <<'SATVIEWER_PATCH'
+    echo "si2183: Anpassung liess sich nicht anwenden (TBS-Quellen geaendert?)" >&2
+    exit 1
+fi
+echo "obj-m += si2183.o" >> Makefile
+MODULES="$MODULES si2183"
+
+echo "av201x: wird mitgebaut (mit Anpassung fuer den Kernel-Baum)"
+cp "$TUNER/av201x.c" "$TUNER/av201x.h" .
+cat > av201x-kernel7.patch <<'SATVIEWER_PATCH'
 --- av201x.h
 +++ av201x.h
 @@ -40,16 +40,7 @@
@@ -725,16 +615,14 @@ else
  
  #endif /* AV201X_H */
 SATVIEWER_PATCH
-    if patch -p0 -i av201x-kernel7.patch >/dev/null; then
-        echo "av201x: Platzhalter aus dem Header entfernt"
-    else
-        echo "av201x: Anpassung liess sich nicht anwenden (TBS-Quellen geaendert?)" >&2
-        exit 1
-    fi
-    echo "obj-m += av201x.o" >> Makefile
-    MODULES="$MODULES av201x"
+if patch -p0 -i av201x-kernel7.patch >/dev/null; then
+    echo "av201x: Platzhalter aus dem Header entfernt"
+else
+    echo "av201x: Anpassung liess sich nicht anwenden (TBS-Quellen geaendert?)" >&2
+    exit 1
 fi
-
+echo "obj-m += av201x.o" >> Makefile
+MODULES="$MODULES av201x"
 if have_module si2157; then
     echo "si2157: kommt aus dem Kernel"
 else
@@ -755,12 +643,24 @@ done
 } >> Makefile
 MODULES="$MODULES dvb-usb"
 
-if [ -n "$BUILD_ONLY" ]; then
-    # Validate that the initramfs contains the two modules built against one private DVB-USB ABI.
-    for source in tbs5580.c dvb-usb-init.c; do
-        printf '\nMODULE_INFO(satviewer_dvb_usb_abi, "tbs-2ce787de-paired-v2");\n' >> "$source"
-    done
-fi
+# Do not leave a registered frontend behind when the second registration fails.
+cat > dvb-usb-dvb.patch <<'SATVIEWER_PATCH'
+--- dvb-usb-dvb.c
++++ dvb-usb-dvb.c
+@@ -299 +299 @@
+-			return 0;
++			return ret ? ret : -ENODEV;
+@@ -326,0 +327,3 @@
++				dvb_unregister_frontend(adap->fe_adap[i].fe);
++				dvb_frontend_detach(adap->fe_adap[i].fe);
++				adap->fe_adap[i].fe = NULL;
+SATVIEWER_PATCH
+patch -l -p0 -i dvb-usb-dvb.patch
+
+# Validate that the initramfs contains the two modules built against one private DVB-USB ABI.
+for source in tbs5580.c dvb-usb-init.c; do
+    printf '\nMODULE_INFO(satviewer_dvb_usb_abi, "tbs-2ce787de-paired-v3");\n' >> "$source"
+done
 
 echo "ccflags-y := -I$KO -I$USB -I$FRONT -I$TUNER -include linux/version.h" >> Makefile
 
@@ -768,15 +668,9 @@ echo
 echo "== Uebersetzen =="
 make -C "$KBUILD" M="$KO" modules
 
-if [ -n "$BUILD_ONLY" ]; then
-    DEST="$BUILD_ONLY/modules"
-else
-    DEST="/lib/modules/$KREL/extra"
-fi
+DEST="$BUILD_ONLY/modules"
 mkdir -p "$DEST"
 for module in $MODULES; do
     cp "$KO/$module.ko" "$DEST/"
 done
 echo "Module liegen in $DEST"
-
-[ -n "$BUILD_ONLY" ] || finish

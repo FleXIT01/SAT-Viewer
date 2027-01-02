@@ -8,6 +8,7 @@
 #   sudo ./scripts/tbs-test-vm.sh --setup  # Werkzeuge vorbereiten und Module im Gast prüfen
 #   ./scripts/tbs-test-vm.sh --host-status  # Hostzustand lesen, ohne die Box anzusprechen
 #   ./scripts/tbs-test-vm.sh --check     # Voraussetzungen prüfen
+#   ./scripts/tbs-test-vm.sh --check --usb-test  # Einzelgerät prüfen, ohne es zu öffnen
 #   ./scripts/tbs-test-vm.sh --check --experimental-vfio=0000:03:00.0
 #                                        # einen vorbereiteten USB-Controller prüfen
 #   ./scripts/tbs-test-vm.sh --print     # geplanten VM-Aufruf anzeigen
@@ -20,12 +21,11 @@
 set -eu
 
 TBS_MODULES="si2183 si2157 av201x dvb_usb dvb_usb_tbs5580"
-TBS_DVB_USB_ABI="tbs-2ce787de-paired-v2"
+TBS_DVB_USB_ABI="tbs-2ce787de-paired-v3"
 TBS_FIRMWARE="dvb-usb-id5580.fw dvb-demod-si2183-b60-01.fw"
 MODE=run
 SETUP=0
-USB=0
-EXPERIMENTAL_USB=0
+USB_TEST=0
 VFIO_CONTROLLER=""
 KEEP=0
 KERNEL=""
@@ -63,12 +63,22 @@ tbs_usb_interfaces() {
     done
 }
 
-check_host_usb() {
-    [ ! -d /sys/module/dvb_usb_tbs5580 ] ||
-        fail "Abbruch: Der TBS5580-Treiber ist bereits im Host-Kernel geladen."
-    interfaces="$(tbs_usb_interfaces)"
-    [ -z "$interfaces" ] ||
-        fail "Abbruch: Ein Host-Treiber oder USB-Prozess hat die Box bereits gebunden: $interfaces"
+check_usb_device() {
+    [ ! -d /sys/module/dvb_usb_tbs5580 ] || fail "TBS5580-Treiber im Host geladen."
+    devices="$(tbs_usb_paths)"
+    [ -n "$devices" ] || fail "Keine TBS5580 (734c:5580) erkannt."
+    [ -d "$devices" ] || fail "Mehrere TBS5580 erkannt. Nur eine Box anschließen."
+    [ -z "$(tbs_usb_interfaces)" ] || fail "Eine USB-Schnittstelle der TBS5580 ist bereits belegt."
+    command -v modinfo >/dev/null 2>&1 || fail "modinfo fehlt. Die Host-Sperre kann nicht geprüft werden."
+    if modinfo -F filename dvb_usb_tbs5580 >/dev/null 2>&1; then
+        modprobe --showconfig | awk '$1 == "blacklist" && $2 == "dvb_usb_tbs5580" { found = 1 } END { exit !found }' ||
+            fail "Der Host-Treiber hat keine Autoload-Sperre."
+    fi
+    bus="$(cat "$devices/busnum")"
+    address="$(cat "$devices/devnum")"
+    node="$(printf '/dev/bus/usb/%03d/%03d' "$bus" "$address")"
+    [ -c "$node" ] || fail "USB-Gerät fehlt: $node"
+    printf '%s\n' "$node"
 }
 
 host_status() {
@@ -93,8 +103,9 @@ for argument in "$@"; do
         --check) MODE=check ;;
         --print) MODE=print ;;
         --setup) SETUP=1 ;;
-        --usb) USB=1 ;;
-        --experimental-usb) EXPERIMENTAL_USB=1 ;;
+        --usb-test) USB_TEST=1 ;;
+        --usb|--experimental-usb)
+            fail "Physische USB-Durchreichung nach einem Host-Stillstand ausgesetzt. Der Test ohne USB bleibt verfügbar." ;;
         --experimental-vfio=*) VFIO_CONTROLLER="${argument#*=}"; [ -n "$VFIO_CONTROLLER" ] || fail "PCI-Adresse fehlt." ;;
         --host-status) MODE=host-status ;;
         --keep) KEEP=1 ;;
@@ -130,16 +141,9 @@ check_controller() {
 }
 
 if [ -n "$VFIO_CONTROLLER" ]; then
-    [ "$USB" = 0 ] && [ "$EXPERIMENTAL_USB" = 0 ] ||
-        fail "Die VFIO-Option ist eigenständig."
+    [ "$USB_TEST" = 0 ] || fail "USB-Einzelgerät und VFIO schließen sich aus."
     check_controller
     KVM=1
-fi
-
-if [ "$USB" = 1 ]; then
-    [ "$EXPERIMENTAL_USB" = 1 ] ||
-        fail "Physische USB-Durchreichung nach einem Host-Stillstand ausgesetzt. Der Test ohne USB bleibt verfügbar."
-    check_host_usb
 fi
 
 case "$RELEASE" in
@@ -158,7 +162,19 @@ if [ -n "$VIEWER" ]; then
 fi
 
 has_tuner=0
-if [ "$USB" = 1 ] || [ -n "$VFIO_CONTROLLER" ]; then
+if [ "$USB_TEST" = 1 ]; then
+    usb_node="$(check_usb_device)"
+    echo "TBS5580: $usb_node, keine gebundene Schnittstelle."
+    if [ "$MODE" = check ] && [ "$SETUP" = 0 ]; then
+        echo "USB-Vorprüfung abgeschlossen. Kein Zugriff auf die Box."
+        exit 0
+    fi
+    if [ "$MODE" = run ]; then
+        [ -t 0 ] || fail "Der USB-Test benötigt ein interaktives Terminal."
+        [ -r "$usb_node" ] && [ -w "$usb_node" ] || fail "Für den USB-Test fehlt Zugriff auf $usb_node."
+    fi
+fi
+if [ -n "$VFIO_CONTROLLER" ] || [ "$USB_TEST" = 1 ]; then
     has_tuner=1
 fi
 
@@ -222,9 +238,6 @@ setup_and_test() {
     command -v cpio >/dev/null 2>&1 || set -- "$@" cpio
     command -v ldd >/dev/null 2>&1 || set -- "$@" libc-bin
     command -v python3 >/dev/null 2>&1 || set -- "$@" python3
-    if [ "$USB" = 1 ] && ! command -v lsusb >/dev/null 2>&1; then
-        set -- "$@" usbutils
-    fi
     if [ "$has_tuner" = 1 ]; then
         for firmware in $TBS_FIRMWARE; do
             if ! find_firmware "$firmware" >/dev/null; then
@@ -285,7 +298,10 @@ setup_and_test() {
         module_updates="$MODULE_ROOT/lib/modules/$RELEASE/updates/satviewer-tbs"
         mkdir -p "$module_updates"
         cp -- "$setup_dir/build/modules/"*.ko "$module_updates/"
-        depmod -C /dev/null -b "$MODULE_ROOT" "$RELEASE"
+        # A host may already have an older TBS module in extra/ or a stock
+        # DVB-USB core in kernel/. Prefer the freshly built guest modules.
+        printf 'search updates/satviewer-tbs updates built-in\n' > "$setup_dir/depmod.conf"
+        depmod -C "$setup_dir/depmod.conf" -b "$MODULE_ROOT" "$RELEASE"
         paired_dvb_modules || fail "Der private Modulindex wählt das zusammengehörige TBS-Modulpaar nicht aus."
     fi
 
@@ -329,10 +345,10 @@ setup_and_test() {
     if [ -n "$VIEWER" ]; then
         set -- "$@" --viewer="$VIEWER" --state-dir="$STATE_DIR" --web-port="$WEB_PORT"
     fi
-    if [ "$USB" = 1 ]; then
-        sh "$0" "$@" --usb --experimental-usb
-    elif [ -n "$VFIO_CONTROLLER" ]; then
+    if [ -n "$VFIO_CONTROLLER" ]; then
         sh "$0" "$@" --experimental-vfio="$VFIO_CONTROLLER"
+    elif [ "$USB_TEST" = 1 ]; then
+        sh "$0" "$@" --usb-test
     elif [ -n "$VIEWER" ]; then
         sh "$0" "$@"
     fi
@@ -373,15 +389,6 @@ fi
 printf 'SAT-Viewer: Kernel %s, QEMU (%s), RAM-Gast ohne Host-Datenträger\n' "$RELEASE" "$accel"
 
 modules="$TBS_MODULES"
-if [ "$USB" = 1 ]; then
-    check_host_usb
-    if modinfo -F filename dvb_usb_tbs5580 >/dev/null 2>&1 &&
-       ! modprobe --showconfig | awk '$1 == "blacklist" && $2 == "dvb_usb_tbs5580" { found = 1 } END { exit !found }'; then
-        fail "Abbruch: Auf dem Host ist ein TBS5580-Modul ohne Autoload-Sperre vorhanden."
-    fi
-    command -v lsusb >/dev/null 2>&1 || fail "lsusb fehlt (Paket usbutils)."
-    lsusb -d 734c:5580 >/dev/null 2>&1 || fail "TBS5580 (734c:5580) ist am USB-Bus nicht sichtbar."
-fi
 if [ "$has_tuner" = 1 ]; then
     modules="xhci_pci $modules"
 fi
@@ -414,10 +421,11 @@ fi
 set -- qemu-system-x86_64 -no-user-config -nodefaults -accel "$accel" -cpu "$cpu" -smp 2 -m 1024 \
     -kernel "$KERNEL" -display none -serial stdio -monitor none -no-reboot -nic none \
     -append "${CMDLINE:+$CMDLINE }console=ttyS0,115200 rdinit=/init oops=panic panic=1"
-if [ "$USB" = 1 ]; then
-    set -- "$@" -device qemu-xhci,id=sat-usb
-elif [ -n "$VFIO_CONTROLLER" ]; then
+if [ -n "$VFIO_CONTROLLER" ]; then
     set -- "$@" -machine q35 -device "vfio-pci,host=$VFIO_CONTROLLER"
+elif [ "$USB_TEST" = 1 ]; then
+    set -- "$@" -device qemu-xhci,id=sat-usb \
+        -device "usb-host,bus=sat-usb.0,hostdevice=$usb_node,guest-reset=off,guest-resets-all=off"
 fi
 if [ "$viewer_mode" = 1 ]; then
     if [ "$MODE" = run ]; then
@@ -437,9 +445,6 @@ fi
 if [ "$MODE" = print ]; then
     printf 'QEMU-Argumente (eines pro Zeile):\n'
     printf '  %s\n' "$@" -initrd '<erzeugtes RAM-Abbild>'
-    if [ "$USB" = 1 ]; then
-        echo 'Die TBS5580 wird nach dem Gaststart über QMP angehängt.'
-    fi
     exit 0
 fi
 
@@ -497,6 +502,10 @@ for applet in sh mount dmesg ls sleep uname poweroff; do
 done
 if [ "$viewer_mode" = 1 ]; then
     copy_program "$VIEWER" satviewd
+    if [ "$has_tuner" = 1 ]; then
+        mkdir -p "$stage/run"
+        touch "$stage/run/satviewer-tuner-guest"
+    fi
     mkdir -p "$stage/state"
     for applet in ip wget sync umount; do
         ln -s busybox "$stage/bin/$applet"
@@ -530,7 +539,7 @@ depmod -b "$stage" "$RELEASE"
 [ -r "$stage/lib/modules/$RELEASE/modules.dep.bin" ] || fail "Modulindex für den Gast konnte nicht erzeugt werden."
 
 {
-    printf '#!/bin/sh\nexpected_release=%s\nmodules="%s"\nusb=%s\nviewer=%s\n' \
+    printf '#!/bin/sh\nexpected_release=%s\nmodules="%s"\nhas_tuner=%s\nviewer=%s\n' \
         "$RELEASE" "$modules" "$has_tuner" "$viewer_mode"
     cat <<'GUEST'
 export PATH=/bin
@@ -559,8 +568,8 @@ test_modules() {
         fi
     done
 
-    if [ "$usb" = 1 ]; then
-        report usb-ready
+    if [ "$has_tuner" = 1 ]; then
+        report waiting-for-adapter
         attempts=0
         # The TBS driver registers terrestrial reception first and satellite second.
         while [ "$attempts" -lt 15 ] && [ ! -c /dev/dvb/adapter0/frontend1 ]; do
@@ -629,14 +638,17 @@ rm -rf -- "$stage"
 
 echo "VM startet (max. ${RUN_TIMEOUT}s insgesamt, höchstens 30s ohne Fortschritt). Protokoll: $log"
 set -- "$log" "$RUN_TIMEOUT" "$@" -initrd "$initrd"
-if [ "$USB" = 1 ]; then
-    set -- --usb "$@"
-fi
 if [ "$viewer_mode" = 1 ]; then
     set -- --http-port "$WEB_PORT" "$@"
 fi
 if [ -n "$VFIO_CONTROLLER" ]; then
     check_controller
+elif [ "$USB_TEST" = 1 ]; then
+    echo "Der frühere Host-Stillstand ist ungeklärt. QEMU kann die Box beim Beenden zurücksetzen." >&2
+    printf 'TBS5580 jetzt an die VM übergeben? Zum Start TEST eingeben: ' >&2
+    read -r answer
+    [ "$answer" = TEST ] || fail "USB-Test abgebrochen."
+    [ "$(check_usb_device)" = "$usb_node" ] || fail "USB-Gerät hat sich geändert."
 fi
 vm_status=0
 python3 "$runner" "$@" || vm_status=$?
