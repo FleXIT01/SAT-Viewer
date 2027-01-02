@@ -30,16 +30,17 @@ jobs:
         run: cargo build --release --workspace
 
   install:
-    name: Installation (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+    name: Installation (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Vorinstalliertes Rust entfernen
         run: rm -rf ~/.cargo ~/.rustup
+      - name: Kernel mit DVB-Modulen bereitstellen
+        run: |
+          sudo apt-get update
+          release=$(apt-cache depends linux-image-generic | sed -n 's/^ *Depends: linux-image-\([0-9].*\)$/\1/p')
+          sudo apt-get install -y "linux-image-$release" "linux-modules-extra-$release" "linux-headers-$release"
       - name: Installieren
         run: |
           git switch -C main

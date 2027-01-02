@@ -383,8 +383,10 @@ setup_and_test() {
     fi
 }
 
-# Kernels for WSL and cloud machines lack an image or the DVB modules.
+# The driver needs Linux 6.8. Kernels for WSL and cloud machines lack an image
+# or the DVB modules.
 usable_release() {
+    printf '6.8\n%s\n' "$1" | sort -V -C || return 1
     [ -e "/boot/vmlinuz-$1" ] || return 1
     ! command -v modinfo >/dev/null 2>&1 || modinfo -k "$1" -F filename dvb_usb >/dev/null 2>&1
 }
@@ -422,9 +424,14 @@ if [ -z "$RELEASE" ]; then
     RELEASE="$(uname -r)"
     if [ -z "$KERNEL" ] && ! usable_release "$RELEASE"; then
         found="$(installed_release)"
-        if [ -z "$found" ] && [ "$SETUP" = 1 ]; then
-            install_guest_kernel
-            found="$(installed_release)"
+        if [ -z "$found" ]; then
+            # On a normal PC, the next start would use a newly installed kernel.
+            [ ! -e "/boot/vmlinuz-$RELEASE" ] ||
+                fail "Der Kernel $RELEASE ist für den Treiber zu alt oder enthält keine DVB-Module. SAT-Viewer braucht Linux ab 6.8, zum Beispiel Ubuntu 24.04."
+            if [ "$SETUP" = 1 ]; then
+                install_guest_kernel
+                found="$(installed_release)"
+            fi
         fi
         RELEASE="${found:-$RELEASE}"
     fi

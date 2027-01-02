@@ -109,7 +109,7 @@ install_build_tools() {
             fi
         done
         [ -n "$rust" ] || {
-            echo "Diese Linux-Version bietet kein Rust ab 1.77 an. Nutze Ubuntu ab 22.04, Debian ab 13 oder https://rustup.rs" >&2
+            echo "Diese Linux-Version bietet kein Rust ab 1.77 an. Nutze Ubuntu ab 24.04, Debian ab 13 oder https://rustup.rs" >&2
             return 1
         }
         # shellcheck disable=SC2086 # two package names

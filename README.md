@@ -11,7 +11,7 @@ als Ausweichweg für Formate, die der Browser nicht kann.
 
 ## Installieren und aktualisieren
 
-### Linux (Ubuntu ab 22.04, Linux Mint ab 21, Debian ab 13)
+### Linux (Ubuntu ab 24.04, Linux Mint ab 22, Debian ab 13)
 
 Diesen Befehl ins Terminal einfügen. Er braucht dein Passwort und legt SAT-Viewer im Anwendungsmenü an:
 
