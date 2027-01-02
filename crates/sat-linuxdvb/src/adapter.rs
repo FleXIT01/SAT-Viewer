@@ -9,6 +9,7 @@ use sat_core::ts::TsSectionReader;
 use sat_core::tuner::{AdapterInfo, SectionSource, TransportStream, Tuner, TunerCapabilities};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_ROOT: &str = "/dev/dvb";
@@ -53,6 +54,18 @@ pub fn adapter_path(root: &Path, adapter: u32, device: &str, index: u32) -> Path
         .join(format!("{device}{index}"))
 }
 
+/// After closing, the kernel still powers the receiver down in the background.
+/// A tuner opened during that time stays asleep and never finds a signal.
+const PAUSE_AFTER_CLOSING: Duration = Duration::from_millis(400);
+
+static LAST_CLOSED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn remaining_pause(closed: Option<Instant>, now: Instant) -> Duration {
+    closed.map_or(Duration::ZERO, |closed| {
+        PAUSE_AFTER_CLOSING.saturating_sub(now.saturating_duration_since(closed))
+    })
+}
+
 pub struct LinuxTuner {
     frontend: Frontend,
     lnb: Lnb,
@@ -60,6 +73,8 @@ pub struct LinuxTuner {
 
 impl LinuxTuner {
     pub fn open(path: &Path, lnb: Lnb) -> Result<Self> {
+        let closed = *LAST_CLOSED.lock().unwrap();
+        std::thread::sleep(remaining_pause(closed, Instant::now()));
         Ok(LinuxTuner {
             frontend: Frontend::open(path)?,
             lnb,
@@ -72,6 +87,12 @@ impl LinuxTuner {
 
     pub fn frontend(&self) -> &Frontend {
         &self.frontend
+    }
+}
+
+impl Drop for LinuxTuner {
+    fn drop(&mut self) {
+        *LAST_CLOSED.lock().unwrap() = Some(Instant::now());
     }
 }
 
@@ -234,6 +255,18 @@ impl AdapterLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuner_waits_after_it_was_closed() {
+        let closed = Instant::now();
+        let after = |milliseconds| {
+            remaining_pause(Some(closed), closed + Duration::from_millis(milliseconds))
+        };
+        assert_eq!(after(0), PAUSE_AFTER_CLOSING);
+        assert_eq!(after(100), PAUSE_AFTER_CLOSING - Duration::from_millis(100));
+        assert_eq!(after(5_000), Duration::ZERO);
+        assert_eq!(remaining_pause(None, closed), Duration::ZERO);
+    }
 
     fn make_adapter_tree(root: &Path) {
         for adapter in 0..2u32 {

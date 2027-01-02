@@ -326,6 +326,24 @@ mod imp {
         )
     }
 
+    /// Opens the tuner again if the first attempt finds no signal.
+    fn open_tuned(
+        config: &Config,
+        layout: &AdapterLayout,
+        transponder: &Transponder,
+    ) -> Result<LinuxTuner> {
+        for _ in 0..2 {
+            let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
+            if tune_for_lock(&mut tuner, transponder)?.lock {
+                return Ok(tuner);
+            }
+        }
+        Err(Error::Tuner(format!(
+            "Kein Signal auf {}. Prüfe Antennenkabel und Empfang.",
+            transponder.describe()
+        )))
+    }
+
     fn stream_filters(path: &Path, pids: &[u16]) -> Result<Vec<Demux>> {
         // Each open file descriptor owns its filter, even when they use the same demux node.
         pids.iter()
@@ -553,15 +571,7 @@ mod imp {
     ) -> Result<StreamSummary> {
         check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
-        let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
-        let lock = tune_for_lock(&mut tuner, &service.transponder)?;
-        if !lock.lock {
-            return Err(Error::Tuner(format!(
-                "Kein Lock auf {} für {}",
-                service.transponder.describe(),
-                service.display_name()
-            )));
-        }
+        let _tuner = open_tuned(config, &layout, &service.transponder)?;
         let pids = stream_pids(service);
         let mut cam = select_in_cam(config, &layout, service);
         let mut dvr = LinuxDvr::open(&layout.dvr(config.dvr))?;
@@ -607,16 +617,7 @@ mod imp {
         check_dvb_access()?;
         let layout = AdapterLayout::new(Path::new(DEFAULT_ROOT), config.adapter);
         let _tuner = match transponder {
-            Some(transponder) => {
-                let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
-                if !tune_for_lock(&mut tuner, transponder)?.lock {
-                    return Err(Error::Tuner(format!(
-                        "Kein Lock auf {} – EPG nicht abrufbar",
-                        transponder.describe()
-                    )));
-                }
-                Some(tuner)
-            }
+            Some(transponder) => Some(open_tuned(config, &layout, transponder)?),
             None => None,
         };
         let mut source = LinuxSectionSource::open(&layout.demux(config.demux_base))?;
@@ -673,15 +674,7 @@ mod imp {
                     .to_string(),
             ));
         }
-        let mut tuner = LinuxTuner::open(&layout.frontend(config.frontend), lnb(config))?;
-        let lock = tune_for_lock(&mut tuner, &service.transponder)?;
-        if !lock.lock {
-            return Err(Error::Tuner(format!(
-                "Kein Lock auf {} für {}",
-                service.transponder.describe(),
-                service.display_name()
-            )));
-        }
+        let _tuner = open_tuned(config, &layout, &service.transponder)?;
         let mut pids = Vec::new();
         if let Some(pid) = video_pid {
             pids.push(pid);
