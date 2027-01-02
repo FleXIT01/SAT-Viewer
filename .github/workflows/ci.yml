@@ -29,6 +29,36 @@ jobs:
       - name: Release-Build
         run: cargo build --release --workspace
 
+  install:
+    name: Installation (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vorinstalliertes Rust entfernen
+        run: rm -rf ~/.cargo ~/.rustup
+      - name: Installieren
+        run: |
+          git branch -f main HEAD
+          SATVIEWER_SOURCE="$PWD" sh install.sh
+      - name: Ohne Tuner starten und beenden
+        timeout-minutes: 30
+        run: |
+          viewer=~/.local/share/SAT-Viewer/scripts/sat-viewer.sh
+          "$viewer" --ohne-tuner &
+          viewer_pid=$!
+          until curl -fs http://127.0.0.1:8230/api/status; do
+            kill -0 "$viewer_pid" || exit 1
+            sleep 2
+          done
+          "$viewer" --stop
+          wait "$viewer_pid"
+      - name: Noch einmal installieren
+        run: SATVIEWER_SOURCE="$PWD" sh install.sh
+
   windows:
     name: Windows (test, build)
     runs-on: windows-latest
@@ -40,3 +70,12 @@ jobs:
         run: cargo test --workspace --all-targets
       - name: Release-Build
         run: cargo build --release --workspace
+      - name: PowerShell-Skripte prüfen
+        shell: powershell
+        run: |
+          $files = 'install.ps1', 'scripts/windows/start.ps1'
+          $problems = $files | ForEach-Object {
+            Invoke-ScriptAnalyzer -Path $_ -ExcludeRule PSAvoidUsingWriteHost, PSUseBOMForUnicodeEncodedFile
+          }
+          $problems | Format-Table -AutoSize
+          if ($problems) { exit 1 }
