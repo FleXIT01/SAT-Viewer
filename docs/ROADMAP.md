@@ -30,6 +30,7 @@ ist.
   über Media Source Extensions. Funktioniert auf Linux und Windows gleich, ohne FFmpeg/GStreamer.
 - [x] Vollbild und Ton in der Weboberfläche; Aufnahme starten/stoppen aus dem Player.
 - [x] Weiterschauen während der Aufnahme, Aufnahmen im Browser ansehen und spulen.
+- [x] Aufnahmeformat TS oder MP4, Dauer wählen, Aufnahmen umbenennen.
 - [ ] **HEVC/H.265 und UHD** – der Remuxer kann nur H.264 mit AAC oder MP2. Nötig für UHD-Sender; braucht einen
   `hvcC`-Pfad und einen Browser, der HEVC in MSE unterstützt (heute nur teilweise der Fall).
 - [ ] Umschalten der Audiospur, Teletext, Untertitel.

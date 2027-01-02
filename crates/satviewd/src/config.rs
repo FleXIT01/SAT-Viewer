@@ -41,6 +41,22 @@ pub struct PlayerConfig {
     pub command: Option<String>,
 }
 
+/// Recordings are always written as transport stream, which survives a crash.
+/// MP4 files are made from it afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordingFormat {
+    #[default]
+    Ts,
+    Mp4,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecordingConfig {
+    #[serde(default)]
+    pub format: RecordingFormat,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -61,6 +77,8 @@ pub struct Config {
     pub http: HttpConfig,
     #[serde(default)]
     pub player: PlayerConfig,
+    #[serde(default)]
+    pub recording: RecordingConfig,
     #[serde(default)]
     pub satellites: Vec<Satellite>,
     #[serde(default)]
@@ -109,6 +127,7 @@ impl Default for Config {
             data_dir: default_data_dir(),
             http: HttpConfig::default(),
             player: PlayerConfig::default(),
+            recording: RecordingConfig::default(),
             satellites: sat_core::presets::satellites(),
             transponders: sat_core::presets::startup_transponders(),
         }
@@ -147,6 +166,10 @@ impl Config {
 
     pub fn epg_path(&self) -> PathBuf {
         self.data_dir.join("epg.json")
+    }
+
+    pub fn conversions_path(&self) -> PathBuf {
+        self.data_dir.join("conversions.json")
     }
 
     pub fn recordings_dir(&self) -> PathBuf {

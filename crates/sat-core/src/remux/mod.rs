@@ -1,6 +1,7 @@
 pub mod aac;
 pub mod avc;
 pub mod boxes;
+mod file;
 mod mp2;
 pub mod pes;
 
@@ -10,9 +11,12 @@ use avc::{
     SpsInfo,
 };
 use boxes::*;
+pub use file::Mp4File;
 use pes::{PesPacket, PidDemuxer};
 
 pub const VIDEO_TIMESCALE: u32 = 90_000;
+/// Milliseconds.
+const MOVIE_TIMESCALE: u32 = 1_000;
 const FRAGMENT_TARGET: u64 = 90_000 * 2;
 const DEFAULT_FRAME_DURATION: u32 = 3_600;
 const MAX_BUFFERED_FRAMES: usize = 150;
@@ -205,6 +209,36 @@ impl Remuxer {
         self.flush_audio(out);
     }
 
+    fn push_ts_for_file(&mut self, data: &[u8]) -> Vec<(TrackKind, Vec<Sample>)> {
+        for packet in self.demuxer.feed(data) {
+            self.handle(packet);
+        }
+        let mut out = Vec::new();
+        if self.has_fragment() {
+            out.extend(self.take_video().map(|samples| (TrackKind::Video, samples)));
+            out.push((TrackKind::Audio, std::mem::take(&mut self.audio_samples)));
+        }
+        out
+    }
+
+    fn finish_for_file(&mut self) -> Vec<(TrackKind, Vec<Sample>)> {
+        for packet in self.demuxer.flush() {
+            self.handle(packet);
+        }
+        let mut video = std::mem::take(&mut self.video_samples);
+        assign_durations(&mut video, None);
+        let audio = std::mem::take(&mut self.audio_samples);
+        vec![(TrackKind::Video, video), (TrackKind::Audio, audio)]
+    }
+
+    fn avcc(&self) -> Option<Vec<u8>> {
+        Some(build_avcc(
+            self.sps.as_ref()?,
+            self.pps.as_ref()?,
+            self.sps_info.as_ref()?,
+        ))
+    }
+
     fn handle(&mut self, packet: PesPacket) {
         if Some(packet.pid) == self.video_pid {
             self.on_video(packet);
@@ -359,21 +393,20 @@ impl Remuxer {
 
     fn emit(&mut self, out: &mut Vec<Output>) {
         self.write_inits(out);
-        let video_span = span(&self.video_samples);
-        let audio_span = span(&self.audio_samples);
-        if video_span >= FRAGMENT_TARGET
-            || audio_span >= 2 * u64::from(self.audio_rate)
-            || self.video_samples.len() > MAX_BUFFERED_FRAMES
-        {
+        if self.has_fragment() {
             self.flush_video(out);
             self.flush_audio(out);
         }
     }
 
-    fn flush_video(&mut self, out: &mut Vec<Output>) {
-        if self.video_samples.is_empty() || !self.video_init_written {
-            return;
-        }
+    fn has_fragment(&self) -> bool {
+        span(&self.video_samples) >= FRAGMENT_TARGET
+            || span(&self.audio_samples) >= 2 * u64::from(self.audio_rate)
+            || self.video_samples.len() > MAX_BUFFERED_FRAMES
+    }
+
+    /// The pictures up to the last keyframe.
+    fn take_video(&mut self) -> Option<Vec<Sample>> {
         let split = match self
             .video_samples
             .iter()
@@ -381,12 +414,22 @@ impl Remuxer {
         {
             Some(index) if index > 0 => index,
             Some(_) if self.video_samples.len() > MAX_BUFFERED_FRAMES => self.video_samples.len(),
-            _ => return,
+            _ => return None,
         };
         let remaining = self.video_samples.split_off(split);
         let mut samples = std::mem::replace(&mut self.video_samples, remaining);
         let next_dts = self.video_samples.first().map(|sample| sample.dts);
         assign_durations(&mut samples, next_dts);
+        Some(samples)
+    }
+
+    fn flush_video(&mut self, out: &mut Vec<Output>) {
+        if self.video_samples.is_empty() || !self.video_init_written {
+            return;
+        }
+        let Some(samples) = self.take_video() else {
+            return;
+        };
         self.video_sequence += 1;
         let sequence = self.video_sequence;
         let data = build_fragment(sequence, &samples, true);
@@ -420,8 +463,8 @@ impl Remuxer {
             ) {
                 let avcc = build_avcc(&sps, &pps, &info);
                 let mut moov = Vec::new();
-                push_mvhd(&mut moov, 2);
-                push_video_trak(&mut moov, 1, &video, &avcc);
+                push_mvhd(&mut moov, 0, 2);
+                push_box(&mut moov, b"trak", &video_trak(1, &video, &avcc, None));
                 push_mvex(&mut moov, 1);
                 let mut init = ftyp();
                 push_box(&mut init, b"moov", &moov);
@@ -435,15 +478,8 @@ impl Remuxer {
         if !self.audio_init_written {
             if let (Some(audio), Some(asc)) = (self.description.audio.clone(), self.asc) {
                 let mut moov = Vec::new();
-                push_mvhd(&mut moov, 2);
-                push_audio_trak(
-                    &mut moov,
-                    1,
-                    &audio,
-                    asc,
-                    self.audio_rate,
-                    self.audio_channels,
-                );
+                push_mvhd(&mut moov, 0, 2);
+                push_box(&mut moov, b"trak", &audio_trak(1, &audio, asc, None));
                 push_mvex(&mut moov, 1);
                 let mut init = ftyp();
                 push_box(&mut init, b"moov", &moov);
@@ -513,13 +549,13 @@ fn build_fragment(sequence: u32, samples: &[Sample], video: bool) -> Vec<u8> {
     out
 }
 
-fn push_mvhd(moov: &mut Vec<u8>, next_track_id: u32) {
+fn push_mvhd(moov: &mut Vec<u8>, duration: u64, next_track_id: u32) {
     push_full_box(moov, b"mvhd", 0, 0, &{
         let mut payload = Vec::new();
         push_u32(&mut payload, 0);
         push_u32(&mut payload, 0);
-        push_u32(&mut payload, 1000);
-        push_u32(&mut payload, 0);
+        push_u32(&mut payload, MOVIE_TIMESCALE);
+        push_u32(&mut payload, duration as u32);
         push_u32(&mut payload, 0x0001_0000);
         push_u16(&mut payload, 0x0100);
         push_u16(&mut payload, 0);
@@ -574,7 +610,7 @@ fn assign_durations(samples: &mut [Sample], next_dts: Option<u64>) {
     }
 }
 
-fn video_sample_entry(width: u32, height: u32, avcc: &[u8]) -> Vec<u8> {
+fn video_sample_entry(width: u32, height: u32, avcc: &[u8], interlaced: bool) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(&[0u8; 6]);
     push_u16(&mut payload, 1);
@@ -596,6 +632,10 @@ fn video_sample_entry(width: u32, height: u32, avcc: &[u8]) -> Vec<u8> {
     push_u16(&mut payload, 0x0018);
     payload.extend_from_slice(&(-1i16).to_be_bytes());
     push_box(&mut payload, b"avcC", avcc);
+    if interlaced {
+        // Two fields per picture, the upper one first.
+        push_box(&mut payload, b"fiel", &[2, 9]);
+    }
     make_box(b"avc1", &payload)
 }
 
@@ -623,6 +663,8 @@ struct TrakSpec<'a> {
     volume: u16,
     sample_entry: &'a [u8],
     is_video: bool,
+    /// Missing in fragmented files, which describe their samples later.
+    samples: Option<&'a file::Track>,
 }
 
 fn push_trak(moov: &mut Vec<u8>, spec: &TrakSpec<'_>) {
@@ -636,13 +678,18 @@ fn push_trak(moov: &mut Vec<u8>, spec: &TrakSpec<'_>) {
         volume,
         sample_entry,
         is_video,
+        samples,
     } = *spec;
+    let in_movie_time =
+        |time: u64| (time * u64::from(MOVIE_TIMESCALE) / u64::from(timescale)) as u32;
+    let start = samples.map_or(0, |track| in_movie_time(track.start));
+    let duration = samples.map_or(0, file::Track::duration);
     let mut tkhd_payload = Vec::new();
     push_u32(&mut tkhd_payload, 0);
     push_u32(&mut tkhd_payload, 0);
     push_u32(&mut tkhd_payload, track_id);
     push_u32(&mut tkhd_payload, 0);
-    push_u32(&mut tkhd_payload, 0);
+    push_u32(&mut tkhd_payload, start + in_movie_time(duration));
     push_u32(&mut tkhd_payload, 0);
     push_u32(&mut tkhd_payload, 0);
     tkhd_payload.extend_from_slice(&0i16.to_be_bytes());
@@ -653,13 +700,25 @@ fn push_trak(moov: &mut Vec<u8>, spec: &TrakSpec<'_>) {
     push_u32(&mut tkhd_payload, width << 16);
     push_u32(&mut tkhd_payload, height << 16);
     push_full_box(moov, b"tkhd", 0, 0x000007, &tkhd_payload);
+    if start > 0 {
+        // The track begins later than the others.
+        let mut elst = Vec::new();
+        push_u32(&mut elst, 2);
+        push_u32(&mut elst, start);
+        push_u32(&mut elst, u32::MAX);
+        push_u32(&mut elst, 0x0001_0000);
+        push_u32(&mut elst, in_movie_time(duration));
+        push_u32(&mut elst, 0);
+        push_u32(&mut elst, 0x0001_0000);
+        push_box(moov, b"edts", &make_full_box(b"elst", 0, 0, &elst));
+    }
 
     let mut mdia_payload = Vec::new();
     let mut mdhd_payload = Vec::new();
     push_u32(&mut mdhd_payload, 0);
     push_u32(&mut mdhd_payload, 0);
     push_u32(&mut mdhd_payload, timescale);
-    push_u32(&mut mdhd_payload, 0);
+    push_u32(&mut mdhd_payload, duration as u32);
     push_u16(&mut mdhd_payload, 0x55C4);
     push_u16(&mut mdhd_payload, 0);
     push_full_box(&mut mdia_payload, b"mdhd", 0, 0, &mdhd_payload);
@@ -701,26 +760,36 @@ fn push_trak(moov: &mut Vec<u8>, spec: &TrakSpec<'_>) {
     push_u32(&mut stsd_payload, 1);
     stsd_payload.extend_from_slice(sample_entry);
     push_full_box(&mut stbl_payload, b"stsd", 0, 0, &stsd_payload);
-    for kind in [b"stts", b"stsc"] {
-        let mut payload = Vec::new();
-        push_u32(&mut payload, 0);
-        push_full_box(&mut stbl_payload, kind, 0, 0, &payload);
+    if let Some(track) = samples {
+        track.push_tables(&mut stbl_payload, !is_video);
+    } else {
+        for kind in [b"stts", b"stsc"] {
+            let mut payload = Vec::new();
+            push_u32(&mut payload, 0);
+            push_full_box(&mut stbl_payload, kind, 0, 0, &payload);
+        }
+        let mut stsz_payload = Vec::new();
+        push_u32(&mut stsz_payload, 0);
+        push_u32(&mut stsz_payload, 0);
+        push_full_box(&mut stbl_payload, b"stsz", 0, 0, &stsz_payload);
+        let mut stco_payload = Vec::new();
+        push_u32(&mut stco_payload, 0);
+        push_full_box(&mut stbl_payload, b"stco", 0, 0, &stco_payload);
     }
-    let mut stsz_payload = Vec::new();
-    push_u32(&mut stsz_payload, 0);
-    push_u32(&mut stsz_payload, 0);
-    push_full_box(&mut stbl_payload, b"stsz", 0, 0, &stsz_payload);
-    let mut stco_payload = Vec::new();
-    push_u32(&mut stco_payload, 0);
-    push_full_box(&mut stbl_payload, b"stco", 0, 0, &stco_payload);
     push_box(&mut minf_payload, b"stbl", &stbl_payload);
 
     push_box(&mut mdia_payload, b"minf", &minf_payload);
     push_box(moov, b"mdia", &mdia_payload);
 }
 
-fn push_video_trak(moov: &mut Vec<u8>, track_id: u32, video: &VideoDescription, avcc: &[u8]) {
-    let entry = video_sample_entry(video.width, video.height, avcc);
+fn video_trak(
+    track_id: u32,
+    video: &VideoDescription,
+    avcc: &[u8],
+    samples: Option<&file::Track>,
+) -> Vec<u8> {
+    let interlaced = video.interlaced && samples.is_some();
+    let entry = video_sample_entry(video.width, video.height, avcc, interlaced);
     let mut trak = Vec::new();
     push_trak(
         &mut trak,
@@ -734,24 +803,19 @@ fn push_video_trak(moov: &mut Vec<u8>, track_id: u32, video: &VideoDescription, 
             volume: 0,
             sample_entry: &entry,
             is_video: true,
+            samples,
         },
     );
-    push_box(moov, b"trak", &trak);
+    trak
 }
 
-fn push_audio_trak(
-    moov: &mut Vec<u8>,
+fn audio_trak(
     track_id: u32,
     audio: &AudioDescription,
     asc: [u8; 2],
-    sample_rate: u32,
-    channels: u8,
-) {
-    let description = AudioDescription {
-        channels,
-        ..audio.clone()
-    };
-    let entry = audio_sample_entry(&description, asc, sample_rate);
+    samples: Option<&file::Track>,
+) -> Vec<u8> {
+    let entry = audio_sample_entry(audio, asc, audio.sample_rate);
     let mut trak = Vec::new();
     push_trak(
         &mut trak,
@@ -759,15 +823,16 @@ fn push_audio_trak(
             track_id,
             handler: b"soun",
             handler_name: "SoundHandler",
-            timescale: sample_rate.max(1),
+            timescale: audio.sample_rate.max(1),
             width: 0,
             height: 0,
             volume: 0x0100,
             sample_entry: &entry,
             is_video: false,
+            samples,
         },
     );
-    push_box(moov, b"trak", &trak);
+    trak
 }
 
 #[cfg(test)]
@@ -922,6 +987,72 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn mp4_file_describes_every_sample() {
+        let remuxer = Remuxer::new(Some(0x100), Some(0x101));
+        let mut file = Mp4File::new(remuxer, std::io::Cursor::new(Vec::new())).unwrap();
+        let (mut video_cc, mut audio_cc) = (0, 0);
+        for index in 0..100u64 {
+            // Two seconds are missing after half of the pictures.
+            let gap = if index < 50 { 0 } else { 180_000 };
+            let pts = 90_000 + index * 3_600 + gap;
+            let picture = vec![0x65, index as u8, 0x88, 0x84];
+            let nal_units = [sps_720p(), pps(), picture];
+            let packet = pes(0xE0, pts, &annex_b(&nal_units));
+            file.push_ts(&ts_payload(0x100, &packet, &mut video_cc))
+                .unwrap();
+            // The sound begins 0.4 seconds later.
+            if index >= 10 {
+                let packet = pes(0xC0, pts, &adts_frame(&[index as u8; 40]));
+                file.push_ts(&ts_payload(0x101, &packet, &mut audio_cc))
+                    .unwrap();
+            }
+        }
+        let data = file.finish().unwrap().into_inner();
+        let number = |position: usize| {
+            u32::from_be_bytes(data[position..position + 4].try_into().unwrap()) as usize
+        };
+
+        assert_eq!(number(4), number_of(b"ftyp"));
+        let mdat = number(0);
+        assert_eq!(&data[mdat + 4..mdat + 8], b"mdat");
+        let moov = mdat + number(mdat + 12);
+        assert_eq!(&data[moov + 4..moov + 8], b"moov");
+        assert_eq!(moov + number(moov), data.len());
+
+        let find = |kind: &[u8; 4], from: usize| {
+            from + data[from..]
+                .windows(4)
+                .position(|part| part == kind)
+                .unwrap()
+                + 4
+        };
+        // 100 pictures of 40 ms and the gap.
+        let mvhd = find(b"mvhd", moov);
+        assert_eq!(number(mvhd + 12), 1_000);
+        assert_eq!(number(mvhd + 16), 6_000);
+        let stts = find(b"stts", moov);
+        let runs: Vec<_> = (0..number(stts + 4))
+            .map(|run| (number(stts + 8 + run * 8), number(stts + 12 + run * 8)))
+            .collect();
+        assert_eq!(runs, [(49, 3_600), (1, 183_600), (50, 3_600)]);
+        let stsz = find(b"stsz", moov);
+        assert_eq!(number(stsz + 8), 100);
+        // The first chunk starts with the first picture.
+        let co64 = find(b"co64", moov);
+        assert_eq!(number(co64 + 12), mdat + 16);
+        assert_eq!(number(mdat + 16), sps_720p().len());
+
+        let sound = find(b"soun", moov);
+        assert_eq!(number(find(b"stsz", sound) + 8), 90);
+        let elst = data[moov..].windows(4).position(|part| part == b"elst");
+        assert_eq!(number(moov + elst.unwrap() + 12), 400);
+    }
+
+    fn number_of(kind: &[u8; 4]) -> usize {
+        u32::from_be_bytes(*kind) as usize
     }
 
     #[test]

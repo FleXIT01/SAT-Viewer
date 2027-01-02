@@ -93,6 +93,14 @@
           <button id="live" class="button ghost" disabled>Zurück zu Live</button>
           <button id="fullscreen" class="button ghost" disabled>Vollbild</button>
           <button id="record" class="button ghost">Aufnehmen</button>
+          <select id="record-length" title="Dauer der Aufnahme" aria-label="Dauer der Aufnahme">
+            <option value="open">bis ich stoppe</option>
+            <option value="event">bis Sendungsende</option>
+            <option value="1800">30 Minuten</option>
+            <option value="3600">1 Stunde</option>
+            <option value="7200">2 Stunden</option>
+            <option value="10800">3 Stunden</option>
+          </select>
           <button id="external" class="button ghost" disabled>Im externen Player</button>
           <label><input type="checkbox" id="sharpen" /> Bild schärfen</label>
           <span class="now-playing" id="now-playing">–</span>
@@ -125,8 +133,14 @@
 
           <div class="subpanel hidden" id="panel-recordings">
             <div class="panel-title">Aufnahmen</div>
+            <label class="recording-format">Format neuer Aufnahmen
+              <select id="recording-format">
+                <option value="ts">TS – Original mit allen Tonspuren, für VLC</option>
+                <option value="mp4">MP4 – für Handy, Fernseher und alle Player</option>
+              </select>
+            </label>
             <div class="list compact" id="recording-list"></div>
-            <div class="hint" id="recording-hint">Beim Ansehen kannst du mit der Leiste im Bild spulen. Heruntergeladene Dateien spielt VLC ab.</div>
+            <div class="hint" id="recording-hint">Beim Ansehen kannst du mit der Leiste im Bild spulen. MP4 entsteht nach dem Ende der Aufnahme, mit gleichem Bild und der ersten Tonspur. Das geht mit HD-Sendern, alte SD-Sender bleiben TS.</div>
           </div>
 
           <div class="subpanel hidden" id="panel-settings">

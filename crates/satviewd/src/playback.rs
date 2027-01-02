@@ -1,11 +1,12 @@
 //! Plays recordings in the browser, also while they are still being written.
 
-use crate::backend::{MediaStream, StreamSink};
+use crate::backend::{new_remuxer, MediaStream, StreamSink};
 use sat_core::error::{Error, Result};
 use sat_core::psi;
+use sat_core::remux::Mp4File;
 use sat_core::ts::{TsSectionReader, TS_PACKET_SIZE, TS_SYNC_BYTE};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufWriter, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -176,7 +177,87 @@ impl Recording {
 
 /// Length of a recording in seconds.
 pub fn duration(path: &Path) -> Option<f64> {
+    if path.extension().is_some_and(|extension| extension == "mp4") {
+        return Some(read_mp4(path)?.duration);
+    }
     Recording::open(path).ok()??.duration().ok()
+}
+
+pub struct Mp4Info {
+    pub duration: f64,
+    pub interlaced: bool,
+}
+
+/// Reads the description of an MP4 file written by `convert`.
+pub fn read_mp4(path: &Path) -> Option<Mp4Info> {
+    let mut file = File::open(path).ok()?;
+    let number = |data: &[u8]| Some(u32::from_be_bytes(data.try_into().ok()?));
+    let mut position = 0;
+    loop {
+        let head = read_at(&mut file, position, 16).ok()?;
+        let size = match number(head.get(..4)?)? {
+            1 => u64::from_be_bytes(head.get(8..16)?.try_into().ok()?),
+            size => u64::from(size),
+        };
+        if &head[4..8] == b"moov" {
+            // The file header and the start of each track are enough.
+            let moov = read_at(&mut file, position, size.min(4096) as usize).ok()?;
+            let time = moov.windows(4).position(|kind| kind == b"mvhd")? + 16;
+            let scale = number(moov.get(time..time + 4)?)?;
+            let duration = number(moov.get(time + 4..time + 8)?)?;
+            return Some(Mp4Info {
+                duration: f64::from(duration) / f64::from(scale.max(1)),
+                interlaced: moov.windows(4).any(|kind| kind == b"fiel"),
+            });
+        }
+        if size < 8 {
+            return None;
+        }
+        position += size;
+    }
+}
+
+/// Writes a recording as MP4 without changing the picture. `go_on` gets the
+/// progress from 0 to 1. Returns `false` if it stopped the conversion.
+pub fn convert(source: &Path, target: &Path, go_on: &mut dyn FnMut(f64) -> bool) -> Result<bool> {
+    let unreadable = || Error::Unsupported("Die Aufnahme enthält keinen lesbaren Sender.".into());
+    let mut recording = Recording::open(source)?.ok_or_else(unreadable)?;
+    let Program { video, audio, .. } = recording.program;
+    if video.is_some_and(|(_, stream_type)| stream_type != 0x1b) {
+        return Err(Error::Unsupported(
+            "MP4 geht nur mit HD-Sendern in H.264. Die Aufnahme bleibt im Format TS.".into(),
+        ));
+    }
+    let expected = recording.duration()?;
+    let size = recording.file.metadata()?.len().max(1);
+    let output = BufWriter::with_capacity(1 << 20, File::create(target)?);
+    let mut mp4 = Mp4File::new(new_remuxer(video, audio)?, output)?;
+    recording.file.seek(SeekFrom::Start(0))?;
+    let mut buffer = vec![0; BLOCK * 8];
+    let mut done = 0;
+    loop {
+        let read = recording.file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        mp4.push_ts(&buffer[..read])?;
+        done += read as u64;
+        if !go_on(done as f64 / size as f64) {
+            return Ok(false);
+        }
+    }
+    let output = mp4.finish()?.into_inner();
+    output
+        .map_err(|error| Error::Io(error.into_error()))?
+        .sync_all()?;
+    // The original may be deleted afterwards, so nothing may be missing.
+    let written = read_mp4(target).map_or(0.0, |info| info.duration);
+    if written + 5.0 + expected * 0.01 < expected {
+        return Err(Error::Unsupported(format!(
+            "Nur {written:.0} von {expected:.0} Sekunden ließen sich umwandeln."
+        )));
+    }
+    Ok(true)
 }
 
 pub struct Playback {

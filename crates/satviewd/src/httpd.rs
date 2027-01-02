@@ -1,5 +1,6 @@
 use crate::backend;
-use crate::config::Config;
+use crate::config::{Config, RecordingFormat};
+use crate::conversion::{self, Job, Queue};
 use crate::doctor;
 use crate::epg::{self, EpgStore};
 use crate::playback::{self, Playback, StartAt};
@@ -11,7 +12,7 @@ use sat_core::model::{Service, Transponder};
 use sat_core::scan::ScanOptions;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -55,6 +56,9 @@ pub struct ServerState {
     shutting_down: AtomicBool,
     recording: Mutex<Option<Recording>>,
     stop_recording: AtomicBool,
+    /// Why the last recording ended early.
+    recording_problem: Mutex<Option<String>>,
+    conversions: Queue,
     /// A due timer needs the tuner. Live streams and scans give way.
     timer_waiting: AtomicBool,
     /// Held while timers.json is read, changed and written.
@@ -69,6 +73,7 @@ struct Recording {
     channel: String,
     file: String,
     since_unix: u64,
+    until_unix: u64,
 }
 
 /// Lets others see the recording as long as it runs.
@@ -116,6 +121,7 @@ impl Drop for BackgroundGuard<'_> {
 impl ServerState {
     pub fn new(config: Config, database: ChannelDatabase, config_path: PathBuf) -> Self {
         let epg = EpgStore::load(&config.epg_path());
+        let conversions = Queue::load(config.conversions_path());
         ServerState {
             config: Mutex::new(config),
             config_path,
@@ -136,6 +142,8 @@ impl ServerState {
             shutting_down: AtomicBool::new(false),
             recording: Mutex::new(None),
             stop_recording: AtomicBool::new(false),
+            recording_problem: Mutex::new(None),
+            conversions,
             timer_waiting: AtomicBool::new(false),
             timers: Mutex::new(()),
         }
@@ -230,24 +238,71 @@ impl ServerState {
         timer_id: u32,
         service: &Service,
         file: &str,
+        seconds: u64,
     ) -> RecordingGuard<'_> {
-        self.stop_recording.store(false, Ordering::Relaxed);
+        *self.recording_problem.lock().unwrap() = None;
         *self.recording.lock().unwrap() = Some(Recording {
             timer_id,
             service_id: service.id,
             channel: service.display_name(),
             file: file.to_string(),
             since_unix: sat_core::scan::now(),
+            until_unix: sat_core::scan::now() + seconds,
         });
         RecordingGuard(self)
     }
 
+    fn must_stop_recording(&self) -> bool {
+        self.stop_recording.load(Ordering::Relaxed) || self.shutting_down()
+    }
+
     /// Records while the caller holds the tuner.
-    fn record(&self, service: &Service, path: &Path, seconds: u64) -> Result<u64> {
-        backend::record_service(&self.config(), service, path, seconds, &|| {
-            self.stop_recording.load(Ordering::Relaxed) || self.shutting_down()
-        })
-        .map(|summary| summary.bytes)
+    fn record(&self, service: &Service, name: &str, seconds: u64) -> Result<u64> {
+        let config = self.config();
+        let path = config.recordings_dir().join(name);
+        let result = backend::record_service(&config, service, &path, seconds, &|| {
+            self.must_stop_recording()
+        });
+        if config.recording.format == RecordingFormat::Mp4 && path.exists() {
+            self.conversions.add(Job {
+                file: name.to_string(),
+                keep_original: false,
+            })?;
+        }
+        result.map(|summary| summary.bytes)
+    }
+
+    /// Records until the time is over or the user stops. After an interruption
+    /// it goes on in a new file.
+    fn record_manually(&self, service: &Service, title: &str, mut name: String, seconds: u64) {
+        let end = Instant::now() + Duration::from_secs(seconds);
+        let mut interruptions = 0;
+        loop {
+            let left = end.saturating_duration_since(Instant::now()).as_secs();
+            let recording = self.announce_recording(0, service, &name, left);
+            let result = self.record(service, &name, left.max(1));
+            let received = self.config().recordings_dir().join(&name).exists();
+            let problem = match result {
+                Ok(bytes) => {
+                    println!("Aufnahme beendet: {name} ({bytes} Bytes)");
+                    return;
+                }
+                Err(error) => error.to_string(),
+            };
+            eprintln!("Aufnahme unterbrochen: {problem}");
+            interruptions += u32::from(received);
+            // Without any reception at the start, trying again is no use.
+            let give_up = interruptions == 0 || interruptions > MAX_INTERRUPTIONS;
+            if !give_up {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            if give_up || self.must_stop_recording() || Instant::now() >= end {
+                *self.recording_problem.lock().unwrap() = Some(problem);
+                return;
+            }
+            name = recording_file_name(title, service);
+            drop(recording);
+        }
     }
 
     fn running_recording(&self) -> Option<Recording> {
@@ -280,6 +335,8 @@ pub struct Request {
     host: Option<String>,
     origin: Option<String>,
     fetch_site: Option<String>,
+    /// Requested part of a file.
+    range: Option<String>,
 }
 
 impl Request {
@@ -328,6 +385,7 @@ pub fn serve(state: Arc<ServerState>) -> Result<()> {
     println!("Weboberfläche: http://{address}/ – Einstellungen: http://{address}/#einstellungen");
     spawn_timer_worker(Arc::clone(&state));
     spawn_epg_worker(Arc::clone(&state));
+    spawn_conversion_worker(Arc::clone(&state));
     for connection in listener.incoming() {
         match connection {
             Ok(stream) => {
@@ -351,7 +409,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
         return Ok(None);
     }
     let mut content_length = 0usize;
-    let (mut host, mut origin, mut fetch_site) = (None, None, None);
+    let (mut host, mut origin, mut fetch_site, mut range) = (None, None, None, None);
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
@@ -366,6 +424,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
                 "content-length" => content_length = value.parse().unwrap_or(0),
                 "host" => host = Some(value.to_ascii_lowercase()),
                 "origin" => origin = Some(value.to_ascii_lowercase()),
+                "range" => range = Some(value.to_ascii_lowercase()),
                 "sec-fetch-site" => fetch_site = Some(value.to_ascii_lowercase()),
                 _ => {}
             }
@@ -390,6 +449,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
         host,
         origin,
         fetch_site,
+        range,
     }))
 }
 
@@ -917,7 +977,6 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                     &json!({ "ok": false, "error": "Sender unbekannt" }),
                 );
             };
-            let config = state.config();
             let now = sat_core::scan::now();
             let event = {
                 let epg = state.epg.lock().unwrap();
@@ -925,8 +984,8 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                     .first()
                     .map(|event| event.name.clone())
             };
-            let name = recording_file_name(event.as_deref().unwrap_or_default(), &service);
-            let path = config.recordings_dir().join(&name);
+            let title = event.unwrap_or_default();
+            let name = recording_file_name(&title, &service);
             let state_clone = Arc::clone(state);
             let log_name = name.clone();
             let (started, ready) = std::sync::mpsc::sync_channel(0);
@@ -934,14 +993,13 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 let Some(_guard) = state_clone.use_tuner(Some(&service)) else {
                     return;
                 };
-                let _recording = state_clone.announce_recording(0, &service, &log_name);
+                state_clone.stop_recording.store(false, Ordering::Relaxed);
+                let recording = state_clone.announce_recording(0, &service, &log_name, seconds);
                 if started.send(()).is_err() {
                     return;
                 }
-                match state_clone.record(&service, &path, seconds) {
-                    Ok(bytes) => println!("Aufnahme beendet: {log_name} ({bytes} Bytes)"),
-                    Err(error) => eprintln!("Aufnahme fehlgeschlagen: {error}"),
-                }
+                drop(recording);
+                state_clone.record_manually(&service, &title, log_name, seconds);
             });
             if ready.recv().is_err() {
                 return send_json(
@@ -995,6 +1053,9 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                         "size": metadata.len(),
                         "modified_unix": modified,
                         "duration_seconds": playback::duration(&entry.path()),
+                        "interlaced": playback::read_mp4(&entry.path())
+                            .is_some_and(|info| info.interlaced),
+                        "converting": state.conversions.progress(name),
                         "running": state.is_recording_to(name),
                     }));
                 }
@@ -1011,12 +1072,63 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             else {
                 return send_text(&mut stream, 400, "Ungültiger Aufnahmename");
             };
-            if state.is_recording_to(&name) {
-                return send_text(&mut stream, 409, "Diese Aufnahme läuft noch");
+            if let Some(reason) = in_use(state, &name) {
+                return send_text(&mut stream, 409, reason);
             }
             match std::fs::remove_file(state.config().recordings_dir().join(name)) {
                 Ok(()) => send_json(&mut stream, 200, &json!({ "ok": true })),
                 Err(error) => send_text(&mut stream, 500, &format!("Nicht gelöscht: {error}")),
+            }
+        }
+        "/api/recordings/convert" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let Some(name) = query_param(&request.query, "file")
+                .filter(|name| recording_name(name) && name.ends_with(".ts"))
+            else {
+                return send_text(&mut stream, 400, "Ungültiger Aufnahmename");
+            };
+            let path = state.config().recordings_dir().join(&name);
+            if let Some(reason) = in_use(state, &name) {
+                return send_text(&mut stream, 409, reason);
+            }
+            if !path.is_file() {
+                return send_text(&mut stream, 404, "Aufnahme nicht gefunden");
+            }
+            if conversion::target(&path).exists() {
+                return send_text(&mut stream, 409, "Diese Aufnahme gibt es schon als MP4");
+            }
+            state.conversions.add(Job {
+                file: name,
+                keep_original: true,
+            })?;
+            send_json(&mut stream, 200, &json!({ "ok": true }))
+        }
+        "/api/recordings/rename" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let Some(name) =
+                query_param(&request.query, "file").filter(|name| recording_name(name))
+            else {
+                return send_text(&mut stream, 400, "Ungültiger Aufnahmename");
+            };
+            let title = query_param(&request.query, "title").unwrap_or_default();
+            if title.trim().is_empty() {
+                return send_text(&mut stream, 400, "Der Name ist leer");
+            }
+            if let Some(reason) = in_use(state, &name) {
+                return send_text(&mut stream, 409, reason);
+            }
+            let directory = state.config().recordings_dir();
+            let renamed = renamed_recording(&name, &title);
+            if renamed != name && directory.join(&renamed).exists() {
+                return send_text(&mut stream, 409, "Diesen Namen gibt es schon");
+            }
+            match std::fs::rename(directory.join(&name), directory.join(&renamed)) {
+                Ok(()) => send_json(&mut stream, 200, &json!({ "ok": true, "file": renamed })),
+                Err(error) => send_text(&mut stream, 500, &format!("Nicht umbenannt: {error}")),
             }
         }
         "/api/recordings/download" => {
@@ -1035,14 +1147,7 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             if !metadata.is_file() {
                 return send_text(&mut stream, 404, "Aufnahme nicht gefunden");
             }
-            let mut input = std::fs::File::open(file)?.take(metadata.len());
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Disposition: attachment\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                metadata.len()
-            )?;
-            std::io::copy(&mut input, &mut stream)?;
-            Ok(())
+            send_file(&mut stream, &file, metadata.len(), request.range.as_deref())
         }
         other if other.starts_with("/stream/") => {
             let id = other.trim_start_matches("/stream/").parse::<u32>().ok();
@@ -1078,7 +1183,78 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
 fn recording_name(name: &str) -> bool {
     let path = Path::new(name);
     path.file_name().is_some_and(|part| part == name)
-        && path.extension().is_some_and(|extension| extension == "ts")
+        && path
+            .extension()
+            .is_some_and(|extension| extension == "ts" || extension == "mp4")
+}
+
+fn in_use(state: &ServerState, name: &str) -> Option<&'static str> {
+    if state.is_recording_to(name) {
+        Some("Diese Aufnahme läuft noch")
+    } else if state.conversions.contains(name) {
+        Some("Diese Aufnahme wird gerade in MP4 umgewandelt")
+    } else {
+        None
+    }
+}
+
+/// Changes the title and keeps the start time and the format.
+fn renamed_recording(name: &str, title: &str) -> String {
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((name, "ts"));
+    let time = stem
+        .rsplit_once('-')
+        .map(|(_, time)| time)
+        .filter(|time| time.len() > 8 && time.bytes().all(|digit| digit.is_ascii_digit()));
+    let title = backend::sanitize(title.trim());
+    match time {
+        Some(time) => format!("{title}-{time}.{extension}"),
+        None => format!("{title}.{extension}"),
+    }
+}
+
+/// First and last byte of a range like `bytes=100-`, or `None` if it does not
+/// lie in the file.
+fn parse_range(range: &str, length: u64) -> Option<(u64, u64)> {
+    let (first, last) = range.strip_prefix("bytes=")?.split_once('-')?;
+    let end = length.checked_sub(1)?;
+    let (first, last) = match (first.trim(), last.trim()) {
+        ("", last) => (length.saturating_sub(last.parse().ok()?), end),
+        (first, "") => (first.parse().ok()?, end),
+        (first, last) => (first.parse().ok()?, last.parse::<u64>().ok()?.min(end)),
+    };
+    (first <= last).then_some((first, last))
+}
+
+/// Players ask for parts of an MP4 file to jump to a position.
+fn send_file(stream: &mut TcpStream, path: &Path, length: u64, range: Option<&str>) -> Result<()> {
+    let media = match path.extension().is_some_and(|extension| extension == "mp4") {
+        true => "video/mp4",
+        false => "video/mp2t",
+    };
+    let (status, first, size, extra) = match range.map(|range| parse_range(range, length)) {
+        None => ("200 OK", 0, length, String::new()),
+        Some(Some((first, last))) => (
+            "206 Partial Content",
+            first,
+            last - first + 1,
+            format!("Content-Range: bytes {first}-{last}/{length}\r\n"),
+        ),
+        Some(None) => (
+            "416 Range Not Satisfiable",
+            0,
+            0,
+            format!("Content-Range: bytes */{length}\r\n"),
+        ),
+    };
+    let mut input = std::fs::File::open(path)?;
+    input.seek(SeekFrom::Start(first))?;
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Disposition: attachment\r\nAccept-Ranges: bytes\r\n{extra}Content-Length: {size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    )?;
+    // The browser closes the connection when it jumps to another position.
+    std::io::copy(&mut input.take(size), stream).ok();
+    Ok(())
 }
 
 fn recording_file_name(title: &str, service: &Service) -> String {
@@ -1424,9 +1600,9 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
         // Deleted while waiting for the tuner.
         return Ok(());
     }
-    let path = state.config().recordings_dir().join(&name);
-    let recording = state.announce_recording(timer.id, &service, &name);
-    let result = state.record(&service, &path, seconds);
+    state.stop_recording.store(false, Ordering::Relaxed);
+    let recording = state.announce_recording(timer.id, &service, &name, seconds);
+    let result = state.record(&service, &name, seconds);
     drop(recording);
     if state.shutting_down() {
         // Keep it as running, so that the next start records the rest.
@@ -1445,6 +1621,57 @@ fn run_due_timer(state: &ServerState) -> Result<()> {
         Err(error) => timer.fail(&error.to_string()),
     })?;
     result.map(|_| ())
+}
+
+fn spawn_conversion_worker(state: Arc<ServerState>) {
+    std::thread::spawn(move || {
+        while !state.shutting_down() {
+            let result = match state.conversions.first() {
+                Some(job) => convert_recording(&state, &job),
+                None => Ok(()),
+            };
+            if let Err(error) = result {
+                eprintln!("Umwandlung: {error}");
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+fn convert_recording(state: &ServerState, job: &Job) -> Result<()> {
+    let source = state.config().recordings_dir().join(&job.file);
+    let target = conversion::target(&source);
+    let unfinished = target.with_extension("mp4.part");
+    let mut block = Instant::now();
+    let mut go_on = |progress: f64| {
+        state.conversions.set_percent((progress * 100.0) as u8);
+        // Leave enough computing time for a running picture or recording.
+        if state.is_busy() {
+            std::thread::sleep(block.elapsed());
+        }
+        block = Instant::now();
+        !state.shutting_down()
+    };
+    let result = match playback::convert(&source, &unfinished, &mut go_on) {
+        // The next start begins anew.
+        Ok(false) => return Ok(()),
+        Ok(true) => std::fs::rename(&unfinished, &target).map_err(Error::Io),
+        Err(error) => Err(error),
+    };
+    let problem = result.err().map(|error| error.to_string());
+    match &problem {
+        Some(problem) => {
+            std::fs::remove_file(&unfinished).ok();
+            eprintln!("{} bleibt im Format TS: {problem}", job.file);
+        }
+        None => println!("In MP4 umgewandelt: {}", job.file),
+    }
+    let converted = problem.is_none();
+    state.conversions.finish(&job.file, problem)?;
+    if converted && !job.keep_original {
+        std::fs::remove_file(&source)?;
+    }
+    Ok(())
 }
 
 fn spawn_epg_worker(state: Arc<ServerState>) {
@@ -1671,6 +1898,8 @@ fn status_json(state: &Arc<ServerState>) -> Value {
         "updated_unix": database.updated_unix,
         "recording": recording.is_some(),
         "recording_now": recording,
+        "recording_problem": *state.recording_problem.lock().unwrap(),
+        "conversion_problem": state.conversions.problem(),
         "scan": *state.scan.lock().unwrap(),
         "streaming": streaming,
         "config": {
@@ -1820,9 +2049,35 @@ mod tests {
     #[test]
     fn recordings_can_only_be_downloaded_by_filename() {
         assert!(recording_name("SAT-Viewer Test.ts"));
+        assert!(recording_name("SAT-Viewer Test.mp4"));
+        assert!(!recording_name("SAT-Viewer Test.mp4.part"));
         assert!(!recording_name("../Test.ts"));
         assert!(!recording_name("/tmp/Test.ts"));
         assert!(!recording_name("Test.json"));
+    }
+
+    #[test]
+    fn ranges_lie_within_the_file() {
+        assert_eq!(parse_range("bytes=0-", 1000), Some((0, 999)));
+        assert_eq!(parse_range("bytes=100-199", 1000), Some((100, 199)));
+        assert_eq!(parse_range("bytes=900-5000", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=1000-", 1000), None);
+        assert_eq!(parse_range("bytes=0-", 0), None);
+        assert_eq!(parse_range("items=0-1", 1000), None);
+    }
+
+    #[test]
+    fn renaming_keeps_start_time_and_format() {
+        let renamed = |name| renamed_recording(name, " ../Mein Film ");
+        let title = backend::sanitize("../Mein Film");
+        assert!(!title.contains('/'));
+        assert_eq!(
+            renamed("ORF-1798910824.ts"),
+            format!("{title}-1798910824.ts")
+        );
+        assert_eq!(renamed("Alt-2.mp4"), format!("{title}.mp4"));
+        assert!(recording_name(&renamed("ORF-1798910824.ts")));
     }
 
     fn browser_request(host: &str, origin: Option<&str>, fetch_site: Option<&str>) -> Request {
@@ -1834,6 +2089,7 @@ mod tests {
             host: Some(host.into()),
             origin: origin.map(Into::into),
             fetch_site: fetch_site.map(Into::into),
+            range: None,
         }
     }
 
@@ -1975,7 +2231,7 @@ mod tests {
         // Without a recording, the tuner provides the picture.
         assert_eq!(request(service.id), (false, Vec::new()));
 
-        let recording = state.announce_recording(0, &service, "Test-1.ts");
+        let recording = state.announce_recording(0, &service, "Test-1.ts", 60);
         assert!(state.is_recording_to("Test-1.ts"));
         let (watched, answer) = request(service.id + 1);
         assert!(watched && answer.starts_with(b"HTTP/1.1 503"));

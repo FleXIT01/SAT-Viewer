@@ -724,7 +724,11 @@ async function loadStatus() {
   try {
     const payload = await getJson("/api/status");
     state.status = payload;
-    showRecording(payload.recording, payload.recording_now);
+    showRecording(payload.recording, payload.recording_now, payload.recording_problem);
+    if (payload.conversion_problem && payload.conversion_problem !== state.conversionProblem) {
+      message(`MP4: ${payload.conversion_problem}`, "warn");
+    }
+    state.conversionProblem = payload.conversion_problem;
     showScan(payload.scan);
     if (state.view === "guide") renderGuideStatus();
     if (payload.lock) {

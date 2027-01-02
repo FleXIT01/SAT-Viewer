@@ -221,6 +221,15 @@ pub struct MediaStream {
     pub segments: u64,
 }
 
+/// Each track is given by its PID and stream type.
+pub fn new_remuxer(video: Option<(u16, u8)>, audio: Option<(u16, u8)>) -> Result<Remuxer> {
+    let mut remuxer = Remuxer::new(video.map(|(pid, _)| pid), audio.map(|(pid, _)| pid));
+    if audio.is_some_and(|(_, stream_type)| matches!(stream_type, 0x03 | 0x04)) {
+        remuxer.enable_mpeg_audio()?;
+    }
+    Ok(remuxer)
+}
+
 impl MediaStream {
     /// Each track is given by its PID and stream type.
     pub fn new(video: Option<(u16, u8)>, audio: Option<(u16, u8)>) -> Result<Self> {
@@ -236,12 +245,8 @@ impl MediaStream {
                     .to_string(),
             ));
         }
-        let mut remuxer = Remuxer::new(video.map(|(pid, _)| pid), audio.map(|(pid, _)| pid));
-        if audio.is_some_and(|(_, stream_type)| matches!(stream_type, 0x03 | 0x04)) {
-            remuxer.enable_mpeg_audio()?;
-        }
         Ok(MediaStream {
-            remuxer,
+            remuxer: new_remuxer(video, audio)?,
             need_video: video.is_some(),
             need_audio: audio.is_some(),
             video_init: None,

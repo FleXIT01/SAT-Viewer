@@ -824,3 +824,35 @@ dialog .check {
 dialog .check input {
   width: auto;
 }
+
+.recording-row {
+  grid-template-columns: 110px minmax(0, 1fr) auto;
+}
+
+.recording-row .epg-name {
+  white-space: normal;
+}
+
+.recording-row .badges {
+  grid-column: 2 / -1;
+  flex-wrap: wrap;
+}
+
+.recording-row a.button {
+  text-decoration: none;
+}
+
+#record-length,
+.recording-format select {
+  padding: 5px 8px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.recording-format {
+  display: block;
+  margin: 8px 0;
+}

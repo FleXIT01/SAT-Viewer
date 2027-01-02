@@ -1,5 +1,6 @@
 mod backend;
 mod config;
+mod conversion;
 mod doctor;
 mod epg;
 mod httpd;
