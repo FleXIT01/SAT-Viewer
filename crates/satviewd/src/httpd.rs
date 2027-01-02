@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 pub const INDEX_HTML: &str = include_str!("../webui/index.html");
 pub const APP_JS: &str = include_str!("../webui/app.js");
 pub const GUIDE_JS: &str = include_str!("../webui/guide.js");
+pub const CUT_JS: &str = include_str!("../webui/cut.js");
 pub const PICTURE_JS: &str = include_str!("../webui/picture.js");
 pub const RECORDINGS_JS: &str = include_str!("../webui/recordings.js");
 pub const UPDATE_JS: &str = include_str!("../webui/update.js");
@@ -316,6 +317,7 @@ impl ServerState {
             self.conversions.add(Job {
                 file: name.to_string(),
                 keep_original: false,
+                parts: Vec::new(),
             })?;
         }
         result.map(|summary| summary.bytes)
@@ -562,6 +564,12 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             200,
             "application/javascript; charset=utf-8",
             PICTURE_JS.as_bytes(),
+        ),
+        "/cut.js" => send_bytes(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            CUT_JS.as_bytes(),
         ),
         "/recordings.js" => send_bytes(
             &mut stream,
@@ -1224,6 +1232,43 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             state.conversions.add(Job {
                 file: name,
                 keep_original: true,
+                parts: Vec::new(),
+            })?;
+            send_json(&mut stream, 200, &json!({ "ok": true }))
+        }
+        "/api/recordings/cut" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let Some(name) =
+                query_param(&request.query, "file").filter(|name| recording_name(name))
+            else {
+                return send_text(&mut stream, 400, "Ungültiger Aufnahmename");
+            };
+            if let Some(reason) = in_use(state, &name) {
+                return send_text(&mut stream, 409, reason);
+            }
+            let path = state.config().recordings_dir().join(&name);
+            let Some(duration) = playback::duration(&path) else {
+                return send_text(&mut stream, 404, "Aufnahme nicht lesbar");
+            };
+            let Ok(removed) = serde_json::from_str::<Vec<(f64, f64)>>(&request.body) else {
+                return send_text(&mut stream, 400, "Schnitte nicht lesbar");
+            };
+            if removed.iter().any(|(from, until)| from > until) {
+                return send_text(&mut stream, 400, "Ein Schnitt endet vor seinem Beginn");
+            }
+            let parts = conversion::remaining_parts(&removed, duration);
+            if parts.is_empty() {
+                return send_text(&mut stream, 400, "Es bleibt nichts übrig");
+            }
+            if let Err(error) = state.check_space() {
+                return send_text(&mut stream, 507, &error.to_string());
+            }
+            state.conversions.add(Job {
+                file: name,
+                keep_original: true,
+                parts,
             })?;
             send_json(&mut stream, 200, &json!({ "ok": true }))
         }
@@ -1320,7 +1365,7 @@ fn in_use(state: &ServerState, name: &str) -> Option<&'static str> {
     if state.is_recording_to(name) {
         Some("Diese Aufnahme läuft noch")
     } else if state.conversions.contains(name) {
-        Some("Diese Aufnahme wird gerade in MP4 umgewandelt")
+        Some("Diese Aufnahme wird gerade umgewandelt oder geschnitten")
     } else {
         None
     }
@@ -1820,9 +1865,30 @@ fn spawn_conversion_worker(state: Arc<ServerState>) {
     });
 }
 
+/// A free name for the shorter version, with the same start time at its end.
+fn cut_file(source: &Path) -> std::path::PathBuf {
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+    let (title, time) = stem.rsplit_once('-').unwrap_or((&stem, "0"));
+    (1..)
+        .map(|number: u32| {
+            let number = if number == 1 {
+                String::new()
+            } else {
+                number.to_string()
+            };
+            source.with_file_name(format!("{title}-Schnitt{number}-{time}.mp4"))
+        })
+        .find(|path| !path.exists())
+        .unwrap()
+}
+
 fn convert_recording(state: &ServerState, job: &Job) -> Result<()> {
     let source = state.config().recordings_dir().join(&job.file);
-    let target = conversion::target(&source);
+    let target = if job.parts.is_empty() {
+        conversion::target(&source)
+    } else {
+        cut_file(&source)
+    };
     let unfinished = target.with_extension("mp4.part");
     let mut block = Instant::now();
     let mut go_on = |progress: f64| {
@@ -1834,19 +1900,45 @@ fn convert_recording(state: &ServerState, job: &Job) -> Result<()> {
         block = Instant::now();
         !state.shutting_down()
     };
-    let result = match playback::convert(&source, &unfinished, &mut go_on) {
+    let is_cut = !job.parts.is_empty();
+    let finished = if !is_cut {
+        playback::convert(&source, &unfinished, &mut go_on)
+    } else if job.file.ends_with(".mp4") {
+        playback::cut(&source, &unfinished, &job.parts, &mut go_on)
+    } else {
+        let whole = source.with_extension("whole.part");
+        let result = playback::convert(&source, &whole, &mut |part| go_on(part / 2.0)).and_then(
+            |finished| {
+                Ok(finished
+                    && playback::cut(&whole, &unfinished, &job.parts, &mut |part| {
+                        go_on(0.5 + part / 2.0)
+                    })?)
+            },
+        );
+        std::fs::remove_file(whole).ok();
+        result
+    };
+    let result = match finished {
         // The next start begins anew.
         Ok(false) => return Ok(()),
         Ok(true) => std::fs::rename(&unfinished, &target).map_err(Error::Io),
         Err(error) => Err(error),
     };
+    if let (true, true, Some(name)) = (
+        is_cut,
+        result.is_ok(),
+        target.file_name().and_then(|name| name.to_str()),
+    ) {
+        state.library.copy(&job.file, name)?;
+        state.library.change(name, |info| info.position = 0.0)?;
+    }
     let problem = result.err().map(|error| error.to_string());
     match &problem {
         Some(problem) => {
             std::fs::remove_file(&unfinished).ok();
-            eprintln!("{} bleibt im Format TS: {problem}", job.file);
+            eprintln!("{} bleibt unverändert: {problem}", job.file);
         }
-        None => println!("In MP4 umgewandelt: {}", job.file),
+        None => println!("Fertig umgewandelt: {}", target.display()),
     }
     let converted = problem.is_none();
     state.conversions.finish(&job.file, problem)?;

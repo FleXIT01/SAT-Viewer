@@ -304,6 +304,7 @@ function interrupt(player, reason) {
 
 function stopPlayback() {
   stopPicture();
+  if (state.player?.recording) closeCutter();
   if (state.player) {
     try {
       state.player.controller.abort();

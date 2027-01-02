@@ -881,3 +881,4 @@ dialog .check input {
 .hint.warn {
   color: var(--warn);
 }
+.cutter[hidden] { display: none; }

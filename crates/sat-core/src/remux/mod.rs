@@ -1,6 +1,7 @@
 pub mod aac;
 pub mod avc;
 pub mod boxes;
+mod cut;
 mod file;
 mod mp2;
 pub mod pes;
@@ -11,6 +12,7 @@ use avc::{
     SpsInfo,
 };
 use boxes::*;
+pub use cut::cut_mp4;
 pub use file::Mp4File;
 use pes::{PesPacket, PidDemuxer};
 
@@ -836,7 +838,7 @@ fn audio_trak(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::remux::avc::tests::BitWriter;
 
@@ -989,8 +991,9 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn mp4_file_describes_every_sample() {
+    /// 100 pictures, with a gap of two seconds after half of them. Each one is
+    /// a keyframe.
+    pub fn sample_mp4() -> Vec<u8> {
         let remuxer = Remuxer::new(Some(0x100), Some(0x101));
         let mut file = Mp4File::new(remuxer, std::io::Cursor::new(Vec::new())).unwrap();
         let (mut video_cc, mut audio_cc) = (0, 0);
@@ -1010,7 +1013,12 @@ mod tests {
                     .unwrap();
             }
         }
-        let data = file.finish().unwrap().into_inner();
+        file.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn mp4_file_describes_every_sample() {
+        let data = sample_mp4();
         let number = |position: usize| {
             u32::from_be_bytes(data[position..position + 4].try_into().unwrap()) as usize
         };

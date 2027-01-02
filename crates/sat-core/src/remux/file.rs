@@ -115,9 +115,8 @@ impl Track {
     }
 }
 
-/// Converts a transport stream to an MP4 file.
-pub struct Mp4File<W> {
-    remuxer: Remuxer,
+/// Writes the media data first and describes it at the end.
+pub(super) struct Writer<W> {
     output: W,
     position: u64,
     data_start: u64,
@@ -125,8 +124,8 @@ pub struct Mp4File<W> {
     audio: Track,
 }
 
-impl<W: Write + Seek> Mp4File<W> {
-    pub fn new(remuxer: Remuxer, mut output: W) -> Result<Self> {
+impl<W: Write + Seek> Writer<W> {
+    pub(super) fn new(mut output: W) -> Result<Self> {
         let mut head = make_box(b"ftyp", b"isom\0\0\x02\0isomiso2avc1mp41");
         let data_start = head.len() as u64;
         // The size of the media data follows at the end.
@@ -134,8 +133,7 @@ impl<W: Write + Seek> Mp4File<W> {
         head.extend_from_slice(b"mdat");
         push_u64(&mut head, 0);
         output.write_all(&head)?;
-        Ok(Mp4File {
-            remuxer,
+        Ok(Writer {
             output,
             position: head.len() as u64,
             data_start,
@@ -144,14 +142,12 @@ impl<W: Write + Seek> Mp4File<W> {
         })
     }
 
-    pub fn push_ts(&mut self, data: &[u8]) -> Result<()> {
-        for (track, samples) in self.remuxer.push_ts_for_file(data) {
-            self.write(track, samples)?;
-        }
-        Ok(())
-    }
-
-    fn write(&mut self, kind: TrackKind, samples: Vec<Sample>) -> Result<()> {
+    pub(super) fn write(
+        &mut self,
+        kind: TrackKind,
+        samples: &[Sample],
+        timescale: u32,
+    ) -> Result<()> {
         let track = match kind {
             TrackKind::Video => &mut self.video,
             TrackKind::Audio => &mut self.audio,
@@ -159,11 +155,11 @@ impl<W: Write + Seek> Mp4File<W> {
         let tolerance = match kind {
             TrackKind::Video => 0,
             // Times of audio frames are rounded. Correct only real gaps.
-            TrackKind::Audio => u64::from(self.remuxer.audio_rate) / 50,
+            TrackKind::Audio => u64::from(timescale) / 50,
         };
         let chunk = self.position;
         let mut written = 0;
-        for sample in &samples {
+        for sample in samples {
             if track.sizes.is_empty() {
                 track.start = sample.dts;
                 track.end = sample.dts;
@@ -183,29 +179,24 @@ impl<W: Write + Seek> Mp4File<W> {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<W> {
-        for (track, samples) in self.remuxer.finish_for_file() {
-            self.write(track, samples)?;
-        }
-        let description = self.remuxer.description();
+    /// Each description contains its time scale and builds the track.
+    pub(super) fn finish(
+        mut self,
+        descriptions: &[(TrackKind, u32, TrackBuilder<'_>)],
+    ) -> Result<W> {
         let mut tracks = Vec::new();
         let mut duration = 0;
-        let mut add = |track: &Track, timescale: u32, trak: Vec<u8>| {
-            tracks.push(trak);
-            let end = track.end * u64::from(MOVIE_TIMESCALE) / u64::from(timescale);
+        for (kind, timescale, build) in descriptions {
+            let track = match kind {
+                TrackKind::Video => &self.video,
+                TrackKind::Audio => &self.audio,
+            };
+            if track.sizes.is_empty() {
+                continue;
+            }
+            tracks.push(build(tracks.len() as u32 + 1, track));
+            let end = track.end * u64::from(MOVIE_TIMESCALE) / u64::from(*timescale);
             duration = end.max(duration);
-        };
-        if let (Some(video), Some(avcc)) = (&description.video, self.remuxer.avcc()) {
-            if !self.video.sizes.is_empty() {
-                let trak = video_trak(1, video, &avcc, Some(&self.video));
-                add(&self.video, VIDEO_TIMESCALE, trak);
-            }
-        }
-        if let (Some(audio), Some(asc)) = (&description.audio, self.remuxer.asc) {
-            if !self.audio.sizes.is_empty() {
-                let trak = audio_trak(2, audio, asc, Some(&self.audio));
-                add(&self.audio, audio.sample_rate, trak);
-            }
         }
         if tracks.is_empty() {
             return Err(Error::Unsupported(
@@ -213,7 +204,7 @@ impl<W: Write + Seek> Mp4File<W> {
             ));
         }
         let mut moov = Vec::new();
-        push_mvhd(&mut moov, duration, 3);
+        push_mvhd(&mut moov, duration, tracks.len() as u32 + 1);
         for trak in tracks {
             push_box(&mut moov, b"trak", &trak);
         }
@@ -223,5 +214,48 @@ impl<W: Write + Seek> Mp4File<W> {
         self.output.write_all(&size.to_be_bytes())?;
         self.output.flush()?;
         Ok(self.output)
+    }
+}
+
+pub(super) type TrackBuilder<'a> = Box<dyn Fn(u32, &Track) -> Vec<u8> + 'a>;
+
+/// Converts a transport stream to an MP4 file.
+pub struct Mp4File<W> {
+    remuxer: Remuxer,
+    writer: Writer<W>,
+}
+
+impl<W: Write + Seek> Mp4File<W> {
+    pub fn new(remuxer: Remuxer, output: W) -> Result<Self> {
+        Ok(Mp4File {
+            remuxer,
+            writer: Writer::new(output)?,
+        })
+    }
+
+    pub fn push_ts(&mut self, data: &[u8]) -> Result<()> {
+        for (track, samples) in self.remuxer.push_ts_for_file(data) {
+            self.writer
+                .write(track, &samples, self.remuxer.audio_rate)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<W> {
+        for (track, samples) in self.remuxer.finish_for_file() {
+            self.writer
+                .write(track, &samples, self.remuxer.audio_rate)?;
+        }
+        let description = self.remuxer.description();
+        let mut tracks: Vec<(TrackKind, u32, TrackBuilder<'_>)> = Vec::new();
+        if let (Some(video), Some(avcc)) = (&description.video, self.remuxer.avcc()) {
+            let build = move |id, track: &Track| video_trak(id, video, &avcc, Some(track));
+            tracks.push((TrackKind::Video, VIDEO_TIMESCALE, Box::new(build)));
+        }
+        if let (Some(audio), Some(asc)) = (&description.audio, self.remuxer.asc) {
+            let build = move |id, track: &Track| audio_trak(id, audio, asc, Some(track));
+            tracks.push((TrackKind::Audio, audio.sample_rate, Box::new(build)));
+        }
+        self.writer.finish(&tracks)
     }
 }

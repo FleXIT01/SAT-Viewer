@@ -3,10 +3,10 @@
 use crate::backend::{new_remuxer, MediaStream, StreamSink};
 use sat_core::error::{Error, Result};
 use sat_core::psi;
-use sat_core::remux::Mp4File;
+use sat_core::remux::{cut_mp4, Mp4File};
 use sat_core::ts::{TsSectionReader, TS_PACKET_SIZE, TS_SYNC_BYTE};
 use std::fs::File;
-use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -280,6 +280,26 @@ pub fn convert(source: &Path, target: &Path, go_on: &mut dyn FnMut(f64) -> bool)
             "Nur {written:.0} von {expected:.0} Sekunden ließen sich umwandeln."
         )));
     }
+    Ok(true)
+}
+
+/// Writes the given parts of an MP4 file into a new one. Returns `false` if
+/// `go_on` stopped it.
+pub fn cut(
+    source: &Path,
+    target: &Path,
+    parts: &[(f64, f64)],
+    go_on: &mut dyn FnMut(f64) -> bool,
+) -> Result<bool> {
+    let output = BufWriter::with_capacity(1 << 20, File::create(target)?);
+    let mut input = BufReader::with_capacity(1 << 18, File::open(source)?);
+    let Some(output) = cut_mp4(&mut input, output, parts, go_on)? else {
+        return Ok(false);
+    };
+    let file = output
+        .into_inner()
+        .map_err(|error| Error::Io(error.into_error()))?;
+    file.sync_all()?;
     Ok(true)
 }
 

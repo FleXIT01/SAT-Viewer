@@ -233,7 +233,7 @@ function recordingRow(file, names) {
   size.textContent = [
     file.running ? "läuft noch" : playingTime(file.duration_seconds),
     fileSize(file.size),
-    converting ? `wird MP4 (${file.converting} %)` : isMp4 ? "MP4" : "TS",
+    converting ? `wird umgewandelt (${file.converting} %)` : isMp4 ? "MP4" : "TS",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -259,6 +259,7 @@ function recordingRow(file, names) {
   };
   if (!file.running && !converting) {
     if (!isMp4 && !names.has(file.name.replace(/\.ts$/, ".mp4"))) addAction("In MP4", convertRecording);
+    addAction("Schneiden", () => openCutter(file));
     addAction("Umbenennen", renameRecording);
     addAction("Löschen", deleteRecording);
   }

@@ -106,6 +106,15 @@
           <span class="now-playing" id="now-playing">–</span>
         </div>
 
+        <div class="player-controls cutter" id="cutter" hidden>
+          <button id="cut-before" class="button ghost small">Alles davor weg</button>
+          <button id="cut-after" class="button ghost small">Alles danach weg</button>
+          <button id="cut-advert" class="button ghost small">Werbung beginnt hier</button>
+          <span id="cut-list"></span>
+          <button id="cut-save" class="button small" disabled>Schnitt speichern</button>
+          <button id="cut-cancel" class="button ghost small">Abbrechen</button>
+        </div>
+
         <div class="panel details">
           <nav class="subtabs" id="subtabs">
             <button class="subtab active" data-panel="epg">Programm</button>
@@ -248,6 +257,7 @@
     <script src="/guide.js"></script>
     <script src="/channels.js"></script>
     <script src="/picture.js"></script>
+    <script src="/cut.js" defer></script>
     <script src="/update.js"></script>
     <script src="/app.js"></script>
     <script src="/recordings.js"></script>

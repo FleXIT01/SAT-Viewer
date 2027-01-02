@@ -10,6 +10,25 @@ use std::sync::Mutex;
 pub struct Job {
     pub file: String,
     pub keep_original: bool,
+    /// Parts to keep in a new, shorter file, in seconds. Empty for a conversion.
+    #[serde(default)]
+    pub parts: Vec<(f64, f64)>,
+}
+
+/// Turns the ranges to remove into the ranges that stay.
+pub fn remaining_parts(removed: &[(f64, f64)], duration: f64) -> Vec<(f64, f64)> {
+    let mut removed = removed.to_vec();
+    removed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut parts = Vec::new();
+    let mut position = 0.0;
+    for (from, until) in removed.into_iter().chain([(duration, duration)]) {
+        // Less than a second is no useful part.
+        if from - position >= 1.0 {
+            parts.push((position, from));
+        }
+        position = until.max(position);
+    }
+    parts
 }
 
 /// The waiting conversions. They are saved, so that the next start goes on.
@@ -92,12 +111,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cuts_leave_the_rest() {
+        let removed = [(300.0, 420.0), (0.0, 60.0), (400.0, 500.0), (999.5, 1000.0)];
+        assert_eq!(
+            remaining_parts(&removed, 1000.0),
+            [(60.0, 300.0), (500.0, 999.5)]
+        );
+        assert!(remaining_parts(&[(0.0, 1000.0)], 1000.0).is_empty());
+    }
+
+    #[test]
     fn waiting_jobs_survive_a_restart() {
         let path =
             std::env::temp_dir().join(format!("satviewer-conversions-{}.json", std::process::id()));
         let job = |file: &str| Job {
             file: file.into(),
             keep_original: false,
+            parts: Vec::new(),
         };
         let queue = Queue::load(path.clone());
         queue.add(job("a.ts")).unwrap();
