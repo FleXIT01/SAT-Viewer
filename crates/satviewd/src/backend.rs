@@ -341,11 +341,19 @@ pub fn choose_audio<'a>(
         .map(|(pid, stream_type, _)| (pid, stream_type))
 }
 
+/// H.264 and H.265. Others, such as MPEG-2, would have to be converted.
+pub fn is_modern_video(stream_type: u8) -> bool {
+    matches!(stream_type, 0x1b | 0x24)
+}
+
 /// Each track is given by its PID and stream type.
 pub fn new_remuxer(video: Option<(u16, u8)>, audio: Option<(u16, u8)>) -> Result<Remuxer> {
     let mut remuxer = Remuxer::new(video.map(|(pid, _)| pid), audio.map(|(pid, _)| pid));
     if audio.is_some_and(|(_, stream_type)| matches!(stream_type, 0x03 | 0x04)) {
         remuxer.enable_mpeg_audio()?;
+    }
+    if video.is_some_and(|(_, stream_type)| stream_type == 0x24) {
+        remuxer.enable_hevc();
     }
     Ok(remuxer)
 }
@@ -357,9 +365,9 @@ impl MediaStream {
         audio: Option<(u16, u8)>,
         pmt_pid: Option<u16>,
     ) -> Result<Self> {
-        if video.is_some_and(|(_, stream_type)| stream_type != 0x1b) {
+        if video.is_some_and(|(_, stream_type)| !is_modern_video(stream_type)) {
             return Err(Error::Unsupported(
-                "Dieser Sender liefert kein H.264-Bild. Wähle „Im externen Player“ für den Originalstream."
+                "Der Browser kann das alte Bildformat dieses Senders nicht abspielen. Wähle „Im externen Player“ für den Originalstream."
                     .into(),
             ));
         }
@@ -471,7 +479,7 @@ mod imp {
     use sat_core::tuner::SectionSource;
     use sat_linuxdvb::{
         AdapterLayout, CamController, Frontend, LinuxSectionSource, LinuxTuner, Lnb, PidStream,
-        DEFAULT_ROOT,
+        Unicable, DEFAULT_ROOT,
     };
     use std::collections::HashSet;
     use std::io::Write;
@@ -1070,6 +1078,11 @@ mod imp {
             low_local_oscillator_hz: config.lnb.low_band_hz,
             high_local_oscillator_hz: config.lnb.high_band_hz,
             band_threshold_hz: config.lnb.switch_hz,
+            unicable: config.lnb.unicable.as_ref().map(|unicable| Unicable {
+                slot: unicable.slot.saturating_sub(1),
+                frequency_hz: u64::from(unicable.frequency_mhz) * 1_000_000,
+                jess: unicable.jess,
+            }),
         }
     }
 

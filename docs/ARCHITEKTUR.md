@@ -78,14 +78,22 @@ getrennt.
 Ein Sender wird als minimaler Einzelprogramm-Transportstrom ausgegeben:
 
 1. Tuning über das Frontend des konfigurierten Adapters.
-2. PID-Liste: PAT (0x0000), PMT-PID, PCR-PID und alle Elementary-Streams des Senders (maximal 8).
-3. Pro PID ein eigenes Demux-Gerät (`demux_base + n`) mit `DMX_SET_PES_FILTER` und Ausgabe
-   `DMX_OUT_TSDEMUX_TAP`; die Kernel-Seite führt alle Filter im DVR-Gerät zusammen.
-4. Lesen aus `dvr0`, Ausgabe an den HTTP-Client oder in eine Datei.
+2. PID-Liste: PAT (0x0000), PMT-PID, PCR-PID und alle Elementary-Streams des Senders.
+3. Jeder Datenstrom öffnet ein eigenes Demux-Gerät (`PidStream`), fügt dort alle PIDs hinzu und liest die
+   Pakete mit `DMX_OUT_TSDEMUX_TAP` direkt daraus. Das DVR-Gerät erlaubt dagegen nur einen Leser.
+4. Ausgabe an den HTTP-Client, in eine Datei oder in den Puffer zum Zurückspulen.
 
-PAT und PMT werden mitgefiltert, damit Player das Programm ohne fremde Tabellen auflösen können. Der
-Nachteil ist eine PID pro Demux-Gerät; die TBS5580 stellt genügend Demux-Geräte bereit (im Zweifel
-`demux_base` in der Konfiguration erhöhen).
+PAT und PMT werden mitgefiltert, damit Player das Programm ohne fremde Tabellen auflösen können.
+
+### Ein Tuner für mehrere Sender
+
+Sender desselben Transponders (`Transponder::is_near`) teilen sich den Empfang: `Reception` hält den Tuner,
+solange ihn ein Datenstrom braucht, und prüft das Signal für alle. `TunerUse` in `httpd.rs` weist Sender anderer
+Frequenzen mit HTTP 409 ab, ein fälliger Timer hat Vorrang vor dem Livebild. Das CI-Modul bekommt alle
+laufenden verschlüsselten Sender als Liste von CA-PMTs (`FIRST`, `MORE`, `LAST`).
+
+`timeshift.rs` schreibt den laufenden Sender auf Wunsch in einen Ring aus Dateien unter
+`recordings/.timeshift` und löscht die ältesten.
 
 ## Wiedergabe im Browser (Remuxer)
 
@@ -101,6 +109,7 @@ Aufbau in Schichten:
   `PesAssembler` setzt PES-Köpfe zu vollständigen Zugriffseinheiten zusammen und liest PTS/DTS.
 - `avc`: Annex-B-Split in NAL-Units, SPS-Parser (Auflösung inklusive Crop), Bau von `avcC` und des
   Codec-Strings (`avc1.PPCCLL`). Keyframe ist ausschließlich eine IDR-NAL (Typ 5).
+- `hevc`: Parametersätze (VPS, SPS, PPS), Bau von `hvcC` und des Codec-Strings (`hvc1…`).
 - `aac`: ADTS-Kopf → Access Unit, `AudioSpecificConfig` aus Profil/Samplerate/Kanälen, `esds`-Box.
 - `boxes`: MP4-Box-Writer (Längen, `full box`-Köpfe, `tfdt` v1).
 - `mod` (Remuxer): hält je Track die Beschreibung, schreibt das Init-Segment und sammelt Samples zu
@@ -128,8 +137,9 @@ Bewusste Entscheidungen:
 - **HTTP-Status erst bei Daten.** Der Header wird erst gesendet, wenn der erste verwertbare Chunk fließt.
   Kommt innerhalb von zehn Sekunden nichts (kein Lock, kein Empfang, kein Tuner), antwortet der Server mit
   503 und einer lesbaren Meldung statt mit einer leeren 200-Antwort.
-- **H.264 mit AAC oder MP2.** MPEG Layer II wird für die Browserwiedergabe in AAC-LC umgewandelt. HEVC, UHD und andere Codecs kann der Remuxer nicht; dort bleibt der externe
-  Player. Die Oberfläche erkennt das und bietet ihn an.
+- **H.264 oder HEVC mit AAC oder MP2.** MPEG Layer II wird für die Browserwiedergabe in AAC-LC umgewandelt.
+  MPEG-2-Bilder und Dolby-Ton kann der Remuxer nicht, dort bleibt der externe Player. Die Oberfläche erkennt
+  das und bietet ihn an.
 
 ## Oberfläche, EPG, Timer
 
@@ -141,11 +151,22 @@ Bewusste Entscheidungen:
   kommen zuerst. Während der Wiedergabe liest er den eingestellten Transponder mit.
 - Timer liegen als JSON in `timers.json`; ein Thread prüft alle 15 Sekunden, startet fällige Aufnahmen und
   schreibt den Status zurück (`geplant`, `läuft`, `fertig`, `fehler`).
-- Ein fälliger Timer beendet Livestreams und Suchläufe. Eine manuelle Aufnahme behält den Tuner, der Timer
+- Ein fälliger Timer beendet Livestreams anderer Frequenzen und Suchläufe. Eine manuelle Aufnahme behält den Tuner, der Timer
   nimmt danach den Rest der Sendung auf oder gilt als verpasst. Nach einem Neustart wird eine unterbrochene
   Timer-Aufnahme in einer neuen Datei fortgesetzt.
 - Favoriten und Ausblenden sind Flags am `Service` in der Senderdatenbank; `channels::visible` und
   `channels::favorites` filtern, ein erneuter Scan behält die Flags.
+
+- Suchaufträge sind Serien ohne festen Sender (`service_id` 0). Erinnerungen speichert der Browser.
+
+## Andere Geräte im Heimnetz
+
+Der Gast ist nur vom eigenen PC erreichbar. `scripts/satviewer_lan.py` läuft beim Starthelfer am Host, nimmt
+auf Wunsch Verbindungen aus privaten Netzen an Port 8231 an und gibt jede Anfrage mit dem Kopf
+`X-SatViewer-Lan` weiter. `satviewd` verlangt dann den Code (`lan.rs`), merkt sich das Gerät über ein Cookie und
+lässt Einstellungen, Updates, externe Player und das Beenden nicht zu. Nach zehn falschen Codes ist zehn Minuten
+Pause. Für DLNA beantwortet der Starthelfer die Suche der Fernseher (SSDP), `satviewd` liefert unter `/dlna/`
+Beschreibung, Ordner und Dateien. Diese Adressen kennen keinen Code und sind getrennt einschaltbar.
 
 ## CI/CAM und ORF
 
@@ -181,9 +202,9 @@ Modulation, LNB-Grenzen, DiSEqC-Port, Tuning-Space-Kennungen) und meldet für al
 
 ## Threading und Zustand
 
-- `satviewd` ist ein Single-Prozess-Daemon: ein Thread pro HTTP-Verbindung. Ein `Mutex` serialisiert
-  Wiedergabe und EPG-Abfrage, ein zweiter die Aufnahme (ein Tuner, ein Vorgang gleichzeitig).
+- `satviewd` ist ein Single-Prozess-Daemon: ein Thread pro HTTP-Verbindung und einer je Aufnahme.
+  `TunerUse` zählt, wer den Tuner auf welcher Frequenz nutzt.
 - Die Senderdatenbank liegt in einem `Mutex<ChannelDatabase>` und wird nach jedem Scan atomar geschrieben
   (temporäre Datei + `rename`).
-- Hardware wird pro Vorgang geöffnet und wieder geschlossen; es gibt keinen dauerhaft gehaltenen
+- Der Tuner wird mit dem ersten Datenstrom geöffnet und mit dem letzten geschlossen; es gibt keinen dauerhaft gehaltenen
   Tuner-Zustand. Das ist für einen Prototyp robust, kostet aber Umschaltzeit.

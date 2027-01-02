@@ -4,6 +4,15 @@ if (!window.MediaSource && window.ManagedMediaSource) {
   document.getElementById("video").disableRemotePlayback = true;
 }
 
+// Many browsers show H.265 only if the graphics chip can decode it.
+const showsHevc = Boolean(
+  window.MediaSource?.isTypeSupported('video/mp4; codecs="hvc1.2.4.L153.B0"'),
+);
+
+function isShowable(service) {
+  return service.video_type === 27 || (service.video_type === 36 && showsHevc);
+}
+
 const state = {
   services: [],
   filter: "tv",
@@ -182,7 +191,7 @@ function renderServices() {
       badge.textContent = "CAM";
       badges.appendChild(badge);
     }
-    if (service.has_video && service.video_type !== 27) {
+    if (service.has_video && !isShowable(service)) {
       const badge = document.createElement("span");
       badge.className = "badge";
       badge.textContent = "Extern";
@@ -226,7 +235,7 @@ function renderServices() {
     );
     record.classList.toggle("recording", Boolean(running));
     badges.append(record);
-    if (service.video_type === 27) {
+    if (isShowable(service)) {
       badges.append(small("▦", "Neben dem laufenden Bild zeigen", () => addPicture(service)));
     }
 
@@ -710,6 +719,10 @@ function fillSettings(payload) {
   form.lnb_low_band_hz.value = config.lnb.low_band_hz;
   form.lnb_high_band_hz.value = config.lnb.high_band_hz;
   form.lnb_switch_hz.value = config.lnb.switch_hz;
+  const { unicable } = config.lnb;
+  form.unicable.value = unicable ? (unicable.jess ? "jess" : "en50494") : "";
+  form.unicable_slot.value = unicable?.slot ?? "";
+  form.unicable_mhz.value = unicable?.frequency_mhz ?? "";
   form.player_command.value = config.player.command || "";
   form.http_port.value = config.http.port;
   form.http_bind.value = config.http.bind;
@@ -748,6 +761,13 @@ async function saveSettings(event) {
   config.lnb.low_band_hz = Number(form.lnb_low_band_hz.value);
   config.lnb.high_band_hz = Number(form.lnb_high_band_hz.value);
   config.lnb.switch_hz = Number(form.lnb_switch_hz.value);
+  config.lnb.unicable = form.unicable.value
+    ? {
+        slot: Number(form.unicable_slot.value),
+        frequency_mhz: Number(form.unicable_mhz.value),
+        jess: form.unicable.value === "jess",
+      }
+    : null;
   config.player.command = form.player_command.value ? form.player_command.value : null;
   config.http.port = Number(form.http_port.value);
   config.http.bind = form.http_bind.value || "127.0.0.1";

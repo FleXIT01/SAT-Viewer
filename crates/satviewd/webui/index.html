@@ -202,6 +202,15 @@
               <label>LNB unteres Band (Hz) <input name="lnb_low_band_hz" type="number" step="1000000" /></label>
               <label>LNB oberes Band (Hz) <input name="lnb_high_band_hz" type="number" step="1000000" /></label>
               <label>22-kHz-Umschaltung (Hz) <input name="lnb_switch_hz" type="number" step="1000000" /></label>
+              <label>Einkabel-Anlage (Unicable)
+                <select name="unicable">
+                  <option value="">nein</option>
+                  <option value="en50494">EN 50494 (bis 8 Teilnehmer)</option>
+                  <option value="jess">EN 50607 / JESS (bis 32)</option>
+                </select>
+              </label>
+              <label>Unicable-Platz <input name="unicable_slot" type="number" min="1" max="32" /></label>
+              <label>Unicable-Frequenz (MHz) <input name="unicable_mhz" type="number" min="950" max="2150" /></label>
               <label>Player-Befehl <input name="player_command" type="text" placeholder="z. B. mpv" /></label>
               <label>HTTP-Port <input name="http_port" type="number" min="1" max="65535" /></label>
               <label>Bind-Adresse <input name="http_bind" type="text" /></label>

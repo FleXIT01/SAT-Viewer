@@ -9,6 +9,19 @@ pub struct LnbConfig {
     pub low_band_hz: u64,
     pub high_band_hz: u64,
     pub switch_hz: u64,
+    /// A single cable for several receivers.
+    #[serde(default)]
+    pub unicable: Option<UnicableConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnicableConfig {
+    /// As printed on the LNB, counted from 1.
+    pub slot: u8,
+    pub frequency_mhz: u32,
+    /// EN 50607 instead of EN 50494
+    #[serde(default)]
+    pub jess: bool,
 }
 
 impl Default for LnbConfig {
@@ -17,6 +30,7 @@ impl Default for LnbConfig {
             low_band_hz: 9_750_000_000,
             high_band_hz: 10_600_000_000,
             switch_hz: 11_700_000_000,
+            unicable: None,
         }
     }
 }

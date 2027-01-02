@@ -31,9 +31,9 @@ ist.
 - [x] Vollbild und Ton in der Weboberfläche; Aufnahme starten/stoppen aus dem Player.
 - [x] Weiterschauen während der Aufnahme, Aufnahmen im Browser ansehen und spulen.
 - [x] Aufnahmeformat TS oder MP4, Dauer wählen, Aufnahmen umbenennen.
-- [ ] **HEVC/H.265 und UHD** – der Remuxer kann nur H.264 mit AAC oder MP2. Nötig für UHD-Sender; braucht einen
-  `hvcC`-Pfad und einen Browser, der HEVC in MSE unterstützt (heute nur teilweise der Fall).
-- [ ] Umschalten der Audiospur, Teletext, Untertitel.
+- [x] HEVC/H.265, wenn der Browser es dekodieren kann.
+- [x] Umschalten der Audiospur, Teletext, Untertitel, Link zu HbbTV.
+- [x] Bis zu vier Sender einer Frequenz nebeneinander, langes Zurückspulen über die Festplatte.
 - [ ] Eigenes Frontend (Qt, Slint oder natives Fenster) statt der Weboberfläche, falls das im Alltag
   gewünscht ist. Die Weboberfläche bleibt der einfachste Weg und ist keiner Pflicht vorgeschaltet.
 
@@ -54,10 +54,14 @@ ist.
 - [x] Wiederkehrende Timer und Serienaufnahmen, Suche im TV-Programm.
 - [x] EPG über mehrere Tage (EIT schedule) als Tabelle, im Hintergrund gesammelt und gespeichert.
 - [x] Sender umbenennen, eigene Reihenfolge.
+- [x] Suchaufträge über alle Sender, Erinnerungen, Aufnahmen schneiden.
 - [ ] Sortierung nach Bouquet.
 
 ## M5 – Mehr Tuner, mehrere Clients
 
+- [x] Mehrere Aufnahmen und Bilder eines Transponders über einen Tuner.
+- [x] Zugriff von Handy und Tablet mit Code, DLNA für Fernseher.
+- [ ] Unicable an einer echten Anlage prüfen.
 - Mehrere Tuner der Karte parallel nutzen (Transponder-Zuteilung, ein Stream pro Tuner).
 - Streams transcodieren (FFmpeg) für Clients, die kein MPEG-TS verstehen; HLS-Ausgabe.
 - Aufnahme und Livebild gleichzeitig auf verschiedenen Tunern.
@@ -92,7 +96,8 @@ wird deshalb schrittweise und ohne den bestehenden Pfad zu beschädigen ergänzt
 
 ## M7 – Politur vor 1.0
 
-- Installationspakete (`.deb`, MSI), Autostart des Daemons.
+- [x] Autostart mit dem PC (Dienst, auf Wunsch).
+- Installationspakete (`.deb`, MSI).
 - [x] Konfigurationsoberfläche: Reiter *Einstellungen* und `GET`/`PUT /api/config`.
 - [x] Update-Knopf in der Oberfläche.
 - [x] Neue Verbindung nach Aussetzern während der Browserwiedergabe.

@@ -1,19 +1,71 @@
 use crate::abi::*;
 use crate::ioctl;
 use sat_core::error::{Error, Result};
-use sat_core::model::{DeliverySystem, LockInfo, Modulation, Transponder};
+use sat_core::model::{DeliverySystem, DiseqcCommand, LockInfo, Modulation, Transponder};
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const SEC_MINI_A: u32 = 0;
 pub const SEC_MINI_B: u32 = 1;
+
+/// One cable for several receivers. Each gets its own frequency, and the LNB
+/// moves the wanted carrier there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unicable {
+    /// Counted from 0.
+    pub slot: u8,
+    pub frequency_hz: u64,
+    /// EN 50607 instead of EN 50494
+    pub jess: bool,
+}
+
+impl Unicable {
+    /// The DiSEqC message and the frequency where the carrier appears.
+    fn request(&self, transponder: &Transponder, lnb: &Lnb) -> (Vec<u8>, u64) {
+        let wanted = lnb.intermediate_frequency_hz(transponder.frequency_hz) / 1_000;
+        let own = self.frequency_hz / 1_000;
+        let horizontal = u8::from(!transponder.polarization.is_vertical());
+        let high = u8::from(lnb.high_band(transponder.frequency_hz));
+        let position = match transponder.diseqc {
+            DiseqcCommand::BurstB => 1,
+            DiseqcCommand::Switch(port) => port,
+            _ => 0,
+        };
+        if self.jess {
+            let steps = (wanted + 500) / 1_000 - 100;
+            let message = vec![
+                0x70,
+                self.slot << 3 | (steps >> 8) as u8 & 7,
+                steps as u8,
+                (position & 0x3f) << 2 | horizontal << 1 | high,
+            ];
+            return (message, (own + wanted - (steps + 100) * 1_000) * 1_000);
+        }
+        // The LNB mixes with a multiple of 4 MHz.
+        let steps = (wanted + own + 2_000) / 4_000 - 350;
+        let message = vec![
+            0xe0,
+            0x10,
+            0x5a,
+            self.slot << 5
+                | (position & 1) << 4
+                | horizontal << 3
+                | high << 2
+                | (steps >> 8) as u8 & 3,
+            steps as u8,
+        ];
+        (message, ((steps + 350) * 4_000 - wanted) * 1_000)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lnb {
     pub low_local_oscillator_hz: u64,
     pub high_local_oscillator_hz: u64,
     pub band_threshold_hz: u64,
+    pub unicable: Option<Unicable>,
 }
 
 impl Default for Lnb {
@@ -22,6 +74,7 @@ impl Default for Lnb {
             low_local_oscillator_hz: 9_750_000_000,
             high_local_oscillator_hz: 10_600_000_000,
             band_threshold_hz: 11_700_000_000,
+            unicable: None,
         }
     }
 }
@@ -47,6 +100,14 @@ impl Lnb {
         let lo = self.local_oscillator_hz(frequency_hz);
         frequency_hz.abs_diff(lo)
     }
+}
+
+/// Selects the dish on a DiSEqC switch, together with band and polarization.
+fn switch_message(port: u8, transponder: &Transponder, lnb: &Lnb) -> [u8; 4] {
+    let horizontal = u8::from(!transponder.polarization.is_vertical());
+    let high = u8::from(lnb.high_band(transponder.frequency_hz));
+    let bits = (port & 3) << 2 | horizontal << 1 | high;
+    [0xe0, 0x10, 0x38, 0xf0 | bits]
 }
 
 pub fn build_tune_properties(transponder: &Transponder, lnb: &Lnb) -> Vec<DtvProperty> {
@@ -321,16 +382,76 @@ impl Frontend {
         .map_err(|err| Error::Tuner(format!("DiSEqC-Nachricht fehlgeschlagen: {err}")))
     }
 
+    fn set_voltage(&self, voltage: u32) -> Result<()> {
+        let request = ioctl::io(b'o', 67) as libc::c_ulong;
+        if unsafe { libc::ioctl(self.fd(), request, voltage as libc::c_ulong) } < 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(Error::Tuner(format!("LNB-Spannung: {error}")));
+        }
+        Ok(())
+    }
+
+    fn set_tone(&self, tone: u32) -> Result<()> {
+        let request = ioctl::io(b'o', 66) as libc::c_ulong;
+        if unsafe { libc::ioctl(self.fd(), request, tone as libc::c_ulong) } < 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(Error::Tuner(format!("LNB-Umschaltton: {error}")));
+        }
+        Ok(())
+    }
+
+    /// Asks the LNB for the carrier. The high voltage blocks the cable for
+    /// other receivers, so it stays on only for the message.
+    fn tune_unicable(
+        &self,
+        transponder: &Transponder,
+        lnb: &Lnb,
+        unicable: &Unicable,
+    ) -> Result<LockInfo> {
+        let (message, frequency_hz) = unicable.request(transponder, lnb);
+        self.set_tone(SEC_TONE_OFF)?;
+        self.set_voltage(SEC_VOLTAGE_18)?;
+        std::thread::sleep(Duration::from_millis(15));
+        let sent = self.send_diseqc_message(&message);
+        std::thread::sleep(Duration::from_millis(60));
+        self.set_voltage(SEC_VOLTAGE_13)?;
+        sent?;
+        let mut properties = build_tune_properties(transponder, lnb);
+        for property in &mut properties {
+            let value = match property.cmd() {
+                DTV_FREQUENCY => (frequency_hz / 1_000) as u32,
+                DTV_VOLTAGE => SEC_VOLTAGE_13,
+                DTV_TONE => SEC_TONE_OFF,
+                // The mixer of the LNB may turn the spectrum around.
+                DTV_INVERSION => sat_core::model::Inversion::Auto.kernel_value(),
+                _ => continue,
+            };
+            *property = DtvProperty::new(property.cmd(), value);
+        }
+        self.set_properties(&mut properties)?;
+        self.lock_info()
+    }
+
     pub fn tune(&self, transponder: &Transponder, lnb: &Lnb) -> Result<LockInfo> {
-        if let sat_core::model::DiseqcCommand::BurstA = transponder.diseqc {
-            self.send_diseqc_burst(false)?;
+        if let Some(unicable) = &lnb.unicable {
+            return self.tune_unicable(transponder, lnb, unicable);
         }
-        if let sat_core::model::DiseqcCommand::BurstB = transponder.diseqc {
-            self.send_diseqc_burst(true)?;
-        }
-        if let sat_core::model::DiseqcCommand::Switch(port) = transponder.diseqc {
-            let message = [0xE0, 0x10, 0x38, 0xF0 | (port & 0x03)];
-            self.send_diseqc_message(&message)?;
+        if transponder.diseqc != DiseqcCommand::None {
+            let vertical = transponder.polarization.is_vertical();
+            self.set_tone(SEC_TONE_OFF)?;
+            self.set_voltage(if vertical {
+                SEC_VOLTAGE_13
+            } else {
+                SEC_VOLTAGE_18
+            })?;
+            std::thread::sleep(Duration::from_millis(15));
+            match transponder.diseqc {
+                DiseqcCommand::Switch(port) => {
+                    self.send_diseqc_message(&switch_message(port, transponder, lnb))?
+                }
+                burst => self.send_diseqc_burst(burst == DiseqcCommand::BurstB)?,
+            }
+            std::thread::sleep(Duration::from_millis(15));
         }
         let mut properties = build_tune_properties(transponder, lnb);
         self.set_properties(&mut properties)?;
@@ -401,6 +522,31 @@ mod tests {
         assert_eq!(command_of(&properties, DTV_PILOT), Some(0));
         assert_eq!(command_of(&properties, DTV_ROLLOFF), Some(2));
         assert_eq!(command_of(&properties, DTV_MODULATION), Some(9));
+    }
+
+    #[test]
+    fn switches_and_single_cable_lnbs_get_the_right_message() {
+        let mut transponder = transponder();
+        let lnb = Lnb::universal();
+        assert_eq!(switch_message(0, &transponder, &lnb)[3], 0xf3);
+        assert_eq!(switch_message(1, &transponder, &lnb)[3], 0xf7);
+        let mut unicable = Unicable {
+            slot: 2,
+            frequency_hz: 1_210_000_000,
+            jess: false,
+        };
+        // 2092 + 1210 MHz is no multiple of 4 MHz, so the carrier is beside it.
+        let (message, frequency) = unicable.request(&transponder, &lnb);
+        assert_eq!(message, [0xe0, 0x10, 0x5a, 0b0100_1101, 0xdc]);
+        assert_eq!(frequency, 1_212_000_000);
+        transponder.polarization = Polarization::Vertical;
+        transponder.frequency_hz = 11_303_500_000;
+        transponder.diseqc = DiseqcCommand::Switch(1);
+        unicable.jess = true;
+        let (message, frequency) = unicable.request(&transponder, &lnb);
+        // 1553.5 MHz is requested as 1554 MHz.
+        assert_eq!(message, [0x70, 2 << 3 | 5, 0xae, 1 << 2]);
+        assert_eq!(frequency, 1_209_500_000);
     }
 
     #[test]

@@ -1187,6 +1187,17 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 };
                 // A page opened earlier must not bring back an old code.
                 parsed.lan = state.config().lan;
+                if parsed.lnb.unicable.as_ref().is_some_and(|unicable| {
+                    let slots = if unicable.jess { 32 } else { 8 };
+                    !(1..=slots).contains(&unicable.slot)
+                        || !(950..=2150).contains(&unicable.frequency_mhz)
+                }) {
+                    return send_json(
+                        &mut stream,
+                        400,
+                        &json!({ "ok": false, "error": "Unicable: Der Platz geht von 1 bis 8 (EN 50607: bis 32), die Frequenz von 950 bis 2150 MHz." }),
+                    );
+                }
                 if parsed.http.port == 0 {
                     return send_json(
                         &mut stream,

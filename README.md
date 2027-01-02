@@ -54,6 +54,11 @@ Starts nutzen das Ergebnis, solange Kernel und Skripte gleich bleiben.
 - **Aufnahmen** liegen im Videoordner unter `SAT-Viewer`, unter Windows im Videoordner von Ubuntu. Die
   Oberfläche lädt sie auch herunter.
 - **Einstellungen, Senderliste und Timer** liegen unter `/var/lib/satviewer-vm-usb-test`.
+- **Mit dem PC starten:** Rechtsklick auf das Symbol oder `./scripts/sat-viewer.sh --autostart`. Dann laufen
+  Timer auch nach einem Neustart ohne Passwort. `--no-autostart` beendet das.
+- **Handy, Tablet, Fernseher:** Unter *Einstellungen* einschalten. SAT-Viewer zeigt dann Adresse und Code.
+  Geräte im Heimnetz können schauen, aufnehmen und Timer setzen, aber keine Einstellungen ändern. Der Zugang
+  läuft unverschlüsselt über HTTP und gehört deshalb nicht ins Internet. DLNA kennt keinen Code.
 - **Tasten:** Zahlen wählen den Senderplatz, Bild auf und Bild ab schalten um.
 
 Aus einem eigenen Klon startet SAT-Viewer so:
@@ -76,12 +81,17 @@ Weitere Testwege stehen in der [Hardware-Dokumentation](docs/HARDWARE.md#usb-ein
 | Senderdatenbank | implementiert: JSON, Zusammenführung, Suche, LCN |
 | Live-Streaming | implementiert: PID-Filter → DVR → HTTP (`/stream/<id>`, MPEG-TS) |
 | Videobild im Browser | implementiert: Remuxer MPEG-TS → fragmented MP4 (`/mse/<id>`), Wiedergabe über MSE. Geschärfte Vergrößerung, Glättung für Halbbilder (1080i) und neue Verbindung nach Aussetzern. |
-| Zeitversetzte Browser-Wiedergabe | Pause, Zurückspulen im Live-Puffer und Rückkehr zum Live-Bild. Bis zu rund einer Minute, abhängig vom verfügbaren Browserspeicher. |
-| Aufnahme | implementiert: `.ts` auf Platte, Start und Stopp per Weboberfläche, mit wählbarer Dauer oder bis zum Sendungsende, höchstens vier Stunden. Nach einer Störung geht sie in einer neuen Datei weiter. Der Sender läuft dabei weiter, sein Bild kommt dann aus der Aufnahme. Unter *Aufnahmen* lassen sich die Dateien ansehen, auch laufende, sowie umbenennen. |
-| Aufnahmeformat | implementiert: TS (Original mit allen Tonspuren) oder MP4 (gleiches Bild, erste Tonspur als AAC). MP4 entsteht nach dem Ende der Aufnahme aus dem TS und nur bei H.264-Sendern, sonst bleibt das TS. Fertige TS-Aufnahmen lassen sich einzeln umwandeln. |
+| Zeitversetzte Wiedergabe | Pause, Zurückspulen und Rückkehr zum Live-Bild. Ohne weitere Einstellung rund eine Minute, unter *Aufnahmen* auf bis zu vier Stunden auf der Festplatte erweiterbar. |
+| Aufnahme | implementiert: `.ts` auf Platte, Start und Stopp per Weboberfläche, mit wählbarer Dauer oder bis zum Sendungsende, höchstens vier Stunden. Nach einer Störung geht sie in einer neuen Datei weiter. Unter *Aufnahmen* lassen sich die Dateien ansehen, auch laufende, sowie umbenennen und schneiden. |
+| Mehrere Sender gleichzeitig | implementiert: beliebig viele Aufnahmen und bis zu vier Bilder nebeneinander oder als Bild im Bild, solange die Sender auf **derselben Frequenz** liegen. Nicht erreichbare Sender erscheinen blass. Mit der Box noch nicht geprüft. |
+| Ton, Untertitel, Teletext | implementiert: Tonspur wählen, DVB- und Teletext-Untertitel, Teletext im Browser und der Link zu HbbTV-Angeboten des Senders |
+| Aufnahmeformat | implementiert: TS (Original mit allen Tonspuren) oder MP4 (gleiches Bild, erste Tonspur als AAC). MP4 entsteht nach dem Ende der Aufnahme aus dem TS und nur bei H.264- und HEVC-Sendern, sonst bleibt das TS. Fertige TS-Aufnahmen lassen sich einzeln umwandeln. |
 | Timer | implementiert: aus dem TV-Programm oder von Hand, einmalig, täglich, Montag bis Freitag oder wöchentlich, mit Vor- und Nachlauf und Warnung bei Überschneidung. Nach einer Störung geht die Aufnahme in einer neuen Datei weiter. Ein fälliger Timer beendet Livebild und Suchlauf. |
 | EPG | implementiert: TV-Programm aller Sender als Tabelle für mehrere Tage. SAT-Viewer sammelt es, wenn der Tuner frei ist, und speichert es. |
-| Serienaufnahme | implementiert: alle Folgen eines Titels auf einem Sender, auf Wunsch ohne Wiederholungen mit gleicher Beschreibung |
+| Serien und Suchaufträge | implementiert: alle Folgen eines Titels auf einem Sender oder alles mit einem Suchwort auf allen Sendern, auf Wunsch ohne Wiederholungen mit gleicher Beschreibung |
+| Erinnerungen | implementiert: Hinweis zwei Minuten vor einer Sendung, solange SAT-Viewer im Browser offen ist |
+| Handy und Tablet | implementiert: Zugriff im Heimnetz nach Eingabe eines Codes, standardmäßig aus (*Einstellungen*) |
+| Fernseher (DLNA) | implementiert: Aufnahmen und Sender für Fernseher und VLC im Heimnetz, standardmäßig aus. An echten Fernsehern noch nicht geprüft. |
 | Programmsuche | implementiert: Titel und Beschreibung aller kommenden Sendungen, Aufnahme direkt aus den Treffern |
 | Favoriten und Ausblenden | implementiert, dazu Umbenennen, Mehrfachauswahl und eigene Reihenfolge unter *Sender ordnen* |
 | Einstellungen | implementiert: Weboberfläche und `GET`/`PUT /api/config` |
@@ -94,7 +104,8 @@ Weitere Testwege stehen in der [Hardware-Dokumentation](docs/HARDWARE.md#usb-ein
 - **TBS5580** – eine **USB-Box** (Cypress-FX2-Bridge, Si2183-Demodulator, AV2018-Tuner) für DVB-S/S2/S2X
   mit CI-Schacht, keine PCIe-Karte. Sie braucht den TBS-Treiber (nicht im Mainline-Kernel) **und** zwei
   Firmware-Dateien; Windows nutzt den TBS-BDA-Treiber.
-- Universal-LNB (Standard: 9,75/10,6 GHz, 22-kHz-Umschaltung bei 11,7 GHz). Unicable ist noch offen.
+- Universal-LNB (Standard: 9,75/10,6 GHz, 22-kHz-Umschaltung bei 11,7 GHz). Einkabel-Anlagen
+  (Unicable, EN 50494 und EN 50607) sind in den *Einstellungen* wählbar, aber noch an keiner Anlage geprüft.
 - Für ORF: CI-/CI+-Modul passend zur ORF-Karte im CI-Schacht der Box.
 
 Erster Befehl bei „kein Bild“ ist immer die Umgebungsprüfung:
@@ -160,7 +171,7 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 | Route | Zweck |
 | --- | --- |
 | `GET /` | Weboberfläche (Player, Senderliste, Programm, Timer, Aufnahmen, Einstellungen) |
-| `GET /api/status` | Adapter, Frontend, Lock/SNR, CAM-Status, Player |
+| `GET /api/status` | Adapter, Frontend, Lock/SNR, CAM-Status, Player, laufende Aufnahmen (`recordings`) |
 | `GET /api/doctor` | Umgebungsprüfung als Textbericht (Treiber, Firmware, Geräte, Rechte) |
 | `GET /api/services?all=1` | Senderliste als JSON; ohne `all` ohne ausgeblendete Sender |
 | `POST /api/services/update` | Favorit, Ausblenden, Name und Reihenfolge setzen (JSON: `ids`, `favorite`, `hidden`, `name`, `order`) |
@@ -173,26 +184,30 @@ Konfiguration und Datenbank liegen unter `~/.config/satviewer/config.json` und
 | `GET /api/config` | Konfiguration, Pfade |
 | `PUT /api/config` | Konfiguration ersetzen (JSON-Rumpf), speichert auf Platte |
 | `GET /api/search?q=<text>` | Kommende Sendungen suchen |
-| `POST /api/series?id=<id>&title=<text>&before=<sek>&after=<sek>&skip_repeats=0\|1` | Serienaufnahme anlegen oder ändern |
+| `POST /api/series?id=<id>&title=<text>&before=<sek>&after=<sek>&skip_repeats=0\|1` | Serienaufnahme anlegen oder ändern. `id=0` sucht den Text auf allen Sendern. |
 | `POST /api/series/delete?series=<id>` | Serienaufnahme und ihre geplanten Timer löschen |
 | `GET /api/timers` | Timer und Serien |
 | `POST /api/timers?id=<id>&start=<unix>&duration=<sek>&repeat=once\|daily\|weekdays\|weekly` | Timer anlegen |
 | `POST /api/timers/delete?timer=<id>` | Timer löschen |
 | `POST /api/record?id=<id>&seconds=<sek>` | Aufnahme starten (Datei landet im Aufnahmeverzeichnis) |
-| `POST /api/record/stop` | Laufende Aufnahme beenden |
+| `POST /api/record/stop?file=<name>` | Diese Aufnahme beenden, ohne `file` alle |
 | `GET /api/recordings` | Aufnahmen im Verzeichnis mit Größe und Länge |
 | `GET /api/recordings/download?file=<name>` | Aufnahme herunterladen, auch in Teilen (`Range`) |
 | `POST /api/recordings/convert?file=<name>` | TS-Aufnahme zusätzlich als MP4 speichern |
 | `POST /api/recordings/rename?file=<name>&title=<text>` | Aufnahme umbenennen |
 | `POST /api/recordings/delete?file=<name>` | Aufnahme löschen |
+| `POST /api/recordings/cut` | Teile einer Aufnahme als neue MP4-Datei speichern |
+| `POST /api/lan?enabled=0\|1&dlna=0\|1&renew=1` | Zugriff im Heimnetz, Fernseher und neuer Code |
 | `POST /api/shutdown` | Streams und Aufnahmen abschließen und beenden |
 | `POST /api/update` | Beenden und neue Version laden (nur nach Start über `scripts/sat-viewer.sh`) |
 | `GET /stream/<id>` | MPEG-TS-Livestream (für mpv, VLC, jeden TS-Player) |
 | `GET /mse/<id>` | fragmented MP4 für den Browser-Player (siehe unten) |
 | `GET /mse/recording?file=<name>&start=<sek>` | Aufnahme ab einer Stelle im selben Format |
+| `GET /mse/timeshift?id=<id>&start=<sek>` | Laufender Sender ab einer früheren Stelle |
 
 Die API beantwortet nur Anfragen der eigenen Oberfläche und von Programmen wie mpv oder curl. Anfragen
-fremder Webseiten und öffentlicher Domainnamen lehnt der Server mit HTTP 403 ab.
+fremder Webseiten und öffentlicher Domainnamen lehnt der Server mit HTTP 403 ab. Andere Geräte kommen nur über
+Port 8231 und mit Code an die API, ohne Einstellungen, Updates und Beenden.
 
 Der TS-Stream funktioniert mit jedem Player, der MPEG-TS über HTTP versteht:
 
@@ -209,9 +224,9 @@ fragmented MP4. Der Browser hängt die Daten über Media Source Extensions an ei
 Übertragen wird ein einfaches eigenes Protokoll: eine Kopfzeile als JSON (Mime-Typ, Auflösung,
 Base64-Init-Segmente je Track), danach Frames im Format `[Track 0=Video, 1=Audio][Länge u32][Daten]`.
 
-- Unterstützt werden **H.264**, **AAC-LC** und **MPEG Layer II**. Der Daemon wandelt MP2 für den Browser in AAC-LC um.
-- **HEVC/H.265 und UHD** kann der Remuxer nicht, dort meldet die Oberfläche das und bietet den
-  externen Player an.
+- Unterstützt werden **H.264**, **HEVC**, **AAC-LC** und **MPEG Layer II**. Der Daemon wandelt MP2 für den Browser in AAC-LC um.
+- **HEVC/H.265** zeigt nur ein Browser, der es dekodieren kann, oft nur mit passender Grafikkarte. Sonst und
+  bei alten MPEG-2-Sendern (SD) bietet die Oberfläche den externen Player an.
 - Kommt innerhalb von zehn Sekunden kein verwertbarer Datenstrom (kein Lock, kein Empfang), antwortet
   der Server mit HTTP 503 und einer lesbaren Meldung statt mit einer leeren 200-Antwort.
 
@@ -242,11 +257,10 @@ Vollständige Beschreibung: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md). Nächste
   ServusTV HD. Dauerbetrieb ist ungeprüft.
 - **Windows:** Der Weg über WSL 2 ist noch nicht mit einer Box geprüft. Der eigene Zugriff über BDA
   (`sat-bda`) listet nur registrierte Tuner auf.
-- **Browser-Player für H.264 mit AAC oder MP2:** HEVC, UHD und exotische Codecs laufen nicht über den Remuxer;
-  dort bleibt der externe Player (mpv/VLC) der Weg. Der Browser entscheidet selbst, ob er den Codec
-  dekodieren kann – die Oberfläche zeigt es an.
-- **Ein Tuner gleichzeitig:** Wiedergabe, Aufnahme und EPG-Abfrage teilen sich den Tuner; läuft etwas,
-  antworten die anderen Routen mit HTTP 409. Das EPG des eingestellten Transponders bleibt abrufbar.
+- **Browser-Player:** Alte SD-Sender in MPEG-2 und Dolby-Ton laufen nur im externen Player (mpv/VLC).
+- **Ein Tuner:** Alles, was gleichzeitig läuft, muss auf derselben Frequenz liegen. Sonst antwortet die API mit
+  HTTP 409. Ob das CI-Modul zwei verschlüsselte Sender gleichzeitig schafft, hängt vom Modul ab.
+- **Noch offen:** Menü des CI-Moduls, Sat>IP, mehrere Tuner, verkleinerte Bilder für langsame Netze.
 - **ISO 6937 teilweise:** Die DVB-Zeichentabelle ist für westeuropäische Texte (inkl. Umlauten über
   kombinierende Akzente) umgesetzt; seltene Zeichen außerhalb dieses Bereichs werden ersatzweise
   abgebildet.

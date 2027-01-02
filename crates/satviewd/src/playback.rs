@@ -1,6 +1,6 @@
 //! Plays recordings in the browser, also while they are still being written.
 
-use crate::backend::{choose_audio, new_remuxer, MediaStream, StreamSink};
+use crate::backend::{choose_audio, is_modern_video, new_remuxer, MediaStream, StreamSink};
 use crate::timeshift::{Source, Timeshift};
 use sat_core::error::{Error, Result};
 use sat_core::psi;
@@ -255,8 +255,10 @@ pub fn preview(path: &Path) -> Result<Vec<u8>> {
     let from = StartAt::Second((length * 0.3).min(900.0));
     let mut playback = Playback::open(path, from, &|| false)?;
     let video = playback.recording.program.video;
-    if video.map(|(_, stream_type)| stream_type) != Some(0x1b) {
-        return Err(Error::Unsupported("Kein H.264-Bild".into()));
+    if !video.is_some_and(|(_, stream_type)| is_modern_video(stream_type)) {
+        return Err(Error::Unsupported(
+            "Keine Vorschau für dieses Bildformat".into(),
+        ));
     }
     let bytes = playback.recording.file.range()?.1 as f64;
     // Two seconds contain at least one complete picture.
@@ -277,9 +279,9 @@ pub fn convert(source: &Path, target: &Path, go_on: &mut dyn FnMut(f64) -> bool)
     let unreadable = || Error::Unsupported("Die Aufnahme enthält keinen lesbaren Sender.".into());
     let mut recording = Recording::open(source)?.ok_or_else(unreadable)?;
     let Program { video, audio, .. } = recording.program;
-    if video.is_some_and(|(_, stream_type)| stream_type != 0x1b) {
+    if video.is_some_and(|(_, stream_type)| !is_modern_video(stream_type)) {
         return Err(Error::Unsupported(
-            "MP4 geht nur mit HD-Sendern in H.264. Die Aufnahme bleibt im Format TS.".into(),
+            "MP4 geht nur mit HD-Sendern. Die Aufnahme bleibt im Format TS.".into(),
         ));
     }
     let expected = recording.duration()?;

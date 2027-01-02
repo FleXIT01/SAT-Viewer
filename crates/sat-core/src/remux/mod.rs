@@ -3,6 +3,7 @@ pub mod avc;
 pub mod boxes;
 mod cut;
 mod file;
+mod hevc;
 mod mp2;
 pub mod pes;
 
@@ -120,9 +121,12 @@ pub struct Remuxer {
     video_pid: Option<u16>,
     audio_pid: Option<u16>,
     mp2: Option<mp2::Mp2Audio>,
+    is_hevc: bool,
+    vps: Option<Vec<u8>>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
     sps_info: Option<SpsInfo>,
+    hevc_info: Option<hevc::SpsInfo>,
     asc: Option<[u8; 2]>,
     audio_rate: u32,
     audio_channels: u8,
@@ -148,9 +152,12 @@ impl Remuxer {
             video_pid,
             audio_pid,
             mp2: None,
+            is_hevc: false,
+            vps: None,
             sps: None,
             pps: None,
             sps_info: None,
+            hevc_info: None,
             asc: None,
             audio_rate: 48_000,
             audio_channels: 2,
@@ -172,6 +179,11 @@ impl Remuxer {
     pub fn enable_mpeg_audio(&mut self) -> crate::error::Result<()> {
         self.mp2 = Some(mp2::Mp2Audio::new()?);
         Ok(())
+    }
+
+    /// The pictures are H.265 instead of H.264.
+    pub fn enable_hevc(&mut self) {
+        self.is_hevc = true;
     }
 
     pub fn description(&self) -> &StreamDescription {
@@ -233,12 +245,65 @@ impl Remuxer {
         vec![(TrackKind::Video, video), (TrackKind::Audio, audio)]
     }
 
-    fn avcc(&self) -> Option<Vec<u8>> {
-        Some(build_avcc(
-            self.sps.as_ref()?,
-            self.pps.as_ref()?,
-            self.sps_info.as_ref()?,
-        ))
+    fn video_format(&self) -> Option<VideoFormat> {
+        let (sps, pps) = (self.sps.as_ref()?, self.pps.as_ref()?);
+        if self.is_hevc {
+            let info = self.hevc_info.as_ref()?;
+            return Some(VideoFormat {
+                entry: b"hvc1",
+                kind: b"hvcC",
+                name: b"HEVC",
+                record: hevc::build_hvcc(self.vps.as_ref()?, sps, pps, info),
+            });
+        }
+        Some(VideoFormat {
+            entry: b"avc1",
+            kind: b"avcC",
+            name: b"H264",
+            record: build_avcc(sps, pps, self.sps_info.as_ref()?),
+        })
+    }
+
+    fn take_hevc_parameters(&mut self, nal_units: &[&[u8]]) {
+        for nal in nal_units {
+            match hevc::nal_unit_type(nal) {
+                hevc::VPS => self.vps = Some(nal.to_vec()),
+                hevc::SPS => self.sps = Some(nal.to_vec()),
+                hevc::PPS => self.pps = Some(nal.to_vec()),
+                _ => {}
+            }
+        }
+        if self.hevc_info.is_some() {
+            return;
+        }
+        self.hevc_info = self.sps.as_deref().and_then(hevc::parse_sps);
+        self.description.video = self.hevc_info.as_ref().map(|info| VideoDescription {
+            codec: hevc::codec_string(info),
+            width: info.width,
+            height: info.height,
+            interlaced: false,
+        });
+    }
+
+    fn take_avc_parameters(&mut self, nal_units: &[&[u8]]) {
+        for nal in nal_units {
+            match nal_unit_type(nal) {
+                7 => self.sps = Some(nal.to_vec()),
+                8 => self.pps = Some(nal.to_vec()),
+                _ => {}
+            }
+        }
+        if self.sps_info.is_none() {
+            self.sps_info = self.sps.as_deref().and_then(parse_sps);
+        }
+        if let Some(info) = &self.sps_info {
+            self.description.video = Some(VideoDescription {
+                codec: codec_string(info),
+                width: info.width,
+                height: info.height,
+                interlaced: info.interlaced,
+            });
+        }
     }
 
     fn handle(&mut self, packet: PesPacket) {
@@ -290,27 +355,13 @@ impl Remuxer {
         if nal_units.is_empty() {
             return;
         }
-        for nal in &nal_units {
-            match nal_unit_type(nal) {
-                7 => self.sps = Some(nal.to_vec()),
-                8 => self.pps = Some(nal.to_vec()),
-                _ => {}
-            }
-        }
-        if self.sps_info.is_none() {
-            if let Some(sps) = &self.sps {
-                self.sps_info = parse_sps(sps);
-            }
-        }
-        if let Some(info) = &self.sps_info {
-            self.description.video = Some(VideoDescription {
-                codec: codec_string(info),
-                width: info.width,
-                height: info.height,
-                interlaced: info.interlaced,
-            });
-        }
-        let keyframe = is_keyframe(&nal_units);
+        let keyframe = if self.is_hevc {
+            self.take_hevc_parameters(&nal_units);
+            hevc::is_keyframe(&nal_units)
+        } else {
+            self.take_avc_parameters(&nal_units);
+            is_keyframe(&nal_units)
+        };
         if self.origin.is_none() {
             if !keyframe {
                 self.dropped += 1;
@@ -467,16 +518,12 @@ impl Remuxer {
 
     fn write_inits(&mut self, out: &mut Vec<Output>) {
         if !self.video_init_written {
-            if let (Some(video), Some(info), Some(sps), Some(pps)) = (
-                self.description.video.clone(),
-                self.sps_info,
-                self.sps.clone(),
-                self.pps.clone(),
-            ) {
-                let avcc = build_avcc(&sps, &pps, &info);
+            if let (Some(video), Some(format)) =
+                (self.description.video.clone(), self.video_format())
+            {
                 let mut moov = Vec::new();
                 push_mvhd(&mut moov, 0, 2);
-                push_box(&mut moov, b"trak", &video_trak(1, &video, &avcc, None));
+                push_box(&mut moov, b"trak", &video_trak(1, &video, &format, None));
                 push_mvex(&mut moov, 1);
                 let mut init = ftyp();
                 push_box(&mut init, b"moov", &moov);
@@ -622,7 +669,15 @@ fn assign_durations(samples: &mut [Sample], next_dts: Option<u64>) {
     }
 }
 
-fn video_sample_entry(width: u32, height: u32, avcc: &[u8], interlaced: bool) -> Vec<u8> {
+/// How the pictures are stored in a file.
+struct VideoFormat {
+    entry: &'static [u8; 4],
+    kind: &'static [u8; 4],
+    name: &'static [u8; 4],
+    record: Vec<u8>,
+}
+
+fn video_sample_entry(width: u32, height: u32, format: &VideoFormat, interlaced: bool) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(&[0u8; 6]);
     push_u16(&mut payload, 1);
@@ -639,16 +694,16 @@ fn video_sample_entry(width: u32, height: u32, avcc: &[u8], interlaced: bool) ->
     push_u16(&mut payload, 1);
     let mut compressorname = [0u8; 32];
     compressorname[0] = 4;
-    compressorname[1..5].copy_from_slice(b"H264");
+    compressorname[1..5].copy_from_slice(format.name);
     payload.extend_from_slice(&compressorname);
     push_u16(&mut payload, 0x0018);
     payload.extend_from_slice(&(-1i16).to_be_bytes());
-    push_box(&mut payload, b"avcC", avcc);
+    push_box(&mut payload, format.kind, &format.record);
     if interlaced {
         // Two fields per picture, the upper one first.
         push_box(&mut payload, b"fiel", &[2, 9]);
     }
-    make_box(b"avc1", &payload)
+    make_box(format.entry, &payload)
 }
 
 fn audio_sample_entry(audio: &AudioDescription, asc: [u8; 2], sample_rate: u32) -> Vec<u8> {
@@ -797,11 +852,11 @@ fn push_trak(moov: &mut Vec<u8>, spec: &TrakSpec<'_>) {
 fn video_trak(
     track_id: u32,
     video: &VideoDescription,
-    avcc: &[u8],
+    format: &VideoFormat,
     samples: Option<&file::Track>,
 ) -> Vec<u8> {
     let interlaced = video.interlaced && samples.is_some();
-    let entry = video_sample_entry(video.width, video.height, avcc, interlaced);
+    let entry = video_sample_entry(video.width, video.height, format, interlaced);
     let mut trak = Vec::new();
     push_trak(
         &mut trak,

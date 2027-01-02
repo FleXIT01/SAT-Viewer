@@ -248,8 +248,8 @@ impl<W: Write + Seek> Mp4File<W> {
         }
         let description = self.remuxer.description();
         let mut tracks: Vec<(TrackKind, u32, TrackBuilder<'_>)> = Vec::new();
-        if let (Some(video), Some(avcc)) = (&description.video, self.remuxer.avcc()) {
-            let build = move |id, track: &Track| video_trak(id, video, &avcc, Some(track));
+        if let (Some(video), Some(format)) = (&description.video, self.remuxer.video_format()) {
+            let build = move |id, track: &Track| video_trak(id, video, &format, Some(track));
             tracks.push((TrackKind::Video, VIDEO_TIMESCALE, Box::new(build)));
         }
         if let (Some(audio), Some(asc)) = (&description.audio, self.remuxer.asc) {
