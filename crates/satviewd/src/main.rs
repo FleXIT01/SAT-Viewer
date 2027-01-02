@@ -4,6 +4,7 @@ mod conversion;
 mod doctor;
 mod epg;
 mod httpd;
+mod lan;
 mod library;
 mod playback;
 mod player;

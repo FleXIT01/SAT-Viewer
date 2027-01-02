@@ -25,8 +25,8 @@
       </nav>
       <div class="actions">
         <input id="search" type="search" placeholder="Sender suchen" autocomplete="off" />
-        <button id="update" class="button ghost">Nach Updates suchen</button>
-        <button id="shutdown" class="button ghost">Beenden</button>
+        <button id="update" class="button ghost pc-only">Nach Updates suchen</button>
+        <button id="shutdown" class="button ghost pc-only">Beenden</button>
       </div>
     </header>
 
@@ -146,7 +146,7 @@
             <button class="subtab active" data-panel="epg">Programm</button>
             <button class="subtab" data-panel="timers">Timer</button>
             <button class="subtab" data-panel="recordings">Aufnahmen</button>
-            <button class="subtab" data-panel="settings">Einstellungen</button>
+            <button class="subtab pc-only" data-panel="settings">Einstellungen</button>
           </nav>
 
           <div class="subpanel" id="panel-epg">
@@ -159,8 +159,12 @@
             <div class="panel-title">Timer</div>
             <div class="list compact" id="timer-list"></div>
             <div id="series-section" hidden>
-              <div class="panel-title">Serien</div>
+              <div class="panel-title">Serien und Suchaufträge</div>
               <div class="list compact" id="series-list"></div>
+            </div>
+            <div id="reminder-section" hidden>
+              <div class="panel-title">Erinnerungen</div>
+              <div class="list compact" id="reminder-list"></div>
             </div>
             <div class="hint" id="timer-hint">SAT-Viewer muss zur Aufnahmezeit laufen. Mehrere Aufnahmen gleichzeitig gehen, wenn die Sender auf derselben Frequenz liegen. Sonst beendet eine geplante Aufnahme das laufende Bild.</div>
             <button class="button small new-timer">Aufnahme programmieren</button>
@@ -168,14 +172,14 @@
 
           <div class="subpanel hidden" id="panel-recordings">
             <div class="panel-title">Aufnahmen</div>
-            <label class="recording-format">Format neuer Aufnahmen
+            <label class="recording-format pc-only">Format neuer Aufnahmen
               <select id="recording-format">
                 <option value="ts">TS – Original mit allen Tonspuren, für VLC</option>
                 <option value="mp4">MP4 – für Handy, Fernseher und alle Player</option>
               </select>
             </label>
-            <label class="recording-format"><input type="checkbox" id="recording-wake" /> Schlafenden PC für geplante Aufnahmen aufwecken</label>
-            <label class="recording-format">Beim Fernsehen zurückspulen
+            <label class="recording-format pc-only"><input type="checkbox" id="recording-wake" /> Schlafenden PC für geplante Aufnahmen aufwecken</label>
+            <label class="recording-format pc-only">Beim Fernsehen zurückspulen
               <select id="timeshift-hours">
                 <option value="0">nur eine Minute</option>
                 <option value="1">bis zu 1 Stunde (etwa 4 GB)</option>
@@ -190,7 +194,7 @@
 
           <div class="subpanel hidden" id="panel-settings">
             <div class="panel-title">Einstellungen</div>
-            <form class="settings" id="settings-form">
+            <form class="settings pc-only" id="settings-form">
               <label>Adapter <input name="adapter" type="number" min="0" /></label>
               <label>Frontend <input name="frontend" type="number" min="0" /></label>
               <label>Demux ab <input name="demux_base" type="number" min="0" /></label>
@@ -208,6 +212,16 @@
               </div>
             </form>
             <div class="hint" id="settings-hint"></div>
+            <section id="lan-settings" class="pc-only">
+              <div class="panel-title">Handy, Tablet und Fernseher</div>
+              <label class="recording-format"><input type="checkbox" id="lan-enabled" /> SAT-Viewer auch auf anderen Geräten im Heimnetz öffnen</label>
+              <div id="lan-details" hidden>
+                <p>Öffne am Gerät <strong id="lan-address"></strong> und gib den Code <strong id="lan-code"></strong> ein.</p>
+                <button type="button" id="lan-renew" class="button ghost small">Neuer Code, alle Geräte abmelden</button>
+                <label class="recording-format"><input type="checkbox" id="lan-dlna" /> Aufnahmen und Sender auch Fernsehern zeigen (DLNA). Das geht ohne Code: Jeder in deinem Heimnetz kann sie dann ansehen.</label>
+              </div>
+              <div class="hint" id="lan-hint"></div>
+            </section>
             <div class="paths" id="settings-paths"></div>
             <pre class="doctor hidden" id="doctor-report"></pre>
           </div>
@@ -241,7 +255,18 @@
       <form method="dialog" class="dialog-actions">
         <button type="button" id="event-record" class="button"></button>
         <button type="button" id="event-series" class="button ghost">Alle Folgen aufnehmen</button>
+        <button type="button" id="event-remind" class="button ghost">Erinnern</button>
         <button type="button" id="event-watch" class="button ghost">Jetzt ansehen</button>
+        <button class="button ghost">Schließen</button>
+      </form>
+    </dialog>
+
+    <dialog id="reminder-dialog">
+      <p class="hint">Gleich beginnt</p>
+      <h2 id="reminder-title"></h2>
+      <p class="event-text" id="reminder-text"></p>
+      <form method="dialog" class="dialog-actions">
+        <button type="button" id="reminder-watch" class="button">Umschalten</button>
         <button class="button ghost">Schließen</button>
       </form>
     </dialog>
@@ -273,10 +298,10 @@
     </dialog>
 
     <dialog id="series-dialog">
-      <h2>Alle Folgen aufnehmen</h2>
+      <h2 id="series-heading">Alle Folgen aufnehmen</h2>
       <p class="hint" id="series-text"></p>
       <form class="settings" id="series-form">
-        <label class="wide">Titel beginnt mit <input name="title" type="text" required /></label>
+        <label class="wide"><span id="series-label">Titel beginnt mit</span> <input name="title" type="text" required /></label>
         <label>Minuten davor <input name="before" type="number" min="0" max="120" required /></label>
         <label>Minuten danach <input name="after" type="number" min="0" max="240" required /></label>
         <label class="wide check"><input name="skip_repeats" type="checkbox" checked /> Folgen mit gleicher Beschreibung nur einmal aufnehmen</label>
@@ -298,5 +323,7 @@
     <script src="/app.js"></script>
     <script src="/recordings.js"></script>
     <script src="/pictures.js"></script>
+    <script src="/reminders.js"></script>
+    <script src="/devices.js"></script>
   </body>
 </html>

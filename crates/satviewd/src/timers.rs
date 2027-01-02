@@ -30,10 +30,12 @@ impl Repeat {
     }
 }
 
-/// Records every event of a channel whose title starts with the given one.
+/// Records every event of a channel whose title starts with the given one, or
+/// every event of any channel whose title contains it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Series {
     pub id: u32,
+    /// 0 for any channel.
     pub service_id: u32,
     pub title: String,
     #[serde(default)]
@@ -45,9 +47,21 @@ pub struct Series {
     pub skip_repeats: bool,
 }
 
+impl Series {
+    pub fn includes(&self, title: &str) -> bool {
+        if self.service_id == 0 {
+            return title
+                .to_lowercase()
+                .contains(&self.title.trim().to_lowercase());
+        }
+        belongs_to_series(title, &self.title)
+    }
+}
+
 /// An event of the programme guide for `TimerStore::plan_series`.
 #[derive(Debug, Clone)]
 pub struct Broadcast {
+    pub service_id: u32,
     pub start_unix: u64,
     pub duration_seconds: u64,
     pub title: String,
@@ -113,6 +127,8 @@ pub struct TimerStore {
 const DAY: u64 = 86_400;
 /// Finished timers stay in the list for this time.
 const KEEP_FINISHED: u64 = 60 * DAY;
+/// A search for a common word must not fill the whole disk.
+const MAX_PLANNED: usize = 50;
 /// Broadcasters move events by a few minutes.
 const SAME_EVENT: u64 = 30 * 60;
 
@@ -243,7 +259,7 @@ impl TimerStore {
         };
         let mut changed = false;
         for event in events {
-            if !belongs_to_series(&event.title, &series.title)
+            if !series.includes(&event.title)
                 || event.start_unix + event.duration_seconds <= now_unix
             {
                 continue;
@@ -254,8 +270,14 @@ impl TimerStore {
                 .timers
                 .iter_mut()
                 .filter(|timer| timer.series == Some(id));
-            let known = own.find(|timer| {
+            // Regional versions of a channel broadcast the same at the same time.
+            let same_event = |timer: &Timer| {
                 timer.start_unix.abs_diff(start) < SAME_EVENT
+                    && (timer.service_id == event.service_id
+                        || same_title(&timer.name, &event.title))
+            };
+            let known = own.find(|timer| {
+                same_event(timer)
                     || (series.skip_repeats
                         && !event.text.is_empty()
                         && timer.episode == event.text
@@ -265,7 +287,8 @@ impl TimerStore {
                 let moved = timer.start_unix != start || timer.duration_seconds != duration;
                 if timer.status == TimerStatus::Planned
                     && moved
-                    && timer.start_unix.abs_diff(start) < SAME_EVENT
+                    && timer.service_id == event.service_id
+                    && same_event(timer)
                 {
                     timer.start_unix = start;
                     timer.duration_seconds = duration;
@@ -273,9 +296,14 @@ impl TimerStore {
                 }
                 continue;
             }
-            let timer_id = self
-                .add(series.service_id, &event.title, start, duration)
-                .id;
+            let planned = self
+                .timers
+                .iter()
+                .filter(|timer| timer.series == Some(id) && timer.status == TimerStatus::Planned);
+            if planned.count() >= MAX_PLANNED {
+                break;
+            }
+            let timer_id = self.add(event.service_id, &event.title, start, duration).id;
             if let Some(timer) = self.get_mut(timer_id) {
                 timer.series = Some(id);
                 timer.episode = event.text.clone();
@@ -508,6 +536,7 @@ mod tests {
 
     fn broadcast(start_unix: u64, title: &str, text: &str) -> Broadcast {
         Broadcast {
+            service_id: 1,
             start_unix,
             duration_seconds: 3_600,
             title: title.into(),
@@ -626,6 +655,35 @@ mod tests {
         store.plan_series(id, &events, 0);
         let starts: Vec<u64> = store.timers.iter().map(|timer| timer.start_unix).collect();
         assert_eq!(starts, [9_700, 89_700, 129_700, 169_700]);
+    }
+
+    #[test]
+    fn search_orders_find_events_on_any_channel() {
+        let mut store = TimerStore::default();
+        let id = store.add_series(Series {
+            service_id: 0,
+            title: "formel 1".into(),
+            ..tatort(false)
+        });
+        let on = |service_id, event| Broadcast {
+            service_id,
+            ..event
+        };
+        let events = [
+            on(4, broadcast(10_000, "Motorsport: Formel 1, Rennen", "")),
+            on(5, broadcast(10_000, "Motorsport: Formel 1, Rennen", "")),
+            on(6, broadcast(10_100, "Formel 1 Countdown", "")),
+            on(6, broadcast(90_000, "Nachrichten", "")),
+        ];
+        assert!(store.plan_series(id, &events, 0));
+        assert!(!store.plan_series(id, &events, 0));
+        let channels: Vec<u32> = store.timers.iter().map(|timer| timer.service_id).collect();
+        assert_eq!(channels, [4, 6]);
+        let many: Vec<Broadcast> = (1..100)
+            .map(|day| broadcast(day * DAY, "Formel 1", ""))
+            .collect();
+        store.plan_series(id, &many, 0);
+        assert_eq!(store.timers.len(), MAX_PLANNED);
     }
 
     #[test]

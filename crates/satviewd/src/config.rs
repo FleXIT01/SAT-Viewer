@@ -1,3 +1,4 @@
+use crate::lan::LanConfig;
 use sat_core::error::{Error, Result};
 use sat_core::model::{Satellite, Transponder};
 use serde::{Deserialize, Serialize};
@@ -86,6 +87,8 @@ pub struct Config {
     #[serde(default)]
     pub recording: RecordingConfig,
     #[serde(default)]
+    pub lan: LanConfig,
+    #[serde(default)]
     pub satellites: Vec<Satellite>,
     #[serde(default)]
     pub transponders: Vec<Transponder>,
@@ -134,6 +137,7 @@ impl Default for Config {
             http: HttpConfig::default(),
             player: PlayerConfig::default(),
             recording: RecordingConfig::default(),
+            lan: LanConfig::default(),
             satellites: sat_core::presets::satellites(),
             transponders: sat_core::presets::startup_transponders(),
         }

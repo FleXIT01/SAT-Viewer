@@ -3,6 +3,7 @@ use crate::config::{Config, RecordingFormat};
 use crate::conversion::{self, Job, Queue};
 use crate::doctor;
 use crate::epg::{self, EpgStore};
+use crate::lan;
 use crate::library::{Info, Library};
 use crate::playback::{self, Playback, StartAt};
 use crate::player;
@@ -32,6 +33,8 @@ pub const TEXT_JS: &str = include_str!("../webui/text.js");
 pub const TRACKS_JS: &str = include_str!("../webui/tracks.js");
 pub const PICTURE_JS: &str = include_str!("../webui/picture.js");
 pub const PICTURES_JS: &str = include_str!("../webui/pictures.js");
+pub const REMINDERS_JS: &str = include_str!("../webui/reminders.js");
+pub const DEVICES_JS: &str = include_str!("../webui/devices.js");
 pub const RECORDINGS_JS: &str = include_str!("../webui/recordings.js");
 pub const UPDATE_JS: &str = include_str!("../webui/update.js");
 pub const CHANNELS_JS: &str = include_str!("../webui/channels.js");
@@ -70,6 +73,9 @@ pub struct ServerState {
     timeshift: Mutex<Option<Arc<Timeshift>>>,
     /// A due timer needs the tuner. Live streams and scans give way.
     timer_waiting: AtomicBool,
+    attempts: Mutex<lan::Attempts>,
+    /// Address for other devices, or why there is none. The start script sends it.
+    lan_state: Mutex<(Option<String>, Option<String>)>,
     /// Timers that record or wait for the tuner.
     active_timers: Mutex<HashSet<u32>>,
     /// Held while timers.json is read, changed and written.
@@ -188,6 +194,8 @@ impl ServerState {
             recordings: Mutex::default(),
             manual: Mutex::default(),
             active_timers: Mutex::default(),
+            attempts: Mutex::default(),
+            lan_state: Mutex::default(),
             recording_problem: Mutex::new(None),
             conversions,
             library,
@@ -542,6 +550,9 @@ pub struct Request {
     fetch_site: Option<String>,
     /// Requested part of a file.
     range: Option<String>,
+    cookie: Option<String>,
+    /// Set by the start script for other devices at home.
+    from_lan: bool,
 }
 
 impl Request {
@@ -566,6 +577,184 @@ impl Request {
 }
 
 /// Public domain names could point to this machine through DNS rebinding.
+/// Checks a request from another device. Answers it if it must not go on.
+fn admit(state: &ServerState, stream: &mut TcpStream, request: &Request) -> Result<bool> {
+    let lan = state.config().lan;
+    if !lan.enabled {
+        send_text(stream, 403, "Der Zugriff im Heimnetz ist ausgeschaltet.")?;
+        return Ok(false);
+    }
+    if request.path == "/style.css" {
+        return Ok(true);
+    }
+    let login = |stream: &mut TcpStream, problem: &str| {
+        let page = lan::LOGIN_HTML.replace("<!--problem-->", problem);
+        send_bytes(stream, 200, "text/html; charset=utf-8", page.as_bytes())
+    };
+    if request.path == "/login" && request.method == "POST" {
+        let blocked = state.attempts.lock().unwrap().blocked();
+        if blocked {
+            login(stream, "Zu viele Versuche. Warte zehn Minuten.")?;
+        } else if lan.accepts(&query_param(&request.body, "code").unwrap_or_default()) {
+            write!(
+                stream,
+                "HTTP/1.1 303 See Other\r\nLocation: /\r\nSet-Cookie: satviewer={}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                lan.token
+            )?;
+        } else {
+            state.attempts.lock().unwrap().fail();
+            login(stream, "Der Code stimmt nicht.")?;
+        }
+        return Ok(false);
+    }
+    if !lan.knows(request.cookie.as_deref()) {
+        if matches!(request.path.as_str(), "/" | "/login") {
+            login(stream, "")?;
+        } else {
+            send_text(stream, 401, "Nicht angemeldet")?;
+        }
+        return Ok(false);
+    }
+    if asset(&request.path).is_none() && !lan::allowed(&request.method, &request.path) {
+        send_text(stream, 403, "Das geht nur am PC.")?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Serves TVs, which know neither code nor cookie.
+fn serve_tv(
+    state: &Arc<ServerState>,
+    stream: &mut TcpStream,
+    request: &Request,
+    name: &str,
+) -> Result<()> {
+    let config = state.config();
+    if !(config.lan.enabled && config.lan.dlna) {
+        return send_text(
+            stream,
+            403,
+            "Die Wiedergabe am Fernseher ist ausgeschaltet.",
+        );
+    }
+    let host = request.host.as_deref().unwrap_or_default();
+    if request.origin.is_some() || !is_local_host(host, &config.http.bind) {
+        return send_text(stream, 403, "Zugriff von einer Webseite abgelehnt");
+    }
+    const XML: &str = "text/xml; charset=\"utf-8\"";
+    if let Some(file) = name.strip_prefix("file/").map(percent_decode) {
+        let path = config.recordings_dir().join(&file);
+        let length = path.symlink_metadata().ok().filter(|data| data.is_file());
+        let (Some(data), true) = (length, recording_name(&file)) else {
+            return send_text(stream, 404, "Aufnahme nicht gefunden");
+        };
+        let only_head = request.method == "HEAD";
+        return send_file(
+            stream,
+            &path,
+            data.len(),
+            request.range.as_deref(),
+            only_head,
+        );
+    }
+    if let Some(id) = name.strip_prefix("live/").and_then(|id| id.parse().ok()) {
+        if request.method == "HEAD" {
+            return send_bytes(stream, 200, "video/mpeg", b"");
+        }
+        return stream_ts(state, stream, id);
+    }
+    if name == "device.xml" {
+        return send_bytes(stream, 200, XML, lan::device_xml(&config.lan.id).as_bytes());
+    }
+    if let Some(text) = name.strip_suffix(".xml").and_then(lan::service_xml) {
+        return send_bytes(stream, 200, XML, text.as_bytes());
+    }
+    let list = |folder: &str| tv_folder(state, &config, host, folder);
+    match (request.method.as_str(), name) {
+        ("POST", "control") => match lan::control(&request.body, &list) {
+            Some(answer) => send_bytes(stream, 200, XML, answer.as_bytes()),
+            None => send_text(stream, 500, "Unbekannte Anfrage"),
+        },
+        _ => send_text(stream, 404, "Nicht gefunden"),
+    }
+}
+
+fn tv_folder(
+    state: &ServerState,
+    config: &Config,
+    host: &str,
+    folder: &str,
+) -> Option<Vec<lan::Entry>> {
+    let folder_entry = |id: &str, title: &str| lan::Entry {
+        id: id.into(),
+        title: title.into(),
+        media: None,
+    };
+    match folder {
+        "0" => Some(vec![
+            folder_entry("aufnahmen", "Aufnahmen"),
+            folder_entry("sender", "Sender"),
+        ]),
+        "aufnahmen" => {
+            let directory = config.recordings_dir();
+            let mut files: Vec<(std::time::SystemTime, lan::Entry)> = std::fs::read_dir(&directory)
+                .ok()?
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    let data = entry.path().symlink_metadata().ok()?;
+                    if !data.is_file() || !recording_name(&name) {
+                        return None;
+                    }
+                    let info = state.library.get(&name);
+                    let title = match info.title.as_str() {
+                        "" => name.rsplit_once('.')?.0.to_string(),
+                        title => title.to_string(),
+                    };
+                    let media = lan::Media {
+                        address: format!("http://{host}/dlna/file/{}", lan::encode(&name)),
+                        mime: if name.ends_with(".mp4") {
+                            "video/mp4"
+                        } else {
+                            "video/mpeg"
+                        },
+                        size: Some(data.len()),
+                        seconds: playback::duration(&entry.path()),
+                    };
+                    let entry = lan::Entry {
+                        id: format!("datei:{name}"),
+                        title,
+                        media: Some(media),
+                    };
+                    Some((data.modified().ok()?, entry))
+                })
+                .collect();
+            files.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+            Some(files.into_iter().map(|(_, entry)| entry).collect())
+        }
+        "sender" => {
+            let database = state.database.lock().unwrap();
+            let channels = database.visible().into_iter();
+            let channels = channels.filter(|service| service.video_pid().is_some());
+            Some(
+                channels
+                    .map(|service| lan::Entry {
+                        id: format!("sender:{}", service.id),
+                        title: service.display_name(),
+                        media: Some(lan::Media {
+                            address: format!("http://{host}/dlna/live/{}", service.id),
+                            mime: "video/mpeg",
+                            size: None,
+                            seconds: None,
+                        }),
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn is_local_host(host: &str, bind: &str) -> bool {
     let name = match host.strip_prefix('[') {
         Some(rest) => rest.split(']').next().unwrap_or_default(),
@@ -618,6 +807,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
     }
     let mut content_length = 0usize;
     let (mut host, mut origin, mut fetch_site, mut range) = (None, None, None, None);
+    let (mut cookie, mut from_lan) = (None, false);
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
@@ -632,6 +822,8 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
                 "content-length" => content_length = value.parse().unwrap_or(0),
                 "host" => host = Some(value.to_ascii_lowercase()),
                 "origin" => origin = Some(value.to_ascii_lowercase()),
+                "cookie" => cookie = Some(value.to_string()),
+                "x-satviewer-lan" => from_lan = true,
                 "range" => range = Some(value.to_ascii_lowercase()),
                 "sec-fetch-site" => fetch_site = Some(value.to_ascii_lowercase()),
                 _ => {}
@@ -658,7 +850,31 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
         origin,
         fetch_site,
         range,
+        cookie,
+        from_lan,
     }))
+}
+
+/// A file of the web interface with its media type.
+fn asset(path: &str) -> Option<(&'static str, &'static str)> {
+    let script = match path {
+        "/" | "/index.html" => return Some(("text/html; charset=utf-8", INDEX_HTML)),
+        "/style.css" => return Some(("text/css; charset=utf-8", STYLE_CSS)),
+        "/app.js" => APP_JS,
+        "/guide.js" => GUIDE_JS,
+        "/picture.js" => PICTURE_JS,
+        "/cut.js" => CUT_JS,
+        "/text.js" => TEXT_JS,
+        "/tracks.js" => TRACKS_JS,
+        "/reminders.js" => REMINDERS_JS,
+        "/devices.js" => DEVICES_JS,
+        "/pictures.js" => PICTURES_JS,
+        "/recordings.js" => RECORDINGS_JS,
+        "/update.js" => UPDATE_JS,
+        "/channels.js" => CHANNELS_JS,
+        _ => return None,
+    };
+    Some(("application/javascript; charset=utf-8", script))
 }
 
 fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
@@ -667,11 +883,16 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
         return Ok(());
     };
     let method = request.method.as_str();
-    let is_page = matches!(
-        request.path.as_str(),
-        "/" | "/index.html" | "/app.js" | "/guide.js" | "/channels.js" | "/style.css"
-    );
-    if !is_page && !request.is_trusted(&state.config().http.bind) {
+    if let Some(name) = request.path.strip_prefix("/dlna/") {
+        return serve_tv(state, &mut stream, &request, name);
+    }
+    if request.from_lan && !admit(state, &mut stream, &request)? {
+        return Ok(());
+    }
+    if let Some((media_type, body)) = asset(&request.path) {
+        return send_bytes(&mut stream, 200, media_type, body.as_bytes());
+    }
+    if !request.is_trusted(&state.config().http.bind) {
         return send_text(
             &mut stream,
             403,
@@ -679,80 +900,9 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
         );
     }
     match request.path.as_str() {
-        "/" | "/index.html" => send_bytes(
-            &mut stream,
-            200,
-            "text/html; charset=utf-8",
-            INDEX_HTML.as_bytes(),
-        ),
-        "/app.js" => send_bytes(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            APP_JS.as_bytes(),
-        ),
-        "/guide.js" => send_bytes(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            GUIDE_JS.as_bytes(),
-        ),
-        "/picture.js" => send_bytes(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            PICTURE_JS.as_bytes(),
-        ),
-        "/cut.js" => send_bytes(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            CUT_JS.as_bytes(),
-        ),
-        "/text.js" => send_bytes(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            TEXT_JS.as_bytes(),
-        ),
-        "/tracks.js" => send_bytes(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            TRACKS_JS.as_bytes(),
-        ),
-        "/pictures.js" => send_bytes(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            PICTURES_JS.as_bytes(),
-        ),
-        "/recordings.js" => send_bytes(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            RECORDINGS_JS.as_bytes(),
-        ),
-        "/update.js" => send_bytes(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            UPDATE_JS.as_bytes(),
-        ),
-        "/channels.js" => send_bytes(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            CHANNELS_JS.as_bytes(),
-        ),
-        "/style.css" => send_bytes(
-            &mut stream,
-            200,
-            "text/css; charset=utf-8",
-            STYLE_CSS.as_bytes(),
-        ),
         "/api/status" => {
-            let payload = status_json(state);
+            let mut payload = status_json(state);
+            payload["remote"] = request.from_lan.into();
             send_json(&mut stream, 200, &payload)
         }
         "/api/services" => {
@@ -840,19 +990,24 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 query_param(&request.query, name).and_then(|value| value.parse::<u64>().ok())
             };
             let title = query_param(&request.query, "title").unwrap_or_default();
-            let service = number("id").and_then(|id| {
-                let database = state.database.lock().unwrap();
-                database
-                    .by_id(u32::try_from(id).ok()?)
-                    .map(|service| service.id)
-            });
-            let (Some(service_id), false) = (service, title.trim().is_empty()) else {
+            let title = title.trim();
+            let service = match number("id") {
+                // A search on all channels
+                Some(0) if title.chars().count() >= 3 => Some(0),
+                id => id.and_then(|id| {
+                    let database = state.database.lock().unwrap();
+                    database
+                        .by_id(u32::try_from(id).ok()?)
+                        .map(|service| service.id)
+                }),
+            };
+            let (Some(service_id), false) = (service, title.is_empty()) else {
                 return send_text(&mut stream, 400, "Sender oder Titel fehlt");
             };
             let series = Series {
                 id: 0,
                 service_id,
-                title: title.trim().to_string(),
+                title: title.to_string(),
                 before_seconds: number("before").unwrap_or(0).min(7_200),
                 after_seconds: number("after").unwrap_or(0).min(14_400),
                 skip_repeats: number("skip_repeats") == Some(1),
@@ -1000,7 +1155,10 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
         }
         "/api/config" => match method {
             "GET" => {
-                let config = state.config();
+                let mut config = state.config();
+                if request.from_lan {
+                    config.lan = Default::default();
+                }
                 send_json(
                     &mut stream,
                     200,
@@ -1017,7 +1175,7 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                 if request.body.trim().is_empty() {
                     return send_text(&mut stream, 400, "Leerer Rumpf");
                 }
-                let parsed: Config = match serde_json::from_str(&request.body) {
+                let mut parsed: Config = match serde_json::from_str(&request.body) {
                     Ok(config) => config,
                     Err(error) => {
                         return send_json(
@@ -1027,6 +1185,8 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
                         )
                     }
                 };
+                // A page opened earlier must not bring back an old code.
+                parsed.lan = state.config().lan;
                 if parsed.http.port == 0 {
                     return send_json(
                         &mut stream,
@@ -1058,6 +1218,32 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             }
             _ => send_text(&mut stream, 405, "Nur GET oder PUT"),
         },
+        "/api/lan" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let wanted = |name: &str| query_param(&request.query, name).map(|value| value == "1");
+            let mut config = state.config();
+            let lan = &mut config.lan;
+            lan.enabled = wanted("enabled").unwrap_or(lan.enabled);
+            lan.dlna = wanted("dlna").unwrap_or(lan.dlna);
+            if lan.code.is_empty() || wanted("renew") == Some(true) {
+                lan.renew()?;
+            }
+            config.save(&state.config_path)?;
+            let code = config.lan.code.clone();
+            *state.config.lock().unwrap() = config;
+            send_json(&mut stream, 200, &json!({ "ok": true, "code": code }))
+        }
+        "/api/lan/address" => {
+            if method != "POST" {
+                return send_text(&mut stream, 405, "Nur POST");
+            }
+            let value =
+                |name: &str| query_param(&request.query, name).filter(|value| !value.is_empty());
+            *state.lan_state.lock().unwrap() = (value("address"), value("problem"));
+            send_json(&mut stream, 200, &json!({ "ok": true }))
+        }
         "/api/doctor" => {
             let report = doctor::run(&state.config(), false);
             send_json(&mut stream, 200, &json!({ "ok": true, "report": report }))
@@ -1490,7 +1676,13 @@ fn handle(state: &Arc<ServerState>, mut stream: TcpStream) -> Result<()> {
             if !metadata.is_file() {
                 return send_text(&mut stream, 404, "Aufnahme nicht gefunden");
             }
-            send_file(&mut stream, &file, metadata.len(), request.range.as_deref())
+            send_file(
+                &mut stream,
+                &file,
+                metadata.len(),
+                request.range.as_deref(),
+                false,
+            )
         }
         other if other.starts_with("/stream/") => {
             let id = other.trim_start_matches("/stream/").parse::<u32>().ok();
@@ -1595,7 +1787,13 @@ fn parse_range(range: &str, length: u64) -> Option<(u64, u64)> {
 }
 
 /// Players ask for parts of an MP4 file to jump to a position.
-fn send_file(stream: &mut TcpStream, path: &Path, length: u64, range: Option<&str>) -> Result<()> {
+fn send_file(
+    stream: &mut TcpStream,
+    path: &Path,
+    length: u64,
+    range: Option<&str>,
+    only_head: bool,
+) -> Result<()> {
     let media = match path.extension().is_some_and(|extension| extension == "mp4") {
         true => "video/mp4",
         false => "video/mp2t",
@@ -1621,6 +1819,9 @@ fn send_file(stream: &mut TcpStream, path: &Path, length: u64, range: Option<&st
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Disposition: attachment\r\nAccept-Ranges: bytes\r\n{extra}Content-Length: {size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
     )?;
+    if only_head {
+        return Ok(());
+    }
     // The browser closes the connection when it jumps to another position.
     std::io::copy(&mut input.take(size), stream).ok();
     Ok(())
@@ -1979,20 +2180,27 @@ fn plan_series(state: &ServerState) -> Result<()> {
     let mut found = Vec::new();
     for series in &store.series {
         let database = state.database.lock().unwrap();
-        let Some(service) = database.by_id(series.service_id) else {
-            continue;
+        let services = match series.service_id {
+            0 => database.visible(),
+            id => database.by_id(id).into_iter().collect(),
         };
         let epg = state.epg.lock().unwrap();
-        let events: Vec<Broadcast> = epg
-            .events(service, now as i64, i64::MAX)
-            .into_iter()
-            .map(|event| Broadcast {
+        let mut events = Vec::new();
+        for service in services {
+            let fitting = epg
+                .events(service, now as i64, i64::MAX)
+                .into_iter()
+                .filter(|event| series.includes(&event.name));
+            events.extend(fitting.map(|event| Broadcast {
+                service_id: service.id,
                 start_unix: u64::try_from(event.start_unix).unwrap_or(0),
                 duration_seconds: u64::from(event.duration_seconds),
                 title: event.name.clone(),
                 text: event.text.clone(),
-            })
-            .collect();
+            }));
+        }
+        // At the same time, the channel further up in the list wins.
+        events.sort_by_key(|event| event.start_unix);
         found.push((series.id, events));
     }
     if found.is_empty() {
@@ -2493,6 +2701,7 @@ fn status_json(state: &Arc<ServerState>) -> Value {
     let player = player::detect_player(&config);
     let database = state.database.lock().unwrap();
     let recordings = state.running_recordings();
+    let (lan_address, lan_problem) = state.lan_state.lock().unwrap().clone();
     json!({
         "platform": backend::platform(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -2512,6 +2721,13 @@ fn status_json(state: &Arc<ServerState>) -> Value {
         "recordings": recordings,
         "timeshift_hours": config.recording.timeshift_hours,
         "awake": awake_json(state, &config),
+        "lan": {
+            "enabled": config.lan.enabled,
+            "dlna": config.lan.enabled && config.lan.dlna,
+            "id": config.lan.id,
+            "address": lan_address,
+            "problem": lan_problem,
+        },
         "recording_problem": *state.recording_problem.lock().unwrap(),
         "conversion_problem": state.conversions.problem(),
         "scan": *state.scan.lock().unwrap(),
@@ -2592,6 +2808,7 @@ fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -2705,6 +2922,8 @@ mod tests {
             origin: origin.map(Into::into),
             fetch_site: fetch_site.map(Into::into),
             range: None,
+            cookie: None,
+            from_lan: false,
         }
     }
 

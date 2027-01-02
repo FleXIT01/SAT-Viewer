@@ -184,6 +184,7 @@ function addPicture(source) {
   }
   const video = document.createElement("video");
   video.playsInline = true;
+  video.disableRemotePlayback = true;
   video.muted = true;
   const cell = document.createElement("div");
   cell.className = "picture-cell";

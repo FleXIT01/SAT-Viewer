@@ -236,6 +236,13 @@ function openEvent(service, event) {
     el("event-dialog").close();
     openSeriesDialog(service, event);
   };
+  const remind = el("event-remind");
+  remind.hidden = event.start_unix <= now;
+  remind.textContent = reminderFor(service, event) ? "Nicht mehr erinnern" : "Erinnern";
+  remind.onclick = () => {
+    el("event-dialog").close();
+    void toggleReminder(service, event);
+  };
   el("event-dialog").showModal();
 }
 
@@ -251,11 +258,15 @@ function seriesTitle(name) {
   return name.split(/: | [-–] |\s*\([\d/]+\)/)[0].trim() || name;
 }
 
-function openSeriesDialog(service, event) {
+/** Without a channel, the title is a search on all channels. */
+function openSeriesDialog(service, event, search) {
   const form = el("series-form");
-  el("series-text").textContent =
-    `SAT-Viewer nimmt jede passende Sendung auf ${service.name} auf, sobald sie im TV-Programm steht.`;
-  form.title.value = seriesTitle(event.name);
+  el("series-heading").textContent = service ? "Alle Folgen aufnehmen" : "Suchauftrag";
+  el("series-label").textContent = service ? "Titel beginnt mit" : "Titel enthält";
+  el("series-text").textContent = service
+    ? `SAT-Viewer nimmt jede passende Sendung auf ${service.name} auf, sobald sie im TV-Programm steht.`
+    : "SAT-Viewer nimmt jede passende Sendung auf allen sichtbaren Sendern auf, sobald sie im TV-Programm steht.";
+  form.title.value = service ? seriesTitle(event.name) : search;
   form.before.value = localStorage.getItem("timer-before") ?? 5;
   form.after.value = localStorage.getItem("timer-after") ?? 10;
   el("series-error").textContent = "";
@@ -268,7 +279,7 @@ function openSeriesDialog(service, event) {
 
 async function saveSeries(service, form) {
   const params = new URLSearchParams({
-    id: service.id,
+    id: service ? service.id : 0,
     title: form.title.value,
     before: String(Number(form.before.value) * 60),
     after: String(Number(form.after.value) * 60),
@@ -283,7 +294,7 @@ async function saveSeries(service, form) {
       (timer) => timer.series === payload.series_id && timer.conflicts.length,
     ).length;
     notice(
-      `Serie gespeichert: ${form.title.value}. ${dates} geplant.` +
+      `${service ? "Serie" : "Suchauftrag"} gespeichert: ${form.title.value}. ${dates} geplant.` +
         (conflicts ? ` ${conflicts} davon überschneiden sich mit anderen, siehe „Timer“.` : ""),
       conflicts ? "warn" : "ok",
     );
@@ -294,7 +305,7 @@ async function saveSeries(service, form) {
 }
 
 async function deleteSeries(series) {
-  if (!window.confirm(`Serie „${series.title}“ und ihre geplanten Aufnahmen löschen? Fertige Aufnahmen bleiben.`)) return;
+  if (!window.confirm(`${series.service_id ? "Serie" : "Suchauftrag"} „${series.title}“ und ihre geplanten Aufnahmen löschen? Fertige Aufnahmen bleiben.`)) return;
   try {
     await getJson(`/api/series/delete?series=${series.id}`, { method: "POST" });
     await loadTimers();
@@ -326,6 +337,14 @@ async function searchGuide() {
     if (request !== guide.search) return;
     const services = new Map(state.services.map((service) => [service.id, service]));
     results.innerHTML = "";
+    if (query.length >= 3) {
+      const order = document.createElement("button");
+      order.className = "button small search-order";
+      order.textContent = `Alles mit „${query}“ aufnehmen, auch künftig`;
+      order.addEventListener("click", () => openSeriesDialog(null, null, query));
+      results.append(order);
+    }
+    const before = results.childElementCount;
     for (const { id, event } of payload.results) {
       const service = services.get(id);
       if (!service) continue;
@@ -344,7 +363,7 @@ async function searchGuide() {
       row.addEventListener("click", () => openEvent(service, event));
       results.appendChild(row);
     }
-    if (!results.childElementCount) {
+    if (results.childElementCount === before) {
       const empty = document.createElement("div");
       empty.className = "empty";
       empty.textContent = "Keine kommende Sendung gefunden.";

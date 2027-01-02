@@ -19,7 +19,8 @@ source="$(cd "$(dirname "$0")" && pwd -P)"
 
 copy_program() {
     install -d -m 0755 "$library"
-    for file in tbs-test-vm.sh tbs-driver.sh tbs-vm-runner.py tbs-vfio-check.py autostart.sh; do
+    for file in tbs-test-vm.sh tbs-driver.sh tbs-vm-runner.py satviewer_lan.py \
+        tbs-vfio-check.py autostart.sh; do
         install -m 0755 "$source/$file" "$library/.$file.new"
         mv -f "$library/.$file.new" "$library/$file"
     done

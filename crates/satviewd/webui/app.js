@@ -1,3 +1,9 @@
+// iPhones only have the newer variant.
+if (!window.MediaSource && window.ManagedMediaSource) {
+  window.MediaSource = window.ManagedMediaSource;
+  document.getElementById("video").disableRemotePlayback = true;
+}
+
 const state = {
   services: [],
   filter: "tv",
@@ -527,7 +533,7 @@ async function playExternal() {
   const id = state.current.id;
   closeTiles();
   stopPlayback();
-  if (!state.status?.player) {
+  if (!state.status?.player || state.status.remote) {
     const url = new URL(`/stream/${id}`, window.location.href).href;
     try {
       await navigator.clipboard.writeText(url);
@@ -622,7 +628,9 @@ function renderSeries() {
     const name = document.createElement("span");
     name.className = "epg-name";
     const channel = state.services.find((service) => service.id === series.service_id);
-    name.textContent = `${series.title} – ${channel?.name || "unbekannter Sender"}`;
+    name.textContent = series.service_id
+      ? `${series.title} – ${channel?.name || "unbekannter Sender"}`
+      : `Suche: ${series.title} – alle Sender`;
     const planned = state.timers.filter(
       (timer) => timer.series === series.id && timer.status === "planned",
     ).length;
@@ -645,6 +653,7 @@ async function loadTimers() {
     state.timers = timers;
     state.series = payload.series || [];
     renderSeries();
+    renderReminders();
     ui.timerList.innerHTML = "";
     if (timers.length === 0) {
       ui.timerList.innerHTML = '<div class="empty">Keine Timer geplant.</div>';
@@ -662,7 +671,10 @@ async function loadTimers() {
       name.textContent = timer.name === channel ? channel : `${timer.name} – ${channel}`;
       const details = [
         REPEATS[timer.repeat],
-        timer.series && "Serie",
+        timer.series &&
+          (state.series.some((series) => series.id === timer.series && !series.service_id)
+            ? "Suchauftrag"
+            : "Serie"),
         timer.conflicts.length && `überschneidet sich mit ${timer.conflicts.join(", ")}`,
       ].filter(Boolean);
       if (details.length) {
@@ -710,6 +722,8 @@ function fillSettings(payload) {
     .map((line) => `<div>${line}</div>`)
     .join("");
   state.configPayload = payload;
+  const { code } = config.lan;
+  if (code) el("lan-code").textContent = `${code.slice(0, 4)}-${code.slice(4)}`;
 }
 
 async function loadSettings() {
@@ -760,6 +774,8 @@ async function loadStatus() {
   try {
     const payload = await getJson("/api/status");
     state.status = payload;
+    showRemote(payload.remote);
+    showLan(payload.lan);
     showRecordings(payload.recordings, payload.recording_problem);
     if (payload.conversion_problem && payload.conversion_problem !== state.conversionProblem) {
       message(`MP4: ${payload.conversion_problem}`, "warn");

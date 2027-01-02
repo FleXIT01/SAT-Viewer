@@ -15,6 +15,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+
+from satviewer_lan import HomeAccess
 
 
 MARKER = b"SATVIEWER-VM: "
@@ -38,6 +41,7 @@ class Guard:
         self.failed = 0
         self.inhibitor = None
         self.alarm = None
+        self.home = HomeAccess(port)
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.watch, daemon=True)
 
@@ -47,11 +51,13 @@ class Guard:
     def watch(self):
         while not self.done.wait(CHECK_SECONDS):
             try:
-                awake = self.ask()
+                status = self.ask()
                 self.failed = 0
             except (OSError, ValueError, http.client.HTTPException):
                 self.failed += 1
                 continue
+            awake = status.get("awake") or {}
+            self.open_home(status.get("lan") or {})
             self.keep_awake(bool(awake.get("needed")))
             self.set_alarm(awake.get("wake_unix"))
 
@@ -59,7 +65,23 @@ class Guard:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
             connection.request("GET", "/api/status")
-            return json.loads(connection.getresponse().read()).get("awake") or {}
+            return json.loads(connection.getresponse().read())
+        finally:
+            connection.close()
+
+    def open_home(self, wanted):
+        """Opens or closes the way in from the home network as set by the user."""
+        found = self.home.follow(wanted)
+        # A restarted guest has forgotten the address.
+        if found == (wanted.get("address") or "", wanted.get("problem") or ""):
+            return
+        query = urllib.parse.urlencode({"address": found[0], "problem": found[1]})
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            connection.request("POST", f"/api/lan/address?{query}")
+            connection.getresponse().read()
+        except (OSError, http.client.HTTPException):
+            pass
         finally:
             connection.close()
 
@@ -107,6 +129,7 @@ class Guard:
         self.done.set()
         self.thread.join(timeout=12)
         self.keep_awake(False)
+        self.home.close()
 
 
 def stop_vm(process):
