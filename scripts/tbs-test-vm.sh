@@ -482,7 +482,10 @@ if [ "$viewer_mode" = 1 ]; then
     if [ -n "$RECORDINGS_DIR" ]; then
         [ -d "$RECORDINGS_DIR" ] || fail "Aufnahmeordner fehlt: $RECORDINGS_DIR"
         # Mapped files never get special modes, and the desktop user can read them.
-        set -- "$@" -virtfs "local,path=$(printf '%s\n' "$RECORDINGS_DIR" | sed 's/,/,,/g'),mount_tag=sat-recordings,security_model=mapped-xattr,fmode=0644,dmode=0755"
+        # The short form -virtfs ignores fmode and dmode.
+        set -- "$@" \
+            -fsdev "local,id=recordings,path=$(printf '%s\n' "$RECORDINGS_DIR" | sed 's/,/,,/g'),security_model=mapped-xattr,fmode=0644,dmode=0755" \
+            -device virtio-9p-pci,fsdev=recordings,mount_tag=sat-recordings
     fi
 fi
 if [ "$MODE" = print ]; then
